@@ -457,7 +457,7 @@ to set up.
 $ curl -fsSL https://raw.githubusercontent.com/mateustozoni/shakeits/main/install.sh | sh   # Linux, macOS
 $ irm https://raw.githubusercontent.com/mateustozoni/shakeits/main/install.ps1 | iex         # Windows (PowerShell)
 $ npm i -g @gadoscript/shakeits                                                             # or: npx @gadoscript/shakeits check file.sts
-$ cargo install --git https://github.com/mateustozoni/shakeits shakeits_cli shakeits_mcp    # from source; needs z3 on PATH
+$ cargo install --git https://github.com/mateustozoni/shakeits shakeits_cli shakeits_mcp    # from source; needs z3 on PATH (tested with Z3 5.5; older versions, such as the 4.8 in Ubuntu's apt, answer "unknown" on some string goals)
 ```
 
 The script installs into `~/.shakeits/bin` and tells you if that needs to be
