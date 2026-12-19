@@ -1,0 +1,17 @@
+// ShakeIt syntax: contracts live right above the function, like Rattle's
+// `requires` / `ensures`. Run `shakeits build safe_index.sts` to get plain TypeScript.
+
+@requires Number.isInteger(index) && index >= 0 && index < xs.length
+@ensures result === xs[index]
+export function get(xs: number[], index: number): number {
+  return xs[index]; // no runtime bounds check: every caller must prove it
+}
+
+@requires xs.length > 0
+@ensures result === xs[0] || result === xs[xs.length - 1]
+export function firstOrLast(xs: number[], preferLast: boolean): number {
+  if (preferLast) {
+    return get(xs, xs.length - 1);
+  }
+  return get(xs, 0);
+}

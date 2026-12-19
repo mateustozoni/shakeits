@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/shakeits_syntax", "crates/shakeits_verify", "crates/shakeits_cli"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/mateustozoni/shakeits"
+rust-version = "1.88"
+
+[workspace.dependencies]
+shakeits_syntax = { path = "crates/shakeits_syntax" }
+shakeits_verify = { path = "crates/shakeits_verify" }
+oxc_allocator = "=0.158.0"
+oxc_ast = "=0.158.0"
+oxc_parser = "=0.158.0"
+oxc_span = "=0.158.0"
+oxc_syntax = "=0.158.0"

@@ -1,0 +1,10 @@
+[package]
+name = "shakeits_verify"
+description = "Verification-condition generator for ShakeIt: symbolic execution of the IR into SMT-LIB, checked with Z3."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+shakeits_syntax.workspace = true

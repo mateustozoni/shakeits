@@ -1,0 +1,15 @@
+[package]
+name = "shakeits_cli"
+description = "The `shakeit` command: prove TypeScript functions meet their contracts."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "shakeits"
+path = "src/main.rs"
+
+[dependencies]
+shakeits_syntax.workspace = true
+shakeits_verify.workspace = true

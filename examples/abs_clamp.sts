@@ -1,0 +1,22 @@
+@ensures result >= 0
+@ensures result === x || result === -x
+export function abs(x: number): number {
+  if (x < 0) {
+    return -x;
+  }
+  return x;
+}
+
+@requires lo <= hi
+@ensures lo <= result && result <= hi
+export function clamp(x: number, lo: number, hi: number): number {
+  const low = x < lo ? lo : x;
+  return low > hi ? hi : low;
+}
+
+@requires total > 0 && part >= -total && part <= total
+@ensures result >= 0 && result <= 100
+export function percent(part: number, total: number): number {
+  console.assert(total !== 0);
+  return (abs(part) / total) * 100;
+}

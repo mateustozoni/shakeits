@@ -1,0 +1,20 @@
+// Every function here has a bug that ShakeIt should report with a counterexample.
+
+@ensures result >= 0
+export function badAbs(x: number): number {
+  if (x < 0) {
+    return x; // forgot to negate
+  }
+  return x;
+}
+
+@verify
+export function last(xs: number[]): number {
+  return xs[xs.length]; // off by one
+}
+
+@requires lo <= hi
+@ensures lo <= result && result <= hi
+export function badClamp(x: number, lo: number, hi: number): number {
+  return x < lo ? lo : x; // forgot the upper bound
+}

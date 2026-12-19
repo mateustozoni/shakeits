@@ -1,0 +1,150 @@
+# ShakeITS
+
+**Machine-checked contracts for TypeScript and JavaScript, with a core in Rust.**
+
+ShakeITS brings the idea behind Anthropic's [Rattle](https://github.com/anthropics/rattle)
+to TypeScript: every function carries a contract (`@requires` / `@ensures`),
+a human reviews the contract, and a machine proves the code meets it. It is
+meant for code written by AI agents, where reading every line is not
+realistic but reading the contracts is.
+
+> **Status: v0, experimental.** It proves small, pure functions over
+> `number`, `boolean` and `number[]`. See [what it can't do yet](#limits) and
+> [docs/DESIGN.md](docs/DESIGN.md) for the assumptions behind it.
+> [Leia em português](README.pt-BR.md).
+
+```ts
+// get.sts
+@requires Number.isInteger(index) && index >= 0 && index < xs.length
+@ensures result === xs[index]
+export function get(xs: readonly number[], index: number): number {
+  return xs[index]!; // no runtime check: every caller must prove the index is valid
+}
+```
+
+```console
+$ shakeits check get.sts
+get.sts
+  ✓ get (3 obligations)
+
+3 proved, 0 failed, 0 unknown, 0 functions skipped
+```
+
+When a proof fails you get a concrete counterexample:
+
+```console
+$ shakeits check examples/bugs.sts
+  ✗ last (1 obligations)
+      ✗ examples/bugs.sts:13: array index is an integer within bounds — counterexample: xs.length = 0
+```
+
+## Three ways to write a contract
+
+| File | Contract form | Valid without ShakeITS? |
+| --- | --- | --- |
+| `.sts` (ShakeITS dialect) | `@requires` / `@ensures` lines above the function | No: `shakeits build` turns it into `.ts` |
+| `.ts` | the same tags inside a `/** ... */` doc comment | Yes, good for gradual adoption |
+| `.js` / `.mjs` | doc comment, with types from `@param {T}` / `@returns {T}` | Yes, runs on Node, Bun or Deno as is |
+
+```js
+/**
+ * @param {number[]} xs
+ * @param {number} index
+ * @returns {number}
+ * @requires Number.isInteger(index) && index >= 0 && index < xs.length
+ * @ensures result === xs[index]
+ */
+export function get(xs, index) {
+  return xs[index];
+}
+```
+
+All three become the same internal representation and the same proofs.
+
+## What gets checked
+
+For every function with a contract (or tagged `@verify`), ShakeITS proves:
+
+- each `@ensures` holds on every `return`, assuming the `@requires`;
+- every array read `xs[i]` uses an integer index within bounds (in JS an
+  out-of-bounds read silently gives `undefined`);
+- no division by zero (in JS it silently gives `Infinity` or `NaN`);
+- every `console.assert(...)` holds (as a proof, not a runtime check);
+- every call to another function satisfies that function's `@requires`, and
+  then only that function's `@ensures` is assumed about the result. Bodies are
+  never inlined, so each function is proved once, on its own;
+- every path returns a value.
+
+## Install and run
+
+You need a Rust toolchain and the [Z3](https://github.com/Z3Prover/z3) solver
+on your `PATH` (`apt install z3`, `brew install z3` or `pip install z3-solver`).
+
+```console
+$ cargo install --path crates/shakeits_cli
+$ shakeits check examples/safe_index.sts examples/safe_index.js
+$ shakeits build examples/safe_index.sts -o safe_index.ts   # plain TypeScript
+```
+
+`shakeits build` blanks the contract lines out instead of deleting them, so line
+numbers in the `.ts` output match the `.sts` source and no source map is needed.
+
+Options for `check`: `--z3 <path>` (or `SHAKEITS_Z3`), `--timeout <seconds>`,
+and `--emit-smt <dir>` to keep each proof obligation as an SMT-LIB file.
+
+## How it works
+
+```
+.sts / .ts / .js ──oxc parser──▶ AST ──lower──▶ ShakeITS IR ──symbolic execution──▶ obligations ──▶ Z3
+                   (contracts                     (owned,                           (SMT-LIB 2)
+                    pulled out first)              tiny subset)
+```
+
+| Crate | Role |
+| --- | --- |
+| [`shakeits_syntax`](crates/shakeits_syntax) | Reads contracts (native syntax and doc comments), parses TS/JS with [oxc](https://oxc.rs), lowers the supported subset to the IR |
+| [`shakeits_verify`](crates/shakeits_verify) | Symbolic execution of the IR into proof obligations, and the Z3 runner |
+| [`shakeits_cli`](crates/shakeits_cli) | The `shakeits` command |
+
+## Limits
+
+v0 is a working skeleton, not a sound verifier for real code yet:
+
+- **`number` is modelled as a mathematical real.** Floating-point rounding,
+  `NaN`, `Infinity` and `-0` are ignored, so a proof about `0.1 + 0.2` can be
+  wrong. IEEE 754 modelling is on the roadmap.
+- Only `number`, `boolean`, `number[]` / `readonly number[]` and `void`. No
+  strings, objects, classes, generics or unions yet.
+- No loops yet (they need `@invariant`), no mutation of arrays, no `old(x)`.
+- The `.sts` contract lines are found by a line-based pre-pass, not by a real
+  parser.
+- Types are not checked by ShakeITS itself: run `tsc` (or `tsc-rs`) too.
+- Termination is not proved (partial correctness only).
+
+## Roadmap
+
+1. Move the front end to a fork of [tsc-rs](https://github.com/pingdotgg/ts-rust)
+   so contracts are real syntax, type-checked like any expression, with an LSP.
+2. Strict mode that rejects `any`, casts and other holes in TypeScript's types.
+3. Loops with `@invariant`, `old(x)`, quantifiers (`forall`) in contracts.
+4. Strings, objects and immutable records; IEEE 754 numbers.
+5. Lean 4 back end for obligations Z3 can't do, with proofs written by agents.
+6. Agent Skills and an MCP server so Claude can write and fix proofs.
+7. `npm` package with prebuilt binaries.
+
+See [docs/DESIGN.md](docs/DESIGN.md) for the reasoning and the open questions.
+
+## Related work
+
+- [Rattle](https://github.com/anthropics/rattle): the inspiration; verifies a
+  Rust-like language all the way to x86 bytes.
+- [LemmaScript](https://github.com/midspiral/LemmaScript): translates
+  annotated TypeScript to Dafny or Lean.
+- [Dafny](https://dafny.org), [Verus](https://github.com/verus-lang/verus),
+  [Prusti](https://github.com/viperproject/prusti-dev): contract-based
+  verifiers for other languages.
+
+## License
+
+[Apache License 2.0](LICENSE), the same license as Rattle and TypeScript.
+See [CONTRIBUTING.md](CONTRIBUTING.md).

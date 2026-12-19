@@ -1,0 +1,137 @@
+//! The ShakeITS intermediate representation.
+//!
+//! This is a deliberately small, owned (lifetime-free) IR for the subset of
+//! TypeScript that ShakeITS can verify today. The front end lowers oxc's AST
+//! into it; the verifier never sees TypeScript syntax.
+
+/// 1-based source line, used for diagnostics.
+pub type Line = u32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ty {
+    /// TS `number`. ASSUMPTION (v0): modelled as a mathematical real, see docs/DESIGN.md.
+    Number,
+    Boolean,
+    /// TS `number[]`, read-only in v0.
+    NumberArray,
+    Void,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub line: Line,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    Num(f64),
+    Bool(bool),
+    Var(String),
+    /// `result` inside an `@ensures` clause.
+    Result,
+    /// `xs.length`
+    Length(Box<Expr>),
+    /// `xs[i]`
+    Index(Box<Expr>, Box<Expr>),
+    /// `Number.isInteger(e)`
+    IsInteger(Box<Expr>),
+    Unary(UnOp, Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    /// `c ? a : b`
+    Cond(Box<Expr>, Box<Expr>, Box<Expr>),
+    /// Call to another function in the same module, checked modularly
+    /// through the callee's contract.
+    Call(String, Vec<Expr>),
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    /// `const x = e` / `let x = e`
+    Let {
+        name: String,
+        init: Expr,
+        line: Line,
+    },
+    /// `x = e`
+    Assign {
+        name: String,
+        value: Expr,
+        line: Line,
+    },
+    If {
+        cond: Expr,
+        then: Vec<Stmt>,
+        els: Vec<Stmt>,
+        line: Line,
+    },
+    Return {
+        value: Option<Expr>,
+        line: Line,
+    },
+    /// `console.assert(e)`: a proof obligation, not a runtime check.
+    Assert {
+        cond: Expr,
+        line: Line,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<(String, Ty)>,
+    pub ret: Ty,
+    pub requires: Vec<Expr>,
+    pub ensures: Vec<Expr>,
+    /// `Err` when the body uses TypeScript ShakeITS cannot verify yet. The
+    /// contract is still usable by callers, but the function itself is
+    /// reported as skipped.
+    pub body: Result<Vec<Stmt>, LowerError>,
+    pub line: Line,
+    /// True when the function opted in with `@requires`, `@ensures` or
+    /// `@verify`. Other functions are only lowered so that callers can use
+    /// their (empty) contracts.
+    pub verify: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LowerError {
+    pub message: String,
+    pub line: Line,
+}
+
+impl std::fmt::Display for LowerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "line {}: {}", self.line, self.message)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Module {
+    /// Every top-level function declaration that could be lowered.
+    pub functions: Vec<Function>,
+    /// Problems that stop a whole function (or the file) from being lowered.
+    pub errors: Vec<LowerError>,
+}
