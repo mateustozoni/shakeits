@@ -1,5 +1,11 @@
 //! `shakeits`: prove TypeScript and JavaScript functions meet their contracts.
 
+mod config;
+mod doctor;
+mod init;
+mod jsonout;
+mod update;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -18,12 +24,19 @@ USAGE:
                                         fresh, or stale (code changed since it was written)
     shakeits build <FILE.sts> [-o OUT]  turn a .sts file into plain .ts (contract lines
                                         blanked out, line numbers kept); stdout without -o
+    shakeits init [DIR]                 start a project: shakeits.toml, hello.sts, AGENTS.md
+    shakeits doctor                     show version, z3 and config, and what is missing
+    shakeits update [--version vX.Y.Z]  replace this binary with a GitHub release
 
 OPTIONS (check):
     --z3 <PATH>          solver binary (default: $SHAKEITS_Z3 or `z3` on PATH)
     --timeout <SECONDS>  per-obligation solver timeout (default: 10)
     --emit-smt <DIR>     also write each obligation as an SMT-LIB file into DIR
+    --json               print one JSON document instead of text (for tools and agents)
     --require-context    fail when a verified function's @context is missing or stale
+
+Settings can also live in shakeits.toml (found from the current directory upward);
+flags and $SHAKEITS_Z3 win over it. `shakeits init` writes a starter file.
 
 OPTIONS (context):
     --stamp              after reviewing, stamp each context with the current code fingerprint
@@ -37,6 +50,9 @@ fn main() -> ExitCode {
         Some("check") => run_check(&args[1..]),
         Some("build") => run_build(&args[1..]),
         Some("context") => run_context(&args[1..]),
+        Some("init") => init::run(&args[1..]),
+        Some("doctor") => doctor::run(&args[1..]),
+        Some("update") => update::run(&args[1..]),
         Some("--version" | "-V") => {
             println!("shakeits {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -143,28 +159,43 @@ fn run_context(args: &[String]) -> ExitCode {
 }
 
 fn run_check(args: &[String]) -> ExitCode {
-    let mut z3 = PathBuf::from(std::env::var("SHAKEITS_Z3").unwrap_or_else(|_| "z3".into()));
-    let mut timeout = 10u32;
+    let (_, cfg) = match config::load() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut z3_flag: Option<String> = None;
+    let mut timeout = cfg.timeout.unwrap_or(10);
     let mut emit_smt: Option<PathBuf> = None;
-    let mut require_context = false;
+    let mut require_context = cfg.require_context.unwrap_or(false);
+    let mut json = false;
     let mut files = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--z3" => z3 = it.next().map(PathBuf::from).unwrap_or(z3),
+            "--z3" => z3_flag = it.next().cloned().or(z3_flag),
             "--timeout" => timeout = it.next().and_then(|t| t.parse().ok()).unwrap_or(timeout),
             "--emit-smt" => emit_smt = it.next().map(PathBuf::from),
             "--require-context" => require_context = true,
+            "--json" => json = true,
             f => files.push(f.to_string()),
         }
     }
+    let z3 = config::resolve_z3(z3_flag.as_deref(), &cfg);
     if files.is_empty() {
         eprint!("{USAGE}");
         return ExitCode::from(2);
     }
+    // In JSON mode nothing but the final document goes to stdout.
+    macro_rules! say {
+        ($($t:tt)*) => { if !json { println!($($t)*); } };
+    }
 
     let (mut proved, mut failed, mut unknown, mut skipped) = (0, 0, 0, 0);
     let mut stale_elsewhere = 0;
+    let mut json_files = Vec::new();
     for file in &files {
         let src = match std::fs::read_to_string(file) {
             Ok(s) => s,
@@ -174,9 +205,11 @@ fn run_check(args: &[String]) -> ExitCode {
             }
         };
         let module = parse_module_as(&src, Lang::from_path(file));
-        println!("{file}");
+        say!("{file}");
+        let mut jfile = jsonout::FileReport::new(file);
         for e in &module.errors {
-            println!("  ! {file}:{}: {}", e.line, e.message);
+            say!("  ! {file}:{}: {}", e.line, e.message);
+            jfile.errors.push((e.line as u64, e.message.clone()));
             failed += 1;
         }
         let verified: Vec<&str> = module
@@ -192,19 +225,25 @@ fn run_check(args: &[String]) -> ExitCode {
         {
             if let ContextStatus::Stale { stamp } = doc.context_status() {
                 stale_elsewhere += 1;
-                println!(
+                say!(
                     "  ⚠ {} {file}:{}: @context is stale (stamped #{stamp}, code is now #{})",
-                    doc.name, doc.line, doc.fingerprint
+                    doc.name,
+                    doc.line,
+                    doc.fingerprint
                 );
+                jfile.stale_context.push(doc.name.clone());
                 if require_context {
                     failed += 1;
                 }
             }
         }
         for f in plan(&module) {
+            let mut jfn = jsonout::FunctionReport::new(&f.name, f.line as u64);
             let obligations = match f.obligations {
                 Err(e) => {
-                    println!("  - {} skipped: {file}:{}: {}", f.name, e.line, e.message);
+                    say!("  - {} skipped: {file}:{}: {}", f.name, e.line, e.message);
+                    jfn.skipped = Some((e.line as u64, e.message.clone()));
+                    jfile.functions.push(jfn);
                     skipped += 1;
                     continue;
                 }
@@ -218,7 +257,10 @@ fn run_check(args: &[String]) -> ExitCode {
                     let _ =
                         std::fs::write(dir.join(format!("{}_{}.smt2", f.name, n + 1)), &ob.script);
                 }
-                match check(ob, &z3, timeout) {
+                let verdict = check(ob, &z3, timeout);
+                jfn.obligations
+                    .push((ob.line as u64, ob.what.clone(), verdict.clone()));
+                match verdict {
                     Verdict::Proved => proved += 1,
                     Verdict::Refuted(model) => {
                         ok = false;
@@ -240,7 +282,9 @@ fn run_check(args: &[String]) -> ExitCode {
                 }
             }
             if let Some(doc) = module.docs.iter().find(|d| d.name == f.name) {
-                match doc.context_status() {
+                let status = doc.context_status();
+                jfn.context = Some(jsonout::context_label(&status));
+                match status {
                     ContextStatus::Fresh => {}
                     ContextStatus::Stale { stamp } => {
                         lines.push(format!(
@@ -270,21 +314,41 @@ fn run_check(args: &[String]) -> ExitCode {
                 }
             }
             let mark = if ok { "✓" } else { "✗" };
-            println!("  {mark} {} ({} obligations)", f.name, obligations.len());
+            say!("  {mark} {} ({} obligations)", f.name, obligations.len());
             for l in lines {
-                println!("{l}");
+                say!("{l}");
             }
+            jfn.ok = ok;
+            jfile.functions.push(jfn);
         }
+        json_files.push(jfile);
     }
     if stale_elsewhere > 0 {
+        say!("\n{stale_elsewhere} other function(s) have a stale @context: see `shakeits context`");
+    }
+    say!("\n{proved} proved, {failed} failed, {unknown} unknown, {skipped} functions skipped");
+    let success = failed == 0 && unknown == 0;
+    if json {
+        let summary = jsonout::Summary {
+            proved,
+            failed,
+            unknown,
+            skipped,
+        };
         println!(
-            "\n{stale_elsewhere} other function(s) have a stale @context: see `shakeits context`"
+            "{}",
+            serde_json::to_string_pretty(&jsonout::report(
+                env!("CARGO_PKG_VERSION"),
+                success,
+                &summary,
+                &json_files
+            ))
+            .expect("report serializes")
         );
     }
-    println!("\n{proved} proved, {failed} failed, {unknown} unknown, {skipped} functions skipped");
-    if failed > 0 || unknown > 0 {
-        ExitCode::FAILURE
-    } else {
+    if success {
         ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }

@@ -254,6 +254,16 @@ fn tool_context_status(args: &Value) -> ToolResult {
     Ok((text, Some(json!({"file": i.label, "functions": fns}))))
 }
 
+/// A `z3` next to this binary (the release archives bundle one), else `z3` on `PATH`.
+fn default_z3() -> String {
+    let name = if cfg!(windows) { "z3.exe" } else { "z3" };
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join(name)))
+        .filter(|p| p.is_file())
+        .map_or_else(|| "z3".into(), |p| p.to_string_lossy().into_owned())
+}
+
 fn tool_check(args: &Value) -> ToolResult {
     let i = load(args)?;
     let z3 = PathBuf::from(
@@ -261,7 +271,7 @@ fn tool_check(args: &Value) -> ToolResult {
             .and_then(Value::as_str)
             .map(str::to_string)
             .or_else(|| std::env::var("SHAKEITS_Z3").ok())
-            .unwrap_or_else(|| "z3".into()),
+            .unwrap_or_else(default_z3),
     );
     let timeout = args.get("timeout").and_then(Value::as_u64).unwrap_or(10) as u32;
     let module = parse_module_as(&i.src, i.lang);
