@@ -1,5 +1,10 @@
 # ShakeITS
 
+> [!WARNING]
+> **ShakeITS is a research preview.** It is experimental and unsound in known
+> ways (listed in [docs/DESIGN.md](docs/DESIGN.md)). Proofs can be wrong, APIs
+> and syntax may change without notice, and it is not for production assurance.
+
 **Machine-checked contracts for TypeScript and JavaScript, with a core in Rust.**
 
 ShakeITS brings the idea behind Anthropic's [Rattle](https://github.com/anthropics/rattle)
@@ -8,7 +13,7 @@ a human reviews the contract, and a machine proves the code meets it. It is
 meant for code written by AI agents, where reading every line is not
 realistic but reading the contracts is.
 
-> **Status: v0, experimental.** It proves small, pure functions over
+> **Status: v0.1, research preview.** It proves small, pure functions over
 > `number`, `boolean`, `string`, `number[]` and immutable objects of those. See [what it can't do yet](#limits) and
 > [docs/DESIGN.md](docs/DESIGN.md) for the assumptions behind it.
 > [Leia em português](README.pt-BR.md).
@@ -383,13 +388,16 @@ v0 is a working skeleton, not a sound verifier for real code yet:
    so contracts are real syntax, type-checked like any expression, with an LSP.
 2. ~~Strict mode that rejects `any`, casts and other holes in TypeScript's types.~~
    Done: see [Strict mode](#strict-mode).
-4. Strings, objects and immutable records; IEEE 754 numbers.
-5. Lean 4 back end for obligations Z3 can't do, with proofs written by agents.
+3. ~~Strings, objects and immutable records.~~ Done: see
+   [Strings and objects](#strings-and-objects). Open: IEEE 754 numbers.
+4. Lean 4 back end for obligations Z3 can't do, with proofs written by agents.
    Export is done (see [above](#hard-obligations-lean-4)); checking finished
    proofs back is not.
-6. Agent Skills and an MCP server so Claude can write and fix proofs, and
-   fill in stale `@context` blocks during `shakeits build`.
-7. ~~`npm` package with prebuilt binaries.~~ Done: see [Install](#install).
+5. ~~Agent Skills and an MCP server so Claude can write and fix proofs.~~ Done:
+   the skill is in [`skills/shakeits`](skills/shakeits) and the server in
+   [`crates/shakeits_mcp`](crates/shakeits_mcp). Open: fill in stale `@context`
+   blocks during `shakeits build`.
+6. ~~`npm` package with prebuilt binaries.~~ Done: see [Install](#install).
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the reasoning and the open questions.
 

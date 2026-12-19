@@ -16,7 +16,7 @@ use shakeits_syntax::{Lang, build, parse_module_as, stamp_contexts};
 use shakeits_verify::{Verdict, check, plan};
 
 const USAGE: &str = "\
-shakeits: prove TypeScript/JavaScript functions meet their contracts
+shakeits: prove TypeScript/JavaScript functions meet their contracts (research preview)
 
 USAGE:
     shakeits check [OPTIONS] <FILE>...   verify every function that has a contract

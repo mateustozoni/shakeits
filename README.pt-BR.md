@@ -1,23 +1,30 @@
 # ShakeITS
 
+> [!WARNING]
+> **O ShakeITS é uma prévia de pesquisa (research preview).** Ele é experimental
+> e não é sólido de formas conhecidas (listadas em
+> [docs/DESIGN.md](docs/DESIGN.md)). Provas podem estar erradas, APIs e sintaxe
+> podem mudar sem aviso, e ele não serve para garantia de produção.
+
 **Contratos verificados por máquina para TypeScript e JavaScript, com núcleo em Rust.**
 
-O ShakeITS leva a ideia do [Rattle](https://github.com/anthropics/rattle), da
-Anthropic, para o TypeScript: cada função traz um contrato (`@requires` /
-`@ensures`), uma pessoa revisa o contrato e a máquina prova que o código o
-cumpre. O alvo é código escrito por agentes de IA, em que ler cada linha não é
-realista, mas ler os contratos é.
+O ShakeITS leva para o TypeScript a ideia por trás do
+[Rattle](https://github.com/anthropics/rattle), da Anthropic: cada função traz
+um contrato (`@requires` / `@ensures`), uma pessoa revisa o contrato e uma
+máquina prova que o código o cumpre. Ele foi pensado para código escrito por
+agentes de IA, em que ler cada linha não é realista, mas ler os contratos é.
 
-> **Estado: v0, experimental.** Prova funções pequenas e puras com `number`,
-> `boolean` e `number[]`. Os limites e as suposições estão no
-> [README em inglês](README.md#limits) e em [docs/DESIGN.md](docs/DESIGN.md).
+> **Status: v0.1, research preview.** Prova funções pequenas e puras sobre `number`,
+> `boolean`, `string`, `number[]` e objetos imutáveis desses tipos. Veja
+> [o que ainda não faz](#limites) e [docs/DESIGN.md](docs/DESIGN.md) para as
+> suposições por trás dele. [Read in English](README.md).
 
 ```ts
 // get.sts
 @requires Number.isInteger(index) && index >= 0 && index < xs.length
 @ensures result === xs[index]
 export function get(xs: readonly number[], index: number): number {
-  return xs[index]!; // sem checagem em tempo de execução: quem chama precisa provar
+  return xs[index]!; // no runtime check: every caller must prove the index is valid
 }
 ```
 
@@ -25,70 +32,406 @@ export function get(xs: readonly number[], index: number): number {
 $ shakeits check get.sts
 get.sts
   ✓ get (3 obligations)
+
+3 proved, 0 failed, 0 unknown, 0 functions skipped
 ```
 
-## Três formas de escrever contratos
+Quando uma prova falha, você recebe um contraexemplo concreto:
+
+```console
+$ shakeits check examples/bugs.sts
+  ✗ last (1 obligations)
+      ✗ examples/bugs.sts:13: array index is an integer within bounds — counterexample: xs.length = 0
+```
+
+## Três formas de escrever um contrato
 
 | Arquivo | Forma do contrato | Válido sem o ShakeITS? |
 | --- | --- | --- |
-| `.sts` (dialeto ShakeITS) | linhas `@requires` / `@ensures` acima da função | Não: `shakeits build` gera o `.ts` |
-| `.ts` | as mesmas tags dentro de um comentário `/** ... */` | Sim, bom para adotar aos poucos |
-| `.js` / `.mjs` | comentário JSDoc, tipos via `@param {T}` / `@returns {T}` | Sim, roda direto em Node, Bun ou Deno |
+| `.sts` (dialeto do ShakeITS) | linhas `@requires` / `@ensures` acima da função | Não: `shakeits build` gera um `.ts` a partir dele |
+| `.ts` | as mesmas tags dentro de um comentário `/** ... */` | Sim, bom para adoção gradual |
+| `.js` / `.mjs` | comentário JSDoc, com tipos de `@param {T}` / `@returns {T}` | Sim, roda como está no Node, Bun ou Deno |
 
-## `@context`: o "porquê", sempre atualizado
+```js
+/**
+ * @param {number[]} xs
+ * @param {number} index
+ * @returns {number}
+ * @requires Number.isInteger(index) && index >= 0 && index < xs.length
+ * @ensures result === xs[index]
+ */
+export function get(xs, index) {
+  return xs[index];
+}
+```
 
-Além dos contratos, um bloco `@context` ... `@end` explica por que a função
-existe e do que ela depende, para a próxima pessoa ou modelo que mexer nela.
-Ele leva um carimbo (`@context #67e33ddc`) com a impressão digital do código e
-dos contratos. Se o código muda e o contexto não, o `shakeits check` avisa
-que o contexto está desatualizado.
+As três formas viram a mesma representação interna e as mesmas provas.
+
+## `@context`: o "porquê", sincronizado com o código
+
+Os contratos dizem *o que* uma função garante. Um bloco `@context` diz *por que*
+ela existe e do que depende, para a próxima pessoa ou modelo que mexer nela:
+
+```ts
+@context #67e33ddc
+Discounts are in percent (0..100), never as a fraction. Checkout calls this
+after the coupon was validated, so `percent` is already in range.
+@end
+@requires price >= 0 && percent >= 0 && percent <= 100
+@ensures result >= 0 && result <= price
+export function applyDiscount(price: number, percent: number): number { ... }
+```
+
+Nos arquivos `.ts` e `.js`, o mesmo bloco vai no comentário de documentação
+(`@context` ... `@end`, ou até a próxima tag). Ele funciona em qualquer função,
+mesmo fora do subconjunto que o ShakeITS consegue provar.
+
+A etiqueta `#67e33ddc` é uma impressão digital do código e dos contratos da
+função (mudanças de espaço em branco não contam). Quando o código muda e o
+contexto não, a etiqueta deixa de bater e o contexto fica **desatualizado**
+(*stale*):
 
 ```console
-$ shakeits context arquivo.sts            # lista: faltando, sem carimbo, ok, desatualizado
-$ shakeits context --prompt arquivo.sts   # gera o prompt para a LLM reescrever o contexto
-$ shakeits context --stamp arquivo.sts    # depois de revisar, grava o carimbo novo
-$ shakeits check --require-context ...    # no CI: contexto faltando ou velho quebra o build
+$ shakeits check examples/context.sts
+  ✓ applyDiscount (2 obligations)
+      ⚠ examples/context.sts:4: @context is stale (stamped #67e33ddc, code is now #6a0361fd): update it, then `shakeits context --stamp examples/context.sts`
 ```
+
+| Comando | O que faz |
+| --- | --- |
+| `shakeits context FILE...` | Lista o `@context` de cada função como faltando, sem etiqueta, atualizado ou desatualizado; sai com código diferente de zero se algum faltar ou estiver desatualizado |
+| `shakeits context --prompt FILE...` | Imprime um prompt pronto para enviar, por função faltando ou desatualizada (código, contratos e contexto antigo), pedindo a uma LLM que escreva o novo bloco |
+| `shakeits context --stamp FILE...` | Depois que você (ou o agente) revisou o texto, grava a impressão digital atual |
+| `shakeits check --require-context` | Faz um contexto faltando, sem etiqueta ou desatualizado reprovar o build, para CI |
+
+`shakeits build` mantém cada contexto como um comentário `/** @context ... */` no
+`.ts` gerado, para que o editor o mostre ao passar o mouse.
+
+## Strings e objetos
+
+Tipos suportados: `number`, `boolean`, `string`, `number[]` / `readonly number[]`,
+`void`, e objetos imutáveis: um literal de tipo, ou um `type` / `interface`
+declarado no mesmo arquivo, cujos campos são `number`, `boolean`, `string`,
+`number[]` ou objetos aninhados (`readonly` é aceito e ignorado; campos
+opcionais, métodos, `extends` e genéricos não). Em `.js`, escreva objetos inline
+no JSDoc: `@param {{x: number, name: string}} p`.
+
+```ts
+type Point = { readonly x: number; readonly y: number };
+
+@ensures result.x === p.y && result.y === p.x
+export function swap(p: Point): Point {
+  return { x: p.y, y: p.x };
+}
+
+@requires s.length > 0
+@ensures result.length === 1 && s.startsWith(result)
+export function firstChar(s: string): string {
+  return s[0];
+}
+```
+
+Strings: literais, template literals (só com partes de string), `===`/`!==`,
+`+`, `< <= > >=`, `.length`, `s[i]` e `s.charAt(i)` (o índice precisa estar
+provadamente dentro dos limites, como em arrays; o resultado é uma string de um
+caractere), `startsWith`, `endsWith`, `includes`, `indexOf` (um argumento, `-1`
+quando ausente) e `slice(a)` / `slice(a, b)`. Os argumentos de `slice` precisam
+ser inteiros não negativos comprovadamente: o JS conta índices negativos a
+partir do fim, e o ShakeITS não modela isso em silêncio. Não há conversão
+implícita de número para string: `"a" + 1` e `` `${n}` `` com um número são
+erros. Strings são sequências de unidades de código UTF-16, como em JavaScript
+(veja A16 em DESIGN).
+
+Objetos não são valores do SMT: cada um é achatado em uma constante do solver
+por campo, então `p.x`, `result.x`, literais de objeto (também aninhados) e
+`c ? p : q` funcionam, e um objeto pode ser passado e devolvido a outras funções
+verificadas. `===` em objetos é igualdade de referência em JS, então é
+rejeitado: compare os campos. Atribuir a um campo também é rejeitado: crie um
+objeto novo.
+
+## Laços e quantificadores
+
+Um laço precisa de um `@invariant`: o que é verdade toda vez que a condição do
+laço é testada. Em `.sts` ele vai nas linhas logo acima do `while` ou `for`; em
+`.ts` e `.js`, em comentários `// @invariant ...` ali. Os contratos podem falar
+sobre intervalos inteiros com `forall(lo, hi, k => ...)` e
+`exists(lo, hi, k => ...)` (inteiros `lo <= k < hi`) e `implies(a, b)`:
+
+```ts
+@requires xs.length > 0
+@ensures forall(0, xs.length, k => xs[k] <= result)
+@ensures exists(0, xs.length, k => xs[k] === result)
+export function max(xs: readonly number[]): number {
+  let m = xs[0];
+  @invariant Number.isInteger(i) && 1 <= i && i <= xs.length
+  @invariant forall(0, i, k => xs[k] <= m)
+  @invariant exists(0, i, k => xs[k] === m)
+  for (let i = 1; i < xs.length; i++) {
+    if (xs[i] > m) {
+      m = xs[i];
+    }
+  }
+  return m;
+}
+```
+
+O ShakeITS verifica que cada invariante vale quando o laço é alcançado e que
+mais uma iteração o mantém verdadeiro; depois do laço, ele sabe apenas os
+invariantes e que a condição é falsa. Escreva `Number.isInteger(i)` para
+contadores: isso permite que o solver raciocine sobre eles como inteiros, o que
+é bem mais rápido.
+
+Em `@ensures`, um parâmetro sempre significa o valor que quem chamou passou,
+mesmo que o corpo o reatribua.
+
+## Modo estrito
+
+Uma prova só vale o que o código pressupõe. O TypeScript deixa o código sair do
+próprio sistema de tipos, então uma prova pode se apoiar num valor que ninguém
+checou. `shakeits check --strict` aponta esses buracos no arquivo inteiro, não
+só nas funções com contrato:
+
+| Regra | Marca |
+| --- | --- |
+| `no-any` | uma anotação de tipo `any` |
+| `no-cast` | um cast `as` (exceto `as const`) ou uma asserção `<T>x` |
+| `no-non-null` | um `!` de non-null, exceto diretamente num índice: `xs[i]!` |
+| `no-ts-ignore` | comentários `@ts-ignore`, `@ts-expect-error` ou `@ts-nocheck` |
+| `no-eval` | `eval(...)`, `Function(...)` ou `new Function(...)` |
+| `no-declare` | uma função, variável ou módulo ambiente `declare` (o valor dele é confiado, não calculado) |
+
+```console
+$ shakeits check --strict examples/strict.ts
+examples/strict.ts
+  ✗ examples/strict.ts:3: [no-any] `any` disables type checking: use a precise type, or `unknown` and narrow it
+  ✗ examples/strict.ts:9: [no-non-null] non-null `!` is trusted without a check: only `xs[i]!` is allowed, because ShakeITS proves the bounds
+  ...
+```
+
+Cada achado conta como falha (status de saída 1, `ok: false` em `--json`, e
+`strict` lista os achados por arquivo). `xs[i]!` é permitido porque o ShakeITS
+prova os limites do próprio `xs[i]`. Para ligar o modo estrito num projeto,
+defina `strict = true` em `[check]` no `shakeits.toml`. A ferramenta MCP
+`shakeits_check` aceita `"strict": true` para o mesmo resultado.
+
+O que o modo estrito garante: dentro do arquivo verificado, nenhum dos buracos
+acima aparece, então os tipos que o ShakeITS lê das anotações são os tipos para
+os quais o código foi escrito. O que ele não garante: veja
+[DESIGN.md, A15](docs/DESIGN.md). Em especial, módulos importados não são
+verificados, e o `tsc` ainda precisa passar.
+
+## O que é verificado
+
+Para toda função com contrato (ou marcada com `@verify`), o ShakeITS prova:
+
+- cada `@ensures` vale em todo `return`, assumindo o `@requires`;
+- cada leitura de array `xs[i]` usa um índice inteiro dentro dos limites (em JS,
+  uma leitura fora dos limites dá `undefined` em silêncio);
+- nenhuma divisão por zero (em JS, ela dá `Infinity` ou `NaN` em silêncio);
+- todo `console.assert(...)` vale (como prova, não como checagem em tempo de execução);
+- toda chamada a outra função satisfaz o `@requires` dela, e então só o
+  `@ensures` dela é assumido sobre o resultado. Os corpos nunca são embutidos,
+  então cada função é provada uma vez, isoladamente;
+- todo caminho retorna um valor.
 
 ## Instalação
 
-Escolha uma. Todas já trazem o `shakeits`, o `shakeits-mcp` e (as duas
-primeiras) o [Z3](https://github.com/Z3Prover/z3), sem mais nada para instalar.
+Escolha uma. Cada uma coloca `shakeits`, `shakeits-mcp` e (nas duas primeiras)
+um [Z3](https://github.com/Z3Prover/z3) incluído, então não há mais nada para
+configurar.
 
 ```console
 $ curl -fsSL https://raw.githubusercontent.com/mateustozoni/shakeits/main/install.sh | sh   # Linux, macOS
 $ irm https://raw.githubusercontent.com/mateustozoni/shakeits/main/install.ps1 | iex         # Windows (PowerShell)
-$ npm i -g @gadoscript/shakeits
-$ cargo install --git https://github.com/mateustozoni/shakeits shakeits_cli shakeits_mcp    # do código; precisa do z3 no PATH
+$ npm i -g @gadoscript/shakeits                                                             # or: npx @gadoscript/shakeits check file.sts
+$ cargo install --git https://github.com/mateustozoni/shakeits shakeits_cli shakeits_mcp    # from source; needs z3 on PATH
 ```
 
-O script instala em `~/.shakeits/bin` e avisa se precisar pôr isso no `PATH`.
-Use `SHAKEITS_VERSION=v0.1.0` para escolher a versão.
+O script instala em `~/.shakeits/bin` e avisa se isso precisa estar no `PATH`.
+Defina `SHAKEITS_VERSION=v0.1.0` para escolher uma versão.
 
 Depois:
 
 ```console
-$ shakeits doctor            # versão, z3 e configuração; diz o que falta
-$ shakeits init meu-projeto  # shakeits.toml, hello.sts, AGENTS.md, CLAUDE.md
-$ cd meu-projeto && shakeits check hello.sts
-$ shakeits update            # depois: troca o binário pela última versão
-$ shakeits check --json hello.sts   # saída para ferramentas e agentes
+$ shakeits doctor            # version, z3 and config; says what is missing
+$ shakeits init my-project   # shakeits.toml, hello.sts, AGENTS.md, CLAUDE.md
+$ cd my-project && shakeits check hello.sts
+$ shakeits update            # later: replace the binary with the latest release
+$ shakeits update --version v0.1.0
 ```
 
-Configurações opcionais ficam em `shakeits.toml` (procurado a partir da pasta
-atual para cima).
+`shakeits build` apaga as linhas de contrato substituindo-as por espaços em
+branco, em vez de removê-las, então os números de linha da saída `.ts` batem
+com o código `.sts` e nenhum source map é necessário.
 
-### Skill para agentes e servidor MCP
+Opções de `check`: `--z3 <caminho>` (ou `SHAKEITS_Z3`), `--timeout <segundos>`,
+`--json` (saída legível por máquina para ferramentas e agentes),
+`--emit-lean <dir>` (veja [Lean 4](#obrigações-difíceis-lean-4)),
+`--emit-smt <dir>` para guardar cada obrigação de prova como arquivo SMT-LIB,
+`--require-context` e `--strict` (veja [Modo estrito](#modo-estrito)). Elas
+também podem ser definidas no `shakeits.toml` (procurado a partir da pasta
+atual, subindo):
+
+```toml
+[z3]
+path = "z3"        # default: $SHAKEITS_Z3, a z3 next to shakeits, then PATH
+timeout = 10
+
+[check]
+require_context = false
+strict = false
+```
+
+### Skill para agentes
+
+Para Claude Code e outros agentes que leem as
+[Agent Skills](https://agentskills.io), instale a skill no seu projeto:
 
 ```console
-$ shakeits init --skill      # grava .claude/skills/shakeits/ (ou: cp -r skills/shakeits .claude/skills/)
-$ claude mcp add shakeits -- shakeits-mcp
+$ shakeits init --skill        # writes .claude/skills/shakeits/
 ```
 
-A skill ensina o ciclo escrever, checar e corrigir, a ler contraexemplos e a
-manter o `@context` em dia. O servidor MCP expõe `check`, `build` e `@context`
-como ferramentas.
+ou copie na mão: `cp -r skills/shakeits <seu projeto>/.claude/skills/` (use
+`~/.claude/skills/` para todos os projetos). Ela ensina o ciclo de escrever,
+checar e corrigir, a ler contraexemplos e a manter o `@context` atualizado. Rode
+`shakeits init --skill` de novo depois de `shakeits update` para atualizá-la. O
+`AGENTS.md` deste repositório e o que `shakeits init` cria apontam os agentes
+para ela.
+
+## Uso com Claude Code / clientes MCP
+
+`shakeits-mcp` é um servidor Model Context Protocol (stdio) que permite a um
+agente verificar, construir e manter o `@context` sem precisar chamar o shell:
+
+Os métodos de instalação acima já o incluem:
+
+```console
+$ claude mcp add shakeits -- shakeits-mcp
+$ claude mcp add shakeits -- npx -y -p @gadoscript/shakeits shakeits-mcp   # npm, without a global install
+```
+
+Outros clientes MCP usam o mesmo comando na configuração JSON:
+
+```json
+{
+  "mcpServers": {
+    "shakeits": { "command": "shakeits-mcp" }
+  }
+}
+```
+
+Ferramentas (cada uma recebe `path`, ou `source` mais `lang` com `sts`, `ts` ou
+`js`): `shakeits_check` (veredito, linha, descrição e contraexemplo por
+obrigação, mais a desatualização do `@context`; opcionais `z3`, `timeout` e
+`strict`), `shakeits_build`, `shakeits_context_status`,
+`shakeits_context_prompt` e `shakeits_stamp` (só `path`; reescreve o arquivo).
+Ele usa o Z3 incluído, ou um no `PATH` (ou defina `SHAKEITS_Z3`).
+
+## Obrigações difíceis: Lean 4
+
+Quando o Z3 responde `unknown` ou estoura o tempo limite (aritmética não linear,
+quantificadores complicados), a obrigação não precisa ficar em aberto. Exporte-a
+como um teorema do Lean 4 e prove-o lá:
+
+```sh
+shakeits check --emit-lean lean/ src/mathy.sts   # unproved and refuted obligations
+shakeits check --emit-lean lean/ --lean-all ...  # every obligation
+```
+
+`lean/` vira um projeto [Lake](https://github.com/leanprover/lean4/tree/master/src/lake)
+que depende do [Mathlib](https://github.com/leanprover-community/mathlib4)
+(necessário para `ℝ`). Cada obrigação vira `lean/Obligations/<função>_<n>.lean`:
+um teorema cujas hipóteses `h1`, `h2`, ... são os fatos assumidos e cujo objetivo
+é a afirmação, com prova `sorry`. `number` vira `ℝ`, inteiros viram `ℤ`, arrays
+viram `ℤ → ℝ`, e `Number.isInteger(x)` vira `∃ k : ℤ, x = k`. Substitua o `sorry`
+por uma prova (feita por uma pessoa ou por um agente: veja
+[`skills/shakeits/references/lean.md`](skills/shakeits/references/lean.md)) e
+depois rode `lake build`. As obrigações que o Z3 *refutou* também são exportadas,
+marcadas no comentário de documentação: elas são falsas, então corrija o código.
+Reexportar mantém os arquivos cujo enunciado não mudou, então provas prontas
+sobrevivem.
+
+A ferramenta MCP `shakeits_check` aceita `lean: true` (e `lean_all: true`) e
+devolve os teoremas em `structuredContent.lean`.
+
+O ShakeITS ainda não confere as provas Lean de volta: a tradução é confiada, e
+um `lake build` limpo, sem `sorry`, é a sua evidência, não a saída do ShakeITS.
+
+## Como funciona
+
+```
+.sts / .ts / .js ──oxc parser──▶ AST ──lower──▶ ShakeITS IR ──symbolic execution──▶ obligations ──▶ Z3
+                   (contracts                     (owned,                           (SMT-LIB 2)
+                    pulled out first)              tiny subset)
+```
+
+| Crate | Papel |
+| --- | --- |
+| [`shakeits_syntax`](crates/shakeits_syntax) | Lê os contratos (sintaxe nativa e comentários de documentação), analisa TS/JS com o [oxc](https://oxc.rs) e rebaixa o subconjunto suportado para a IR |
+| [`shakeits_verify`](crates/shakeits_verify) | Execução simbólica da IR em obrigações de prova, e o executor do Z3 |
+| [`shakeits_cli`](crates/shakeits_cli) | O comando `shakeits` |
+| [`shakeits_mcp`](crates/shakeits_mcp) | O servidor `shakeits-mcp`: as mesmas verificações como ferramentas [MCP](https://modelcontextprotocol.io) |
+
+## Limites
+
+A v0 é um esqueleto funcional, não um verificador sólido para código real ainda:
+
+- **`number` é modelado como um real matemático.** Arredondamento de ponto
+  flutuante, `NaN`, `Infinity` e `-0` são ignorados, então uma prova sobre
+  `0.1 + 0.2` pode estar errada. A modelagem IEEE 754 está no roteiro.
+- Só `number`, `boolean`, `string`, `number[]` / `readonly number[]`, `void` e
+  objetos imutáveis desses tipos. Sem classes, genéricos, uniões, campos
+  opcionais, arrays de strings ou de objetos, nem igualdade de objetos.
+- Strings: sem `split`, `replace`, `trim`, `toUpperCase`, expressões regulares,
+  índices negativos em `slice`, nem conversão de número para string.
+- Laços: só `while` e `for (init; cond; update)`, sem `break`/`continue`, sem
+  prova de terminação. Sem mutação de arrays nem de campos de objetos.
+- As linhas de contrato `.sts` são encontradas por uma pré-passagem baseada em
+  linhas, não por um parser de verdade.
+- Os tipos não são checados pelo próprio ShakeITS: rode também o `tsc` (ou o
+  `tsc-rs`).
+- A terminação não é provada (só correção parcial).
+
+## Roteiro
+
+1. Mover o front end para um fork do [tsc-rs](https://github.com/pingdotgg/ts-rust),
+   para que os contratos sejam sintaxe real, checada por tipos como qualquer
+   expressão, com um LSP.
+2. ~~Modo estrito que rejeita `any`, casts e outros buracos nos tipos do TypeScript.~~
+   Feito: veja [Modo estrito](#modo-estrito).
+3. ~~Strings, objetos e registros imutáveis.~~ Feito: veja
+   [Strings e objetos](#strings-e-objetos). Em aberto: números IEEE 754.
+4. Back end em Lean 4 para obrigações que o Z3 não resolve, com provas escritas
+   por agentes. A exportação está pronta (veja [acima](#obrigações-difíceis-lean-4));
+   reconferir as provas prontas ainda não.
+5. ~~Agent Skills e um servidor MCP para que o Claude possa escrever e corrigir
+   provas.~~ Feito: a skill está em [`skills/shakeits`](skills/shakeits) e o
+   servidor em [`crates/shakeits_mcp`](crates/shakeits_mcp). Em aberto: preencher
+   os blocos `@context` desatualizados durante o `shakeits build`.
+6. ~~Pacote `npm` com binários pré-compilados.~~ Feito: veja [Instalação](#instalação).
+
+Veja [docs/DESIGN.md](docs/DESIGN.md) para o raciocínio e as questões em aberto.
+
+## Trabalhos relacionados
+
+- [Rattle](https://github.com/anthropics/rattle): a inspiração; verifica uma
+  linguagem parecida com Rust até os bytes x86.
+- [LemmaScript](https://github.com/midspiral/LemmaScript): traduz TypeScript
+  anotado para Dafny ou Lean.
+- [Dafny](https://dafny.org), [Verus](https://github.com/verus-lang/verus),
+  [Prusti](https://github.com/viperproject/prusti-dev): verificadores baseados em
+  contratos para outras linguagens.
+
+## Projetos upstream
+
+[Rattle](https://github.com/anthropics/rattle) e
+[tsc-rs](https://github.com/pingdotgg/ts-rust) são acompanhados como submódulos
+git fixados em `third_party/`, então trocar para uma nova versão upstream, ou
+voltar a uma antiga, é um comando só: `scripts/upstream.sh use tsc-rs v0.8.0`.
+Eles são opcionais e não são necessários para compilar. Veja
+[third_party/README.md](third_party/README.md).
 
 ## Licença
 
-[Apache 2.0](LICENSE), a mesma do Rattle e do TypeScript.
+[Apache License 2.0](LICENSE), a mesma licença do Rattle e do TypeScript. Veja
+[CONTRIBUTING.md](CONTRIBUTING.md).

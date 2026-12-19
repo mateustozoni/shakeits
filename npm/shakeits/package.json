@@ -1,7 +1,7 @@
 {
   "name": "@gadoscript/shakeits",
   "version": "0.1.0",
-  "description": "Machine-checked contracts (@requires / @ensures) for TypeScript and JavaScript, proved with Z3.",
+  "description": "Machine-checked contracts (@requires / @ensures) for TypeScript and JavaScript, proved with Z3. Research preview: experimental, APIs may change.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
