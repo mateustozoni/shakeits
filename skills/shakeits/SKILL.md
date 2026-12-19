@@ -177,6 +177,10 @@ above the loop (`// @decreases ...` in `.ts`/`.js`): an integer that is `>= 0`
 while the loop runs and strictly smaller every iteration, e.g. `n - i`. The
 output then says `terminates`; `shakeits check --require-termination` demands
 it. Failures say "loop measure ... is non-negative" or "strictly decreases".
+Recursive functions (also mutually recursive ones) take a function-level
+`@decreases EXPR` beside `@requires`: every function in the cycle needs one, and
+each recursive call must keep it `>= 0` and strictly below the caller's measure at
+entry ("recursive call to `f` decreases the measure").
 `%` needs `Number.isInteger` on both operands and a non-zero divisor; `Math.abs`,
 `min`, `max`, `floor`, `ceil`, `trunc` are supported.
 
@@ -211,6 +215,7 @@ postcondition after the loop.
 | `x = -1` on a postcondition | with that input the code returns something the `@ensures` forbids; fix the code if the contract is right |
 | `xs.length = 0` on an index | the code reads `xs[...]` of an empty array; add a guard or an `@requires xs.length > 0` the callers can meet |
 | `index = 0.25` | the index is not an integer; require `Number.isInteger(index)` |
+| `recursive call to `f` decreases the measure` fails | the argument is not smaller than the parameter in the `@decreases` measure; fix the argument or the measure |
 | a name you do not recognise | a callee's result; the callee's `@ensures` is too weak for what you need |
 | `?` instead of `✗` | Z3 gave up: see `references/errors.md` (timeouts, nonlinear arithmetic) |
 

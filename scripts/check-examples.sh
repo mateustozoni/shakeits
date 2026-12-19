@@ -19,10 +19,10 @@ $bin check --strict examples/safe_index.sts
 
 out=$($bin check examples/bugs.sts || true)
 echo "$out"
-echo "$out" | grep -q " 8 failed" || { echo "bugs.sts: expected 8 failures"; exit 1; }
+echo "$out" | grep -q " 9 failed" || { echo "bugs.sts: expected 9 failures"; exit 1; }
 
 # Termination: every loop in these has a @decreases; one without fails --require-termination.
-$bin check --require-termination examples/loops.js examples/math.sts
+$bin check --require-termination examples/loops.js examples/math.sts examples/recursion.sts
 out=$($bin check examples/loops.sts)
 echo "$out" | grep -q "✓ allNonNegative .*terminates" || { echo "loops.sts: allNonNegative should be reported as terminating"; exit 1; }
 tmp=$(mktemp -d)

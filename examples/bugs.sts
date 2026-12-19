@@ -66,3 +66,14 @@ export function badDecreases(n: number): number {
   }
   return i;
 }
+
+// Termination of recursion: the argument does not get smaller (`n + 1`).
+@requires Number.isInteger(n) && n >= 0
+@ensures result >= 0
+@decreases n
+export function badRecursion(n: number): number {
+  if (n > 100) {
+    return 0;
+  }
+  return badRecursion(n + 1);
+}

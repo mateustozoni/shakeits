@@ -461,7 +461,7 @@ fn tool_check(args: &Value) -> ToolResult {
                 "counterexample": cex, "reason": reason
             }));
         }
-        let terminates = ok && f.loops > 0 && f.terminates;
+        let terminates = ok && (f.loops > 0 || f.recursive) && f.terminates;
         text.push_str(&format!(
             "\n  {} {} ({} obligations{}){details}",
             if ok { "✓" } else { "✗" },

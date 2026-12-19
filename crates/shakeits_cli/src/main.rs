@@ -582,7 +582,7 @@ fn run_check(args: &[String]) -> ExitCode {
             }
             // "terminates" is a claim about loops: only made for functions
             // that have some, and only when every obligation was proved.
-            let terminates = ok && f.loops > 0 && f.terminates;
+            let terminates = ok && (f.loops > 0 || f.recursive) && f.terminates;
             jfn.terminates = terminates;
             let mark = if ok { "✓" } else { "✗" };
             let tag = if terminates { ", terminates" } else { "" };

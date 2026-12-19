@@ -113,6 +113,24 @@ pub(crate) fn lower_function<'a>(
         .map(|(text, l)| lower_contract_expr(text, *l, true))
         .collect::<R<Vec<_>>>()?;
 
+    if contract.decreases.len() > 1 {
+        return err(
+            contract.decreases[1].1,
+            format!("`{name}` takes at most one `@decreases` measure"),
+        );
+    }
+    let decreases = contract
+        .decreases
+        .first()
+        .map(|(text, l)| {
+            if text.is_empty() {
+                err(*l, "`@decreases` needs an expression")
+            } else {
+                lower_contract_expr(text, *l, false)
+            }
+        })
+        .transpose()?;
+
     let body = match &f.body {
         Some(b) => Lower {
             lines,
@@ -130,6 +148,7 @@ pub(crate) fn lower_function<'a>(
         ret,
         requires,
         ensures,
+        decreases,
         body,
         line,
         verify: contract.verify,

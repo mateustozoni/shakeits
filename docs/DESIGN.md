@@ -260,7 +260,25 @@ lets recursion through, at the price of proving partial correctness only.
   checked modularly, so the claim is "given the callees' contracts". Loops
   without `@decreases` stay partial correctness. `shakeits check
   --require-termination` (`[check] require_termination`) fails functions that
-  cannot be reported as terminating. Recursion has no `@decreases` yet.
+  cannot be reported as terminating. Recursion: see A25.
+- **A25. Recursion terminates through a function-level `@decreases`.** Calls
+  to verified functions are modular (A8), so recursion needs no extra rule for
+  correctness: the callee's `@ensures` is the induction hypothesis. For
+  termination, a function-level `@decreases EXPR` (beside `@requires`, or in
+  its JSDoc) is an `Int` measure over the parameters. In every function of a
+  strongly connected component of the call graph (a function that calls itself
+  is a component of one), each call to a member of the same component gets two
+  obligations, under the caller's `@requires`, the path to the call and the
+  callee's `@requires` at the arguments: the callee's measure evaluated at the
+  arguments is `>= 0`, and strictly less than the caller's measure at entry.
+  This is the standard rule and is sound only because every member declares a
+  measure; the measures need not share a shape, but they are compared as
+  integers, so they must be comparable in meaning. If any member of the
+  component has no `@decreases` (or is not verified), none of them is reported
+  as terminating. Calls leaving the component need no obligation (the callee
+  terminates on its own, checked by the DFS of A24). Loops inside a recursive
+  function keep their own `@decreases`; the entry measure is a function of the
+  parameters' entry values, so it stays valid inside loops.
 
 ## Open questions
 

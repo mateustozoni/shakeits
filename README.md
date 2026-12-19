@@ -259,8 +259,28 @@ the loop runs and strictly smaller after every iteration (including after
 `@decreases` are still partial correctness only. `shakeits check
 --require-termination` (or `require_termination = true` under `[check]`) fails
 functions with a loop that has no measure, that recurse, or that call a
-function that may not terminate. Recursion has no measure yet. See
-`examples/loops.sts` and DESIGN.md A24.
+function that may not terminate. See `examples/loops.sts` and DESIGN.md A24.
+
+Recursive functions state a function-level `@decreases` next to `@requires` (in
+JSDoc for `.ts`/`.js`). At each recursive call ShakeITS proves the measure at the
+call's arguments is `>= 0` and strictly smaller than the measure at entry:
+
+```ts
+@requires Number.isInteger(n) && n >= 0
+@ensures result === n * (n + 1) / 2
+@decreases n
+export function sum(n: number): number {
+  if (n === 0) { return 0; }
+  return n + sum(n - 1);
+}
+```
+
+For mutual recursion every function in the cycle must declare a `@decreases`;
+each call compares the callee's measure (at its arguments) with the caller's
+measure at entry, so the measures must be comparable. Without a measure,
+recursion is still verified modularly (the callee's `@ensures` is the induction
+hypothesis) but is not reported as terminating. See `examples/recursion.sts`
+and DESIGN.md A25.
 
 ## `%` and `Math`
 
@@ -352,7 +372,8 @@ For every function with a contract (or tagged `@verify`), ShakeITS proves:
   `NaN`); not in [float mode](#floating-point-ieee-754), where `/` yields those
   values;
 - every loop with a `@decreases` terminates (the measure is `>= 0` and goes
-  down every iteration);
+  down every iteration), and so does every recursive function with a
+  `@decreases` (the measure shrinks at each recursive call);
 - every `console.assert(...)` holds (as a proof, not a runtime check);
 - every call to another function satisfies that function's `@requires`, and
   then only that function's `@ensures` is assumed about the result. Bodies are
@@ -623,8 +644,9 @@ v0 is a working skeleton, not a sound verifier for real code yet:
 - Strings: no `split`, `replace`, `trim`, `toUpperCase`, regular expressions,
   negative `slice` indices, or number-to-string conversion.
 - Loops: `while` and `for (init; cond; update)` only (`break`/`continue` work,
-  labels do not). Termination is proved only for loops with a `@decreases`
-  (never for recursion). `%` is only modelled on integers and `Math` on
+  labels do not). Termination is proved only for loops with a `@decreases` and
+  for recursion where every function of the cycle has a function-level
+  `@decreases` (an integer measure; no lexicographic tuples). `%` is only modelled on integers and `Math` on
   `abs/min/max/floor/ceil/trunc`. Only arrays you created locally can be
   mutated (`xs[i] = v` in bounds, `push`, `pop`); no mutation of parameters or
   object fields.
