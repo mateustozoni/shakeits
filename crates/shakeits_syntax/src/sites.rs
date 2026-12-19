@@ -3,8 +3,9 @@
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    ArrowFunctionExpression, BindingPattern, ClassElement, Declaration, Expression, ForStatement,
-    Function, MethodDefinitionKind, Statement, WhileStatement,
+    ArrowFunctionExpression, BindingIdentifier, BindingPattern, ClassElement, Declaration,
+    Expression, ForStatement, FormalParameters, Function, FunctionBody, MethodDefinitionKind,
+    Statement, TSTypeAnnotation, TSTypeParameterDeclaration, VariableDeclaration, WhileStatement,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -56,15 +57,75 @@ pub struct Sites {
     pub(crate) invariants: Vec<InvariantSite>,
 }
 
-enum Callable<'a> {
-    Function(&'a Function<'a>),
-    Arrow(&'a ArrowFunctionExpression<'a>),
+/// A borrowed view of either function syntax. Keep the original identifier,
+/// signature and body spans for both the checker and the proof front end.
+pub(crate) struct Callable<'a> {
+    pub id: Option<&'a BindingIdentifier<'a>>,
+    pub span: Span,
+    pub params: &'a FormalParameters<'a>,
+    pub return_type: Option<&'a TSTypeAnnotation<'a>>,
+    type_parameters: Option<&'a TSTypeParameterDeclaration<'a>>,
+    pub r#async: bool,
+    pub generator: bool,
+    pub arrow: bool,
+    pub body: Body<'a>,
+}
+
+pub(crate) enum Body<'a> {
+    Ambient,
+    Block(&'a FunctionBody<'a>),
+    Expression(&'a Expression<'a>),
+}
+
+impl<'a> Callable<'a> {
+    pub fn function(f: &'a Function<'a>) -> Self {
+        Self {
+            id: f.id.as_ref(),
+            span: f.span,
+            params: &f.params,
+            return_type: f.return_type.as_deref(),
+            type_parameters: f.type_parameters.as_deref(),
+            r#async: f.r#async,
+            generator: f.generator,
+            arrow: false,
+            body: f.body.as_deref().map_or(Body::Ambient, Body::Block),
+        }
+    }
+
+    fn arrow(f: &'a ArrowFunctionExpression<'a>) -> Self {
+        Self {
+            id: None,
+            span: f.span,
+            params: &f.params,
+            return_type: f.return_type.as_deref(),
+            type_parameters: f.type_parameters.as_deref(),
+            r#async: f.r#async,
+            generator: false,
+            arrow: true,
+            body: match f.body.as_function_body() {
+                Some(b) => Body::Block(b),
+                None => Body::Expression(f.body.as_expression().expect("concise arrow")),
+            },
+        }
+    }
+
+    pub fn binding(v: &'a VariableDeclaration<'a>) -> Option<Self> {
+        let [binding] = v.declarations.as_slice() else {
+            return None;
+        };
+        let BindingPattern::BindingIdentifier(id) = &binding.id else {
+            return None;
+        };
+        let mut f = initializer(binding.init.as_ref())?;
+        f.id = Some(id);
+        Some(f)
+    }
 }
 
 fn initializer<'a>(expr: Option<&'a Expression<'a>>) -> Option<Callable<'a>> {
     match expr?.without_parentheses() {
-        Expression::ArrowFunctionExpression(f) => Some(Callable::Arrow(f)),
-        Expression::FunctionExpression(f) => Some(Callable::Function(f)),
+        Expression::ArrowFunctionExpression(f) => Some(Callable::arrow(f)),
+        Expression::FunctionExpression(f) => Some(Callable::function(f)),
         _ => None,
     }
 }
@@ -73,6 +134,7 @@ struct Collector<'s> {
     source: &'s str,
     lines: LineIndex,
     comments: &'s [oxc_ast::Comment],
+    docs: contracts::Docs,
     native: std::collections::HashMap<u32, contracts::ContractText>,
     sites: Vec<ContractSite>,
     invariants: Vec<InvariantSite>,
@@ -81,9 +143,7 @@ struct Collector<'s> {
 
 impl Collector<'_> {
     fn contract(&mut self, start: u32) -> contracts::ContractText {
-        let mut c = contracts::doc_comment_before(self.source, self.comments, start)
-            .map(|(text, at)| contracts::parse_tags(text, self.lines.line(at)))
-            .unwrap_or_default();
+        let (_, mut c) = self.docs.remove(&start).unwrap_or_default();
         if let Some(n) = self.native.remove(&start) {
             c.merge(n);
         }
@@ -92,24 +152,15 @@ impl Collector<'_> {
 
     fn record(&mut self, start: u32, name: &str, f: Callable<'_>, class: Option<&str>) {
         self.name = class.map_or_else(|| name.to_owned(), |c| format!("{c}.{name}"));
-        let (params, types, ret, position) = match f {
-            Callable::Function(f) => {
-                let pos = f.body.as_ref().map_or(Position::Ambient, |body| {
-                    self.visit_function_body(body);
-                    Position::Block(body.span.start + 1)
-                });
-                (&f.params, &f.type_parameters, &f.return_type, pos)
+        let position = match f.body {
+            Body::Ambient => Position::Ambient,
+            Body::Block(body) => {
+                self.visit_function_body(body);
+                Position::Block(body.span.start + 1)
             }
-            Callable::Arrow(f) => {
-                self.visit_arrow_function_body(&f.body);
-                let pos = if let Some(expr) = f.body.as_expression() {
-                    Position::Expression(expr.span())
-                } else {
-                    Position::Block(f.body.span().start + 1)
-                };
-                (&f.params, &f.type_parameters, &f.return_type, pos)
-            }
+            Body::Expression(expr) => Position::Expression(expr.span()),
         };
+        let (params, types, ret) = (f.params, f.type_parameters, f.return_type);
         let c = self.contract(start);
         if c.requires.is_empty() && c.ensures.is_empty() {
             return;
@@ -206,9 +257,11 @@ pub fn contract_sites(source: &str, lang: Lang) -> Sites {
         _ => SourceType::ts(),
     };
     let ret = Parser::new(&allocator, src, source_type).parse();
+    let lines = LineIndex::new(src);
     let mut collector = Collector {
         source: src,
-        lines: LineIndex::new(src),
+        docs: contracts::index_docs(src, &ret.program.comments, &lines),
+        lines,
         comments: &ret.program.comments,
         native: stripped.contracts,
         sites: Vec::new(),
@@ -222,68 +275,53 @@ pub fn contract_sites(source: &str, lang: Lang) -> Sites {
             let start = stmt.span().start;
             let decl = match stmt {
                 Statement::ExportDeclaration(e) => Some(&e.declaration),
-                Statement::ExportDefaultDeclaration(e) => {
-                    if let oxc_ast::ast::ExportDefaultDeclarationKind::FunctionDeclaration(f) =
-                        &e.declaration
-                        && let Some(id) = &f.id
-                    {
-                        collector.record(start, id.name.as_str(), Callable::Function(f), None);
-                    }
-                    continue;
-                }
                 other => other.as_declaration(),
             };
-            match decl {
-                Some(Declaration::FunctionDeclaration(f)) => {
-                    if let Some(id) = &f.id {
-                        collector.record(start, id.name.as_str(), Callable::Function(f), None);
-                    }
+            // The type checker can additionally inspect mutable bindings
+            // and function expressions outside the proof subset.
+            let callable = match decl {
+                Some(Declaration::VariableDeclaration(v)) => Callable::binding(v),
+                _ => crate::top_level_function(stmt),
+            };
+            if let Some(f) = callable
+                && let Some(id) = f.id
+            {
+                collector.record(start, id.name.as_str(), f, None);
+            }
+            if let Some(class) = crate::top_level_class(stmt) {
+                let Some(class_id) = &class.id else { continue };
+                let name = class_id.name.as_str();
+                let invariants = collector.contract(start).invariants;
+                if !invariants.is_empty() {
+                    collector.invariants.push(InvariantSite {
+                        name: name.to_owned(),
+                        position: Position::Class(class.body.span.start + 1),
+                        invariants,
+                    });
                 }
-                Some(Declaration::VariableDeclaration(v)) => {
-                    if let [binding] = v.declarations.as_slice()
-                        && let BindingPattern::BindingIdentifier(id) = &binding.id
-                        && let Some(f) = initializer(binding.init.as_ref())
-                    {
-                        collector.record(start, id.name.as_str(), f, None);
-                    }
-                }
-                Some(Declaration::ClassDeclaration(class)) => {
-                    let Some(class_id) = &class.id else { continue };
-                    let name = class_id.name.as_str();
-                    let invariants = collector.contract(start).invariants;
-                    if !invariants.is_empty() {
-                        collector.invariants.push(InvariantSite {
-                            name: name.to_owned(),
-                            position: Position::Class(class.body.span.start + 1),
-                            invariants,
-                        });
-                    }
-                    for element in &class.body.body {
-                        let (key, f) = match element {
-                            ClassElement::MethodDefinition(m)
-                                if matches!(
-                                    m.kind,
-                                    MethodDefinitionKind::Method
-                                        | MethodDefinitionKind::Constructor
-                                ) && !m.computed
-                                    && m.value.body.is_some() =>
-                            {
-                                (&m.key, Callable::Function(&m.value))
-                            }
-                            ClassElement::PropertyDefinition(p) if !p.computed => {
-                                let Some(f) = initializer(p.value.as_ref()) else {
-                                    continue;
-                                };
-                                (&p.key, f)
-                            }
-                            _ => continue,
-                        };
-                        if let oxc_ast::ast::PropertyKey::StaticIdentifier(id) = key {
-                            collector.record(element.span().start, id.name.as_str(), f, Some(name));
+                for element in &class.body.body {
+                    let (key, f) = match element {
+                        ClassElement::MethodDefinition(m)
+                            if matches!(
+                                m.kind,
+                                MethodDefinitionKind::Method | MethodDefinitionKind::Constructor
+                            ) && !m.computed
+                                && m.value.body.is_some() =>
+                        {
+                            (&m.key, Callable::function(&m.value))
                         }
+                        ClassElement::PropertyDefinition(p) if !p.computed => {
+                            let Some(f) = initializer(p.value.as_ref()) else {
+                                continue;
+                            };
+                            (&p.key, f)
+                        }
+                        _ => continue,
+                    };
+                    if let oxc_ast::ast::PropertyKey::StaticIdentifier(id) = key {
+                        collector.record(element.span().start, id.name.as_str(), f, Some(name));
                     }
                 }
-                _ => {}
             }
         }
     }

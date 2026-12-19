@@ -83,6 +83,11 @@ export function get(xs, index) {
 
 As três formas viram a mesma representação interna e as mesmas provas.
 
+Também é possível anotar uma função de seta em uma `const` de nível superior,
+com expressão ou bloco. Declare cada função separadamente. Veja um exemplo
+[em .sts](examples/arrows.sts) e outro [em JavaScript com JSDoc](examples/arrows.js).
+Um contrato em uma declaração incompatível gera um erro.
+
 ## `@context`: o "porquê", sincronizado com o código
 
 Os contratos dizem *o que* uma função garante. Um bloco `@context` diz *por que*

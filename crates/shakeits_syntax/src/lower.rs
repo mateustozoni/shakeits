@@ -18,6 +18,7 @@ use oxc_ast::Comment;
 use crate::LineIndex;
 use crate::contracts::ContractText;
 use crate::ir::*;
+use crate::sites::{Body, Callable};
 
 type R<T> = Result<T, LowerError>;
 
@@ -39,6 +40,7 @@ pub(crate) type TypeEnv<'a> = HashMap<String, TypeDef<'a>>;
 /// Where a function body sits: at the top level, or in a class (DESIGN A29).
 pub(crate) enum Site {
     Function,
+    Arrow,
     /// A static method: no `this`.
     Static,
     /// An instance method: `this` is an object parameter with the class's fields.
@@ -61,7 +63,7 @@ pub(crate) enum ThisMode {
 }
 
 pub(crate) fn lower_function<'a>(
-    f: &ast::Function<'a>,
+    f: &Callable<'a>,
     contract: &ContractText,
     lines: &LineIndex,
     loops: &LoopCtx<'_>,
@@ -92,6 +94,12 @@ pub(crate) fn lower_function<'a>(
         params.push(("this".to_string(), Ty::Object(fields.clone())));
     }
     for p in &f.params.items {
+        if matches!(site, Site::Arrow) && p.initializer.is_some() {
+            return err(
+                line,
+                format!("`{name}`: default values for parameters are not supported"),
+            );
+        }
         if matches!(site, Site::Ctor(_)) && (p.accessibility.is_some() || p.readonly) {
             return err(
                 line,
@@ -195,12 +203,18 @@ pub(crate) fn lower_function<'a>(
             ThisMode::Off
         },
     };
-    let body = match &f.body {
-        Some(b) => match site {
+    let body = match f.body {
+        Body::Block(b) => match site {
             Site::Ctor(fields) => lower.ctor_body(&b.statements, fields, line),
             _ => lower.stmts(&b.statements),
         },
-        None => err(line, "function has no body"),
+        Body::Expression(expr) => lower.expr(expr).map(|value| {
+            vec![Stmt::Return {
+                line: value.line,
+                value: Some(value),
+            }]
+        }),
+        Body::Ambient => err(line, "function has no body"),
     };
 
     Ok(Function {
@@ -1873,11 +1887,12 @@ fn class_fields<'a>(
 /// function. Otherwise every problem is an error: a contracted method is never
 /// skipped silently.
 pub(crate) fn lower_class<'a>(
-    c: &ast::Class<'a>,
+    c: &'a ast::Class<'a>,
     contract: &ContractText,
     lines: &LineIndex,
     loops: &LoopCtx<'_>,
     types: &TypeEnv<'a>,
+    docs: &mut crate::contracts::Docs,
 ) -> (Vec<Function>, Vec<LowerError>) {
     let mut fns = Vec::new();
     let mut errs = Vec::new();
@@ -1891,15 +1906,20 @@ pub(crate) fn lower_class<'a>(
     let mut members = Vec::new();
     for el in &c.body.body {
         let start = el.span().start;
-        let mut mc = crate::contracts::doc_comment_before(loops.source, loops.comments, start)
-            .map(|(text, at)| crate::contracts::parse_tags(text, lines.line(at)))
-            .unwrap_or_default();
+        let (_, mut mc) = docs.remove(&start).unwrap_or_default();
         if let Some(n) = loops.native.borrow_mut().remove(&start) {
             mc.merge(n);
         }
         members.push(mc);
     }
 
+    if contract.verify && contract.requires.is_empty() && contract.ensures.is_empty() {
+        errs.push(LowerError {
+            message: "`@verify` belongs on individual class methods. Use `@invariant` for a class"
+                .into(),
+            line: cline,
+        });
+    }
     for (_, l) in contract
         .requires
         .iter()
@@ -1916,6 +1936,11 @@ pub(crate) fn lower_class<'a>(
     for (el, mc) in c.body.body.iter().zip(&members) {
         if let ast::ClassElement::MethodDefinition(_) = el {
             wants |= mc.verify;
+        } else if mc.verify {
+            errs.push(LowerError {
+                message: "class fields and static blocks cannot carry contracts. Annotate a method or constructor".into(),
+                line: lines.line(el.span().start),
+            });
         }
         if let Some((_, l)) = mc.invariants.first().or(mc.decreases.first()) {
             errs.push(LowerError {
@@ -2022,7 +2047,15 @@ pub(crate) fn lower_class<'a>(
         } else {
             format!("{cname}.{mname}")
         };
-        match lower_function(&m.value, &eff, lines, loops, types, &site, Some(&full)) {
+        match lower_function(
+            &Callable::function(&m.value),
+            &eff,
+            lines,
+            loops,
+            types,
+            &site,
+            Some(&full),
+        ) {
             Ok(f) => fns.push(f),
             Err(e) => errs.push(e),
         }

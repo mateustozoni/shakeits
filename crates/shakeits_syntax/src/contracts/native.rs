@@ -382,7 +382,7 @@ fn check_attachment(block: &ContractText, target: Option<Target>) -> Result<(), 
     if block.verify && !matches!(target, Some(Target::Function | Target::Method)) {
         return Err(error(
             line,
-            "contract is not followed by a top-level function declaration or class method",
+            "contract is not followed by a top-level function declaration, single `const` arrow or class method",
         ));
     }
     if !matches!(target, Some(Target::Loop | Target::Class))

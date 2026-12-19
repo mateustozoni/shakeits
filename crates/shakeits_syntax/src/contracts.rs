@@ -23,9 +23,12 @@
 //! - `@verify`: opt in to verification without a contract (still checks
 //!   array bounds, division by zero, `console.assert` and callee contracts)
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use oxc_ast::Comment;
+use oxc_ast::ast::{Program, Statement};
+use oxc_ast_visit::{Visit, walk};
+use oxc_span::GetSpan;
 
 mod native;
 pub use native::strip_native;
@@ -139,6 +142,62 @@ pub fn doc_comment_before<'s>(
     text.starts_with("/**").then_some((text, c.span.start))
 }
 
+/// Key doc comments by the first non-whitespace byte after them. A direct
+/// declaration or member consumes its comment. Leftover opt-ins must not
+/// disappear, even on nested declarations or unsupported exports.
+pub(crate) type Docs = BTreeMap<u32, (u32, ContractText)>;
+
+pub(crate) fn index_docs(source: &str, comments: &[Comment], lines: &crate::LineIndex) -> Docs {
+    let mut docs = Docs::new();
+    for c in comments {
+        let text = &source[c.span.start as usize..c.span.end as usize];
+        if text.starts_with("/**") && text.contains('@') {
+            let rest = source[c.span.end as usize..].trim_start();
+            let target = (source.len() - rest.len()) as u32;
+            let line = lines.line(c.span.start);
+            docs.insert(target, (line, parse_tags(text, line)));
+        }
+    }
+    docs
+}
+
+/// Loop clauses also use JSDoc. Account for them before diagnosing leftover
+/// contracts, including in unverified functions whose bodies were never lowered.
+pub(crate) fn exclude_loop_docs(program: &Program<'_>, source: &str, docs: &mut Docs) {
+    if !docs
+        .values()
+        .any(|(_, c)| !c.decreases.is_empty() || !c.invariants.is_empty())
+    {
+        return;
+    }
+    struct Loops<'s> {
+        source: &'s str,
+        comments: &'s [Comment],
+        docs: &'s mut Docs,
+    }
+    impl<'a> Visit<'a> for Loops<'_> {
+        fn visit_statement(&mut self, stmt: &Statement<'a>) {
+            if matches!(
+                stmt,
+                Statement::ForStatement(_) | Statement::WhileStatement(_)
+            ) {
+                for (_, target) in comments_before(self.source, self.comments, stmt.span().start) {
+                    if self.docs.get(&target).is_some_and(|(_, c)| !c.verify) {
+                        self.docs.remove(&target);
+                    }
+                }
+            }
+            walk::walk_statement(self, stmt);
+        }
+    }
+    Loops {
+        source,
+        comments: &program.comments,
+        docs,
+    }
+    .visit_program(program);
+}
+
 /// Parse the tags of a doc comment whose first line is `first_line`.
 pub fn parse_tags(comment: &str, first_line: u32) -> ContractText {
     let body = comment.trim_start_matches("/**").trim_end_matches("*/");
@@ -215,6 +274,24 @@ pub fn parse_tags(comment: &str, first_line: u32) -> ContractText {
     out
 }
 
+/// Contiguous leading comments, closest first, and the offset immediately
+/// following each comment and its trailing whitespace.
+fn comments_before<'a>(
+    source: &'a str,
+    comments: &'a [Comment],
+    mut end: u32,
+) -> impl Iterator<Item = (&'a Comment, u32)> {
+    let index = comments.partition_point(|c| c.span.end <= end);
+    comments[..index].iter().rev().map_while(move |c| {
+        if !source[c.span.end as usize..end as usize].trim().is_empty() {
+            return None;
+        }
+        let target = end;
+        end = c.span.start;
+        Some((c, target))
+    })
+}
+
 /// `@invariant` and `@decreases` clauses written in the comments directly
 /// above a loop starting at `stmt_start`: `// @invariant ...` lines or a
 /// `/* */` block.
@@ -224,18 +301,10 @@ pub fn loop_clauses_before(
     stmt_start: u32,
     line_of: impl Fn(u32) -> u32,
 ) -> (Clauses, Clauses) {
-    let mut texts = Vec::new();
-    let mut end = stmt_start;
-    for c in comments.iter().rev().filter(|c| c.span.end <= stmt_start) {
-        if !source[c.span.end as usize..end as usize].trim().is_empty() {
-            break;
-        }
-        texts.push(c);
-        end = c.span.start;
-    }
+    let texts: Vec<_> = comments_before(source, comments, stmt_start).collect();
     let mut out = Vec::new();
     let mut decreases = Vec::new();
-    for c in texts.into_iter().rev() {
+    for (c, _) in texts.into_iter().rev() {
         let raw = &source[c.span.start as usize..c.span.end as usize];
         let line = line_of(c.span.start);
         let (text, first) = if c.is_line() {

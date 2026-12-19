@@ -8,6 +8,13 @@ bin=target/debug/shakeits
 
 $bin check examples/safe_index.sts examples/abs_clamp.sts examples/safe_index.js examples/loops.sts examples/loops.js examples/strings.sts examples/strings2.sts examples/objects.sts examples/objects.js examples/arrays.sts examples/arrays.js examples/math.sts examples/unions.sts examples/unions.js examples/classes.sts examples/classes.ts examples/classes.js
 
+# A contract on a const arrow must reach Z3, including in a .js file.
+out=$($bin check examples/arrows.sts examples/arrows.js)
+echo "$out"
+for name in magnitudeOf capped successor; do
+  echo "$out" | grep -q "✓ $name (" || { echo "missing arrow check for $name"; exit 1; }
+done
+
 # Strict mode: every rule must fire on strict.ts, and the file must fail.
 out=$($bin check --strict examples/strict.ts || true)
 echo "$out"
@@ -90,6 +97,7 @@ echo "examples OK"
 if [ -n "${SHAKEITS_TSC:-}" ] || command -v shakeits-tsc > /dev/null; then
   $bin check --typecheck-contracts examples/safe_index.sts examples/abs_clamp.sts examples/loops.sts examples/strings.sts examples/strings2.sts examples/objects.sts examples/unions.sts examples/loops.js examples/arrays.js
   $bin check --typecheck-contracts examples/classes.sts examples/classes.ts examples/classes.js
+  $bin check --typecheck-contracts examples/arrows.sts examples/arrows.js
   out=$($bin check --typecheck-contracts examples/typo_contract.ts || true)
   echo "$out"
   echo "$out" | grep -q "typo_contract.ts:6:17: .*TS2551" || { echo "typo_contract.ts: expected TS2551 on the property"; exit 1; }
