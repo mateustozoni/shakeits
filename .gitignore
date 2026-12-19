@@ -2,3 +2,4 @@
 *.smt2
 node_modules/
 npm/shakeits/vendor/
+crates/shakeits_tscheck/target

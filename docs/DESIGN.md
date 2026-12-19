@@ -200,7 +200,8 @@ lets recursion through, at the price of proving partial correctness only.
 - Lean 4, Z3, or both in layers? Current answer: Z3 first, and obligations it
   cannot close are exported to Lean 4 and the finished proofs are checked back (A19).
 - Compete or collaborate with [LemmaScript](https://github.com/midspiral/LemmaScript)?
-- Fork tsc-rs or tsrs for the front end?
+- Fork tsc-rs or tsrs for the front end? Spike result: not yet; stay on oxc and use
+  tsc-rs only to type-check contracts, see [tsc-rs.md](tsc-rs.md).
 - Integers: a branded `int` type, or always `Number.isInteger` in contracts?
 - Should `shakeits build` call an LLM itself to refresh stale contexts, or
   leave that to an agent through the MCP server?

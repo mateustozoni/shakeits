@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["third_party"]
+exclude = ["third_party", "crates/shakeits_tscheck"]
 resolver = "2"
 members = ["crates/shakeits_syntax", "crates/shakeits_verify", "crates/shakeits_cli", "crates/shakeits_mcp"]
 

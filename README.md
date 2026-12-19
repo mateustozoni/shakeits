@@ -447,6 +447,9 @@ v0 is a working skeleton, not a sound verifier for real code yet:
 
 1. Move the front end to a fork of [tsc-rs](https://github.com/pingdotgg/ts-rust)
    so contracts are real syntax, type-checked like any expression, with an LSP.
+   Spike done: contracts can already be type-checked with tsc-rs
+   (`shakeits check --typecheck-contracts`, experimental); the verdict on
+   forking is in [docs/tsc-rs.md](docs/tsc-rs.md).
 2. ~~Strict mode that rejects `any`, casts and other holes in TypeScript's types.~~
    Done: see [Strict mode](#strict-mode).
 3. ~~Strings, objects and immutable records; IEEE 754 numbers.~~ Done: see

@@ -5,6 +5,7 @@ mod doctor;
 mod init;
 mod jsonout;
 mod leancmd;
+mod typecheck;
 mod update;
 
 use std::path::PathBuf;
@@ -47,6 +48,9 @@ OPTIONS (check):
     --require-context    fail when a verified function's @context is missing or stale
     --strict             also fail on TypeScript holes: any, `as` casts, non-null `!`,
                          @ts-ignore, eval, declare (see README, \"Strict mode\")
+    --typecheck-contracts
+                         type-check @requires/@ensures as TypeScript expressions in the
+                         function's scope (experimental, needs `shakeits-tsc`; see docs/tsc-rs.md)
     --float              model `number` as an IEEE 754 double (NaN, Infinity, rounding)
                          instead of a real (see README, \"Floating point\")
 
@@ -192,6 +196,7 @@ fn run_check(args: &[String]) -> ExitCode {
     let mut require_context = cfg.require_context.unwrap_or(false);
     let mut strict = cfg.strict.unwrap_or(false);
     let mut float = cfg.float.unwrap_or(false);
+    let mut typecheck_contracts = false;
     let mut json = false;
     let mut files = Vec::new();
     let mut it = args.iter();
@@ -206,6 +211,7 @@ fn run_check(args: &[String]) -> ExitCode {
             "--require-context" => require_context = true,
             "--strict" => strict = true,
             "--float" => float = true,
+            "--typecheck-contracts" => typecheck_contracts = true,
             "--json" => json = true,
             f => files.push(f.to_string()),
         }
@@ -246,6 +252,25 @@ fn run_check(args: &[String]) -> ExitCode {
             say!("  ! {file}:{}: {}", e.line, e.message);
             jfile.errors.push((e.line as u64, e.message.clone()));
             failed += 1;
+        }
+        if typecheck_contracts {
+            match typecheck::check_contracts(&src, Lang::from_path(file)) {
+                Ok(diags) => {
+                    for d in diags {
+                        let msg = format!(
+                            "@{} of {}: TS{}: {} (in `{}`)",
+                            d.clause_kind, d.function, d.code, d.message, d.clause
+                        );
+                        say!("  ✗ {file}:{}: {msg}", d.line);
+                        jfile.errors.push((d.line as u64, msg));
+                        failed += 1;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {file}: {e}");
+                    return ExitCode::from(2);
+                }
+            }
         }
         if strict {
             for f in strict_findings(&src, Lang::from_path(file)) {

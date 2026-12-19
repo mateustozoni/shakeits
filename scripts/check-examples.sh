@@ -60,3 +60,14 @@ rm -rf "$lean"
 
 $bin build examples/safe_index.sts > /dev/null
 echo "examples OK"
+
+# Contract type-checking (experimental): only when a checker is available
+# (SHAKEITS_TSC, or the shakeits-tsc helper built from crates/shakeits_tscheck).
+if [ -n "${SHAKEITS_TSC:-}" ] || command -v shakeits-tsc > /dev/null; then
+  $bin check --typecheck-contracts examples/safe_index.sts examples/abs_clamp.sts examples/loops.sts examples/strings.sts examples/objects.sts
+  out=$($bin check --typecheck-contracts examples/typo_contract.ts || true)
+  echo "$out"
+  echo "$out" | grep -q "TS2551" || { echo "typo_contract.ts: expected TS2551"; exit 1; }
+else
+  echo "skipping --typecheck-contracts examples (no shakeits-tsc helper)"
+fi
