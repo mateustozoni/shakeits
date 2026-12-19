@@ -18,8 +18,11 @@
 //! The translation from SMT-LIB to Lean stays trusted.
 
 use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{Obligation, theorem_name, to_lean};
 
@@ -59,6 +62,12 @@ const FORBIDDEN: &[&str] = &[
 pub enum ProofStatus {
     /// Lean accepted the proof and it uses no axiom beyond the standard three.
     Proved,
+    /// The automatic proof was checked and the placeholder was replaced.
+    Generated,
+    /// Automatic proving does not run or replace hand-written proofs.
+    Preserved,
+    /// The exported file was marked as refuted by Z3.
+    Refuted,
     /// The file still has `sorry` (or depends on `sorryAx`).
     Sorry,
     /// The statement in the file differs from the obligation's.
@@ -79,7 +88,9 @@ impl ProofStatus {
     /// Short machine-readable name.
     pub fn label(&self) -> &'static str {
         match self {
-            ProofStatus::Proved => "proved",
+            ProofStatus::Proved | ProofStatus::Generated => "proved",
+            ProofStatus::Preserved => "preserved",
+            ProofStatus::Refuted => "refuted",
             ProofStatus::Sorry => "sorry",
             ProofStatus::Mismatch => "statement-mismatch",
             ProofStatus::Forbidden(_) => "forbidden",
@@ -94,6 +105,11 @@ impl ProofStatus {
     pub fn describe(&self) -> String {
         match self {
             ProofStatus::Proved => "proved in Lean".into(),
+            ProofStatus::Generated => "proved in Lean (saved automatic proof)".into(),
+            ProofStatus::Preserved => {
+                "existing proof preserved; use `lean check` to check it".into()
+            }
+            ProofStatus::Refuted => "refuted by Z3; fix the counterexample and re-export".into(),
             ProofStatus::Sorry => "still sorry".into(),
             ProofStatus::Mismatch => {
                 "statement mismatch: the theorem differs from the obligation".into()
@@ -104,6 +120,42 @@ impl ProofStatus {
             ProofStatus::NotExportable(e) => format!("not exportable to Lean: {e}"),
             ProofStatus::Unchecked(why) => format!("not checked by Lean: {why}"),
         }
+    }
+}
+
+/// Shared counts and exit rules for the CLI and MCP Lean commands.
+#[derive(Default)]
+pub struct ProofSummary {
+    pub proved: usize,
+    pub generated: usize,
+    pub preserved: usize,
+    pub sorry: usize,
+    pub missing: usize,
+    pub rejected: usize,
+    pub unchecked: usize,
+}
+
+impl ProofSummary {
+    pub fn record(&mut self, status: &ProofStatus) {
+        match status {
+            ProofStatus::Proved => self.proved += 1,
+            ProofStatus::Generated => {
+                self.generated += 1;
+                self.proved += 1;
+            }
+            ProofStatus::Preserved => self.preserved += 1,
+            ProofStatus::Sorry => self.sorry += 1,
+            ProofStatus::Missing | ProofStatus::NotExportable(_) => self.missing += 1,
+            ProofStatus::Unchecked(_) => self.unchecked += 1,
+            _ => self.rejected += 1,
+        }
+    }
+
+    /// Most obligations have no file: the default export omits Z3 successes.
+    /// An automatic run must actually prove something and leave no failed attempt.
+    pub fn ok(&self, automatic: bool) -> bool {
+        self.rejected == 0
+            && (!automatic || (self.proved > 0 && self.unchecked == 0 && self.sorry == 0))
     }
 }
 
@@ -191,33 +243,75 @@ pub fn statement_of(src: &str, name: &str) -> Option<String> {
 
 /// Is `lake` runnable?
 pub fn lake_available() -> bool {
+    lake_available_in(Path::new("."))
+}
+
+fn lake_available_in(dir: &Path) -> bool {
     Command::new("lake")
+        .current_dir(dir)
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success())
 }
 
+/// Private scratch file in the project, never a shared per-theorem path.
+/// Also used for staging a verified proof before replacing its placeholder.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn create(dir: &Path, text: &str) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("ShakeITSCheck{}_{id}.lean", std::process::id()));
+        let mut file = fs::File::create_new(&path)?;
+        let scratch = Self(path);
+        file.write_all(text.as_bytes())?;
+        file.flush()?;
+        Ok(scratch)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Also have Lean check the actual declaration against the regenerated type.
+/// The fast textual scan alone could match theorem text in a string literal.
+fn expected_type(expected: &str, name: &str) -> Option<String> {
+    let (_, declaration) = expected.rsplit_once(&format!("\ntheorem {name}"))?;
+    let (binders, goal) = declaration
+        .strip_suffix(" := by\n  sorry\n")?
+        .rsplit_once("\n    : ")?;
+    Some(if binders.is_empty() {
+        goal.to_string()
+    } else {
+        format!(
+            "∀ {}, {goal}",
+            binders.split_whitespace().collect::<Vec<_>>().join(" ")
+        )
+    })
+}
+
 /// Run Lean on `text` inside the Lake project `dir` and return the axioms
 /// theorem `name` depends on. `Err` carries Lean's error output.
-fn run_lean(dir: &Path, name: &str, text: &str) -> Result<Vec<String>, String> {
-    let tmp = dir.join(".shakeits-check");
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    let file = tmp.join(format!("{name}.lean"));
-    std::fs::write(
-        &file,
-        format!("{text}\n\nset_option pp.fullNames true in\n#print axioms {name}\n"),
+fn run_lean(dir: &Path, name: &str, expected: &str, text: &str) -> Result<Vec<String>, String> {
+    let ty = expected_type(expected, name).ok_or("cannot recover the exported theorem type")?;
+    let file = Scratch::create(
+        dir,
+        &format!("{text}\n\nexample : {ty} := @{name}\n\nset_option pp.fullNames true in\n#print axioms {name}\n"),
     )
     .map_err(|e| e.to_string())?;
     let out = Command::new("lake")
         .args(["env", "lean"])
-        .arg(&file)
+        // lake runs *in* dir, which may itself be a relative path.
+        .arg(file.0.file_name().expect("scratch file has a name"))
         .current_dir(dir)
-        .output();
-    let _ = std::fs::remove_file(&file);
-    let _ = std::fs::remove_dir(&tmp);
-    let out = out.map_err(|e| format!("cannot run lake: {e}"))?;
+        .output()
+        .map_err(|e| format!("cannot run lake: {e}"))?;
     let all = format!(
-        "{}{}",
+        "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -226,29 +320,48 @@ fn run_lean(dir: &Path, name: &str, text: &str) -> Result<Vec<String>, String> {
 
 /// Read Lean's output for a file ending in `#print axioms NAME`.
 fn parse_lean_output(all: &str, name: &str, success: bool) -> Result<Vec<String>, String> {
-    let errors: Vec<&str> = all.lines().filter(|l| l.contains("error")).collect();
+    let errors: Vec<&str> = all.lines().filter(|l| l.contains("error:")).collect();
     if !success || !errors.is_empty() {
         let msg: Vec<&str> = if errors.is_empty() {
             all.lines().take(5).collect()
         } else {
             errors.into_iter().take(5).collect()
         };
-        return Err(msg.join(" | "));
+        return Err(if msg.is_empty() {
+            "lake exited unsuccessfully".into()
+        } else {
+            msg.join(" | ")
+        });
     }
-    if all.contains(&format!("'{name}' does not depend on any axioms")) {
+    // Require one complete, unambiguous report. In particular a truncated
+    // list must not look like the empty list or a permitted prefix.
+    let key = format!("'{name}' ");
+    let mut reports = all
+        .match_indices(&key)
+        .filter(|(i, _)| *i == 0 || all[..*i].ends_with('\n'));
+    let malformed = || format!("unexpected Lean output: {}", all.trim());
+    let Some((start, _)) = reports.next() else {
+        return Err(malformed());
+    };
+    if reports.next().is_some() {
+        return Err(malformed());
+    }
+    let report = &all[start + key.len()..];
+    if report.lines().next() == Some("does not depend on any axioms") {
         return Ok(Vec::new());
     }
-    let key = format!("'{name}' depends on axioms: [");
-    let Some(p) = all.find(&key) else {
-        return Err(format!("unexpected Lean output: {}", all.trim()));
+    let Some((list, tail)) = report
+        .strip_prefix("depends on axioms: [")
+        .and_then(|s| s.split_once(']'))
+    else {
+        return Err(malformed());
     };
-    let rest = &all[p + key.len()..];
-    let end = rest.find(']').unwrap_or(rest.len());
-    Ok(rest[..end]
-        .split(',')
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|s| !s.is_empty())
-        .collect())
+    if !tail.lines().next().unwrap_or_default().trim().is_empty()
+        || list.split(',').any(|s| s.trim().is_empty())
+    {
+        return Err(malformed());
+    }
+    Ok(list.split(',').map(|s| s.trim().to_string()).collect())
 }
 
 /// Check one proof file against the statement it must prove.
@@ -281,7 +394,7 @@ pub fn check_proof_text(
     let Some(dir) = lean_dir else {
         return ProofStatus::Unchecked("`lake` not found on PATH".into());
     };
-    match run_lean(dir, name, proof) {
+    match run_lean(dir, name, expected, proof) {
         Err(e) => ProofStatus::LeanError(e),
         Ok(axioms) => {
             if axioms.iter().any(|a| a == "sorryAx") {
@@ -300,6 +413,100 @@ pub fn check_proof_text(
     }
 }
 
+/// One Lean invocation per obligation. Each branch must close *all* goals
+/// or backtrack, including tactics like simp that can make partial progress.
+const TACTICS: &str = "  first
+  | assumption
+  | rfl
+  | (simp_all <;> done)
+  | omega
+  | linarith
+  | positivity
+  | (ring <;> done)
+  | nlinarith
+  | (constructor <;> linarith)
+  | (split_ifs at * <;> linarith)
+  | (split_ifs at * <;> constructor <;> linarith)
+";
+
+struct ProofFile {
+    name: String,
+    path: PathBuf,
+    expected: String,
+    text: String,
+}
+
+impl ProofFile {
+    /// Only the exporter's template and its optional Z3 note are eligible.
+    /// Never evaluate additional commands, imports or hand-written tactics.
+    fn automatic(&self, check: impl FnOnce(&str) -> ProofStatus) -> ProofStatus {
+        let status = check_proof_text(&self.name, &self.expected, &self.text, None);
+        let unchanged = match status {
+            ProofStatus::Sorry => ProofStatus::Sorry,
+            ProofStatus::Unchecked(_) => ProofStatus::Preserved,
+            other => return other,
+        };
+        let text = self.text.replace("\r\n", "\n");
+        let (doc, template) = self
+            .expected
+            .split_once("\n-/\n")
+            .expect("exported theorem");
+        let Some((note, body)) = text.strip_prefix(doc).and_then(|s| s.split_once("\n-/\n")) else {
+            return unchanged;
+        };
+        if note.starts_with("\n\nREFUTED:") {
+            return ProofStatus::Refuted;
+        }
+        if !note.is_empty()
+            && note != "\n\nZ3 proved this obligation; exported for completeness."
+            && !(note.starts_with("\n\nZ3 could not decide this obligation: ")
+                && note.ends_with('.')
+                && !note.contains("/-")
+                && !note.contains("-/"))
+        {
+            return unchanged;
+        }
+        let statement = template
+            .strip_suffix("  sorry\n")
+            .expect("exported placeholder");
+        let generated = format!("{statement}{TACTICS}");
+        if body == generated {
+            return check(&self.text);
+        }
+        if body != template {
+            return unchanged;
+        }
+        let mut candidate = format!("{doc}{note}\n-/\n{generated}");
+        if self.text.contains("\r\n") {
+            candidate = candidate.replace('\n', "\r\n");
+        }
+        let status = check(&candidate);
+        if status != ProofStatus::Proved {
+            return status;
+        }
+        match self.save(&candidate) {
+            Ok(()) => ProofStatus::Generated,
+            Err(e) => ProofStatus::LeanError(format!("cannot save {}: {e}", self.path.display())),
+        }
+    }
+
+    fn save(&self, candidate: &str) -> io::Result<()> {
+        let parent = self.path.parent().expect("Obligations directory");
+        if !fs::symlink_metadata(parent)?.is_dir() {
+            return Err(io::Error::other("expected a regular Obligations directory"));
+        }
+        let staged = Scratch::create(parent, candidate)?;
+        // Recheck after Lean returns. Editors can save a real proof while
+        // Mathlib loads. Never truncate a proof in place or write through a link.
+        if !fs::symlink_metadata(&self.path)?.is_file()
+            || fs::read_to_string(&self.path)? != self.text
+        {
+            return Err(io::Error::other("proof file changed during checking"));
+        }
+        fs::rename(&staged.0, &self.path)
+    }
+}
+
 /// Checks proofs in one directory, remembering which files are already
 /// claimed by an obligation so equal function names across files stay apart.
 pub struct ProofChecker {
@@ -313,12 +520,16 @@ impl ProofChecker {
     pub fn new(dir: &Path) -> Self {
         Self {
             dir: dir.to_path_buf(),
-            lake: lake_available(),
+            lake: if dir.is_dir() {
+                lake_available_in(dir)
+            } else {
+                lake_available()
+            },
             claimed: HashSet::new(),
         }
     }
 
-    /// Is Lean going to run?
+    /// Is `lake --version` available for this project?
     pub fn lean_available(&self) -> bool {
         self.lake
     }
@@ -329,6 +540,41 @@ impl ProofChecker {
     /// variant `--emit-lean` uses when two functions share a name: the first
     /// unclaimed candidate whose statement matches wins.
     pub fn check(&mut self, function: &str, n: usize, ob: &Obligation) -> ProofStatus {
+        let file = match self.find(function, n, ob) {
+            Ok(file) => file,
+            Err(status) => return status,
+        };
+        check_proof_text(
+            &file.name,
+            &file.expected,
+            &file.text,
+            self.lake.then_some(&self.dir),
+        )
+    }
+
+    /// Try fixed arithmetic tactics on an untouched export. Only a successful
+    /// full check-back can replace a placeholder. Use trusted Lake projects.
+    pub fn prove(&mut self, function: &str, n: usize, ob: &Obligation) -> ProofStatus {
+        let file = match self.find(function, n, ob) {
+            Ok(file) => file,
+            Err(status) => return status,
+        };
+        file.automatic(|candidate| {
+            check_proof_text(
+                &file.name,
+                &file.expected,
+                candidate,
+                self.lake.then_some(&self.dir),
+            )
+        })
+    }
+
+    fn find(
+        &mut self,
+        function: &str,
+        n: usize,
+        ob: &Obligation,
+    ) -> Result<ProofFile, ProofStatus> {
         let base = theorem_name(function, n + 1);
         let mut candidates = vec![base.clone()];
         candidates.extend((2..10).map(|k| format!("{base}_{k}")));
@@ -338,28 +584,30 @@ impl ProofChecker {
                 continue;
             }
             let path = self.dir.join("Obligations").join(format!("{name}.lean"));
-            let Ok(proof) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let expected = match to_lean(ob, &name, "") {
+            let text = match fs::read_to_string(&path) {
                 Ok(t) => t,
-                Err(e) => return ProofStatus::NotExportable(e),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(ProofStatus::LeanError(format!("{}: {e}", path.display()))),
             };
-            let status =
-                check_proof_text(&name, &expected, &proof, self.lake.then_some(&*self.dir));
-            if status == ProofStatus::Mismatch {
-                first.get_or_insert(status);
+            let expected = to_lean(ob, &name, "").map_err(ProofStatus::NotExportable)?;
+            if statement_of(&text, &name) != statement_of(&expected, &name) {
+                first.get_or_insert(ProofStatus::Mismatch);
                 continue;
             }
-            self.claimed.insert(name);
-            return status;
+            self.claimed.insert(name.clone());
+            return Ok(ProofFile {
+                name,
+                path,
+                expected,
+                text,
+            });
         }
         if let Some(s) = first {
-            return s;
+            return Err(s);
         }
         match to_lean(ob, &base, "") {
-            Err(e) => ProofStatus::NotExportable(e),
-            Ok(_) => ProofStatus::Missing,
+            Err(e) => Err(ProofStatus::NotExportable(e)),
+            Ok(_) => Err(ProofStatus::Missing),
         }
     }
 }
@@ -376,6 +624,14 @@ mod tests {
         assert_eq!(statement_of(THM, "f_1"), statement_of(proved, "f_1"));
         assert!(statement_of(THM, "f_1").unwrap().ends_with("(x ≥ 0)"));
         assert_eq!(statement_of(THM, "f_2"), None);
+        assert_eq!(
+            expected_type(THM, "f_1").as_deref(),
+            Some("∀ (x : ℝ) (h1 : (x > 0)), (x ≥ 0)")
+        );
+        assert_eq!(
+            expected_type("\ntheorem g\n    : True := by\n  sorry\n", "g").as_deref(),
+            Some("True")
+        );
     }
 
     #[test]
@@ -459,6 +715,107 @@ mod tests {
         let s = parse_lean_output("'f_1' depends on axioms: [propext, sorryAx]\n", "f_1", true)
             .unwrap();
         assert!(s.contains(&"sorryAx".to_string()));
+        for malformed in [
+            "'f_1' depends on axioms: [propext,",
+            "'f_1' depends on axioms: []",
+            "'f_1' depends on axioms: [propext,]",
+            "'f_1' does not depend on any axioms!\n",
+            "'g_1' does not depend on any axioms\n",
+            "'f_1' does not depend on any axioms\n'f_1' depends on axioms: [sorryAx]",
+            "a.lean:2: error: failed\n'f_1' does not depend on any axioms",
+        ] {
+            assert!(
+                parse_lean_output(malformed, "f_1", true).is_err(),
+                "{malformed}"
+            );
+        }
+        assert!(parse_lean_output("'f_1' does not depend on any axioms", "f_1", false).is_err());
+    }
+
+    fn fixture(note: &str) -> ProofFile {
+        let ob = Obligation {
+            function: "f".into(),
+            what: "post".into(),
+            line: 1,
+            script: "(declare-const x Real)(assert (> x 0.0))(assert (not (>= x 0.0)))".into(),
+            watch: Vec::new(),
+        };
+        ProofFile {
+            name: "f_1".into(),
+            path: PathBuf::new(),
+            expected: to_lean(&ob, "f_1", "").unwrap(),
+            text: to_lean(&ob, "f_1", note).unwrap(),
+        }
+    }
+
+    #[test]
+    fn automatic_only_runs_untouched_exports() {
+        let never = |_: &str| -> ProofStatus { panic!("edited or refuted file reached Lean") };
+        assert_eq!(
+            fixture("REFUTED: example").automatic(never),
+            ProofStatus::Refuted
+        );
+        let mut f = fixture("");
+        for (text, expected) in [
+            (f.text.replace("sorry", "linarith"), ProofStatus::Preserved),
+            (f.text.replace("sorry", "skip\n  sorry"), ProofStatus::Sorry),
+            (
+                f.text.replace("sorry", "sorry -- work in progress"),
+                ProofStatus::Sorry,
+            ),
+            (format!("import Custom\n{}", f.text), ProofStatus::Sorry),
+            (f.text.replace("≥", ">"), ProofStatus::Mismatch),
+            (
+                f.text.replace("sorry", "native_decide"),
+                ProofStatus::Forbidden(vec!["native_decide".into()]),
+            ),
+        ] {
+            f.text = text;
+            assert_eq!(f.automatic(never), expected);
+        }
+    }
+
+    #[test]
+    fn automatic_saves_only_checked_proofs_and_preserves_concurrent_edits() {
+        let mut f = fixture("Z3 could not decide this obligation: timeout.");
+        let dir = std::env::temp_dir().join(format!("shakeits-auto-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        f.path = dir.join("f_1.lean");
+        f.text = f.text.replace('\n', "\r\n");
+        fs::write(&f.path, &f.text).unwrap();
+        for failure in [
+            ProofStatus::Unchecked("missing".into()),
+            ProofStatus::LeanError("unsolved goals".into()),
+            ProofStatus::Forbidden(vec!["bad".into()]),
+            ProofStatus::Sorry,
+        ] {
+            assert_eq!(f.automatic(|_| failure.clone()), failure);
+            assert_eq!(fs::read_to_string(&f.path).unwrap(), f.text);
+        }
+        let changed = f.automatic(|_| {
+            fs::write(&f.path, "user edit").unwrap();
+            ProofStatus::Proved
+        });
+        assert!(matches!(changed, ProofStatus::LeanError(_)));
+        assert_eq!(fs::read_to_string(&f.path).unwrap(), "user edit");
+        fs::write(&f.path, &f.text).unwrap();
+        // This test exercises persistence with a controlled checker. The
+        // Mathlib integration test is responsible for the tactics themselves.
+        let status = f.automatic(|candidate| {
+            assert_eq!(
+                statement_of(candidate, "f_1"),
+                statement_of(&f.expected, "f_1")
+            );
+            assert!(forbidden_tokens(candidate).is_empty());
+            assert!(candidate.contains("omega\r\n") && candidate.contains("linarith"));
+            ProofStatus::Proved
+        });
+        assert_eq!(status, ProofStatus::Generated);
+        f.text = fs::read_to_string(&f.path).unwrap();
+        assert!(!f.text.contains("sorry"));
+        assert_eq!(f.automatic(|_| ProofStatus::Proved), ProofStatus::Proved);
+        fs::remove_file(f.path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

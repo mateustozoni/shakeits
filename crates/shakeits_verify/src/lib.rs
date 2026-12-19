@@ -24,7 +24,8 @@ pub use lean::{
     Sexp, ident, parse_sexps, project_files, theorem_name, to_lean, write_project, write_theorem,
 };
 pub use leancheck::{
-    ProofChecker, ProofStatus, check_proof_text, forbidden_tokens, lake_available, statement_of,
+    ProofChecker, ProofStatus, ProofSummary, check_proof_text, forbidden_tokens, lake_available,
+    statement_of,
 };
 pub use smt::{Verdict, check};
 

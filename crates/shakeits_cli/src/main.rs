@@ -33,6 +33,9 @@ USAGE:
     shakeits lean check [--require-lean] [--json] <DIR> <FILE>...
                                         check finished Lean proofs of exported obligations
                                         (see README, \"Hard obligations: Lean 4\")
+    shakeits lean prove [--json] <DIR> <FILE>...
+                                        try automatic proofs on untouched exports in a
+                                        trusted Lake project, saving only checked proofs
     shakeits lsp                        Language Server over stdio: diagnostics, code actions
                                         and lenses in editors (see README, \"Editor (LSP)\")
     shakeits init [--skill] [DIR]       start a project: shakeits.toml, hello.sts, AGENTS.md

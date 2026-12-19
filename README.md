@@ -643,10 +643,39 @@ proof (a person or an agent: see
 [`skills/shakeits/references/lean.md`](skills/shakeits/references/lean.md)),
 then run `lake build`. Obligations Z3 *refuted* are exported too, marked in
 their doc comment: they are false, so fix the code instead. Re-exporting keeps
-files whose statement did not change, so finished proofs survive.
+proofs whose statement did not change. A changed statement replaces the file
+on export. When upgrading, use a fresh directory to migrate hand-written
+proofs, especially for decimals and integer subtraction, which now carry
+explicit types where inference could change their meaning.
 
 The MCP tool `shakeits_check` takes `lean: true` (and `lean_all: true`) and
 returns the theorems in `structuredContent.lean`.
+
+### Trying automatic proofs
+
+Use a **trusted** Lake project. Lake and Lean execute project code. New exports
+pin Lean and Mathlib to `v4.24.0`. Existing project files are left alone.
+This example includes three arithmetic obligations Z3 can already prove.
+
+```sh
+shakeits check --lean-all --emit-lean lean examples/lean.sts
+(cd lean && lake update && lake exe cache get)     # once, to prepare Mathlib
+shakeits lean prove --json lean examples/lean.sts
+shakeits lean check --require-lean lean examples/lean.sts
+```
+
+`lean prove` tries a fixed sequence of tactics including `omega`, `linarith`
+and `nlinarith`. It replaces an untouched exported `sorry` only after Lean
+accepts the proof and its axioms pass the checks below. Reruns recheck generated
+proofs. It leaves hand-written proofs for `lean check`, skips absent files
+and refuses goals marked `REFUTED`. Without Lake it writes nothing.
+Exit 1 means an attempt failed, an input was rejected, or no automatic proof
+passed. Successful proofs are kept even if others fail. JSON reports how many
+proofs were saved in `summary.generated`. Through MCP, `shakeits_lean_prove`
+takes `dir` and `path` or `source` and requires exports already saved on disk.
+
+For your own file, omit `--lean-all` to work on unresolved obligations, then
+rerun `shakeits check --lean-proofs lean FILE` for the overall verdict.
 
 ### Checking the proofs back
 
@@ -664,8 +693,9 @@ Pass the same source files you exported from. For each obligation `lean check`:
 2. rejects `sorry`, `admit`, `axiom`, `unsafe`, `native_decide`,
    `implemented_by` and similar (a textual scan of the file minus comments:
    a guard against mistakes, not against an adversary);
-3. if `lake` is on `PATH`, runs `lake env lean` on the file inside `lean/` and
-   `#print axioms`: only `propext`, `Classical.choice` and `Quot.sound` are
+3. if `lake` is on `PATH`, runs `lake env lean` inside `lean/`, checks that
+   the declaration has the regenerated type and reads `#print axioms`.
+   Only `propext`, `Classical.choice` and `Quot.sound` are
    allowed. Without `lake` the textual checks still run, nothing counts as
    proved, and `--require-lean` turns that into a non-zero exit.
 
@@ -740,9 +770,9 @@ v0 is a working skeleton, not a sound verifier for real code yet:
 3. ~~Strings, objects and immutable records; IEEE 754 numbers.~~ Done: see
    [Strings and objects](#strings-and-objects) and
    [Floating point](#floating-point-ieee-754) (opt-in, `--float`).
-4. Lean 4 back end for obligations Z3 can't do, with proofs written by agents.
-   Export and checking finished proofs back are done (see
-   [above](#hard-obligations-lean-4)); what is open is more proof automation.
+4. ~~Lean 4 back end for obligations Z3 can't do.~~ Export, automatic
+   arithmetic proofs and checking finished proofs are available in the
+   [CLI and MCP](#hard-obligations-lean-4). Harder goals still need manual tactics.
 5. ~~Agent Skills and an MCP server so Claude can write and fix proofs.~~ Done:
    the skill is in [`skills/shakeits`](skills/shakeits) and the server in
    [`crates/shakeits_mcp`](crates/shakeits_mcp). Stale `@context` blocks can be

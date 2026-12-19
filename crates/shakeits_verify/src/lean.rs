@@ -6,8 +6,8 @@
 //! theorem whose body is `sorry`: hypotheses are the `assert`ed facts, the goal
 //! is the negated final assert.
 //!
-//! The translation is part of the trusted base: ShakeITS does not check a
-//! finished Lean proof back against the obligation.
+//! The translation is part of the trusted base. [`crate::ProofChecker`] checks
+//! finished proofs against the regenerated statement.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -208,9 +208,23 @@ fn is_prop(e: &Sexp, bools: &HashSet<String>) -> bool {
     }
 }
 
-fn number(a: &str) -> Option<String> {
-    let body = a.strip_suffix(".0").unwrap_or(a);
-    (!body.is_empty() && body.chars().all(|c| c.is_ascii_digit())).then(|| a.to_string())
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A closed integer expression can default to ℕ in Lean. That changes
+/// subtraction (e.g. 1 - 2 = 0) even when all its literals are positive.
+fn untyped_integer(e: &Sexp) -> bool {
+    match e {
+        Sexp::Atom(a) => digits(a),
+        Sexp::List(l) => match l.as_slice() {
+            [Sexp::Atom(h), _, a, b] if h == "ite" => untyped_integer(a) && untyped_integer(b),
+            [Sexp::Atom(h), args @ ..] if matches!(h.as_str(), "+" | "*" | "-" | "mod") => {
+                args.iter().all(untyped_integer)
+            }
+            _ => false,
+        },
+    }
 }
 
 struct Tr {
@@ -225,8 +239,14 @@ impl Tr {
                     Ok("True".into())
                 } else if a == "false" {
                     Ok("False".into())
-                } else if let Some(n) = number(a) {
-                    Ok(n)
+                } else if digits(a) {
+                    Ok(a.clone())
+                } else if let Some((whole, fraction)) = a.split_once('.')
+                    && digits(whole)
+                    && digits(fraction)
+                {
+                    // Lean would otherwise infer Float for isolated decimals.
+                    Ok(format!("({} : ℝ)", a.strip_suffix(".0").unwrap_or(a)))
                 } else {
                     Ok(ident(a))
                 }
@@ -287,7 +307,10 @@ impl Tr {
                         self.terms(args)?.join(&format!(" {head} "))
                     )),
                     ("-", 1) => Ok(format!("(-{})", self.term(&args[0])?)),
-                    ("-", n) if n >= 2 => Ok(format!("({})", self.terms(args)?.join(" - "))),
+                    ("-", n) if n >= 2 => {
+                        let ty = if untyped_integer(e) { " : ℤ" } else { "" };
+                        Ok(format!("({}{ty})", self.terms(args)?.join(" - ")))
+                    }
                     ("/", n) if n >= 2 => Ok(format!("({} : ℝ)", self.terms(args)?.join(" / "))),
                     // SMT-LIB `mod` and Lean's `Int.emod` (`%` on ℤ) agree: the
                     // result is in [0, |b|) for every b ≠ 0.
@@ -339,6 +362,9 @@ impl Tr {
     }
 }
 
+const HEADER: &str =
+    "import Mathlib\n\nopen Classical\n\nset_option linter.unusedVariables false\n\n/-- ";
+
 /// Render `ob` as a standalone Lean 4 file with one theorem named `theorem`
 /// (use [`theorem_name`]). `note` is extra text for the doc comment, such as
 /// "Z3 refuted this obligation".
@@ -348,6 +374,7 @@ pub fn to_lean(ob: &Obligation, theorem: &str, note: &str) -> Result<String, Str
         bools: HashSet::new(),
     };
     let mut binders = Vec::new();
+    let mut names = HashSet::new();
     let mut asserts: Vec<&Sexp> = Vec::new();
     for c in &cmds {
         let Sexp::List(l) = c else {
@@ -359,7 +386,13 @@ pub fn to_lean(ob: &Obligation, theorem: &str, note: &str) -> Result<String, Str
                 if s == Sort::Bool {
                     tr.bools.insert(name.clone());
                 }
-                binders.push(format!("({} : {})", ident(name), lean_sort(s)));
+                let id = ident(name);
+                if !names.insert(id.clone()) {
+                    return Err(format!(
+                        "multiple SMT variables map to Lean identifier `{id}`"
+                    ));
+                }
+                binders.push(format!("({id} : {})", lean_sort(s)));
             }
             [Sexp::Atom(h), body] if h == "assert" => asserts.push(body),
             _ => {}
@@ -375,9 +408,7 @@ pub fn to_lean(ob: &Obligation, theorem: &str, note: &str) -> Result<String, Str
         goal = tr.term(g)?;
         asserts.pop();
     }
-    let mut out = String::new();
-    out.push_str("import Mathlib\n\nopen Classical\n\nset_option linter.unusedVariables false\n\n");
-    out.push_str("/-- ");
+    let mut out = String::from(HEADER);
     out.push_str(&format!(
         "`{}` (line {}): {}.",
         doc_text(&ob.function),
@@ -402,7 +433,7 @@ pub fn to_lean(ob: &Obligation, theorem: &str, note: &str) -> Result<String, Str
 
 /// Keep text from closing the doc comment early.
 fn doc_text(s: &str) -> String {
-    s.replace("-/", "- /")
+    s.replace("/-", "/ -").replace("-/", "- /")
 }
 
 /// Lean theorem (and module) name of obligation number `n` (1-based) of `function`.
@@ -419,7 +450,7 @@ pub fn project_files() -> Vec<(&'static str, String)> {
             "lakefile.lean",
             "import Lake\nopen Lake DSL\n\n\
              package shakeits_obligations\n\n\
-             require mathlib from git \"https://github.com/leanprover-community/mathlib4\"\n\n\
+             require mathlib from git \"https://github.com/leanprover-community/mathlib4\" @ \"v4.24.0\"\n\n\
              @[default_target]\n\
              lean_lib Obligations where\n  globs := #[.submodules `Obligations]\n"
                 .to_string(),
@@ -428,18 +459,29 @@ pub fn project_files() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Write `text` as `<dir>/Obligations/<name>.lean`. An existing file whose
-/// statement (everything before `:= by`) is unchanged is kept, so finished
-/// proofs survive a re-export. Returns whether the file was written.
+fn placeholder_body(text: &str) -> Option<&str> {
+    let (_, body) = text.strip_prefix(HEADER)?.split_once("\n-/\n")?;
+    body.strip_suffix(" := by\n  sorry\n")
+}
+
+/// Write `text` as `<dir>/Obligations/<name>.lean`. Keep proofs whose
+/// statement is unchanged, even if the line number or Z3 note changed.
+/// Refresh notes on original placeholders. Returns whether the file was written.
 pub fn write_theorem(dir: &Path, name: &str, text: &str) -> std::io::Result<bool> {
     let sub = dir.join("Obligations");
     std::fs::create_dir_all(&sub)?;
     let path = sub.join(format!("{name}.lean"));
-    let statement = |t: &str| t.split(":= by").next().unwrap_or("").to_string();
     if let Ok(old) = std::fs::read_to_string(&path)
-        && statement(&old) == statement(text)
+        && let Some(expected) = crate::statement_of(text, name)
+        && crate::statement_of(&old, name).as_ref() == Some(&expected)
     {
-        return Ok(false);
+        let old = old.replace("\r\n", "\n");
+        if old == text
+            || placeholder_body(&old).is_none()
+            || placeholder_body(&old) != placeholder_body(text)
+        {
+            return Ok(false);
+        }
     }
     std::fs::write(path, text)?;
     Ok(true)
@@ -468,12 +510,16 @@ invariants); the goal after `:` is what must follow from them.
 ## Setup
 
 ```sh
-lake update                                    # fetches Mathlib
-cp .lake/packages/mathlib/lean-toolchain .     # use the toolchain Mathlib expects
+lake update                                    # fetches Mathlib matching Lean v4.24.0
 lake exe cache get                             # prebuilt Mathlib, saves an hour of compiling
 ```
 
 ## Filling in the proofs
+
+In a trusted project, try `shakeits lean prove DIR FILE...` with this directory
+and the source files you exported. It replaces untouched `sorry` placeholders
+only when the generated arithmetic proof passes Lean and the axiom checks.
+For the remaining goals:
 
 1. Open a file and replace `sorry` with a proof. Real arithmetic is usually
    `nlinarith`, `linarith`, `positivity` or `field_simp`; integers `omega`;
@@ -492,8 +538,10 @@ Fix the code or its contract, then run `shakeits check --emit-lean` again.
 
 ## Trust
 
-ShakeITS does not check Lean proofs back. The translation from SMT-LIB to Lean
-is trusted, and a passing `lake build` is your evidence, not ShakeITS's.
+Use `shakeits lean check --require-lean DIR FILE...` to check proofs against
+the source and `shakeits check --lean-proofs DIR FILE...` for the overall
+verdict. The translation from SMT-LIB to Lean is trusted. Lake and Lean can
+execute project code. Only check trusted projects and proof files.
 ";
 
 #[cfg(test)]
@@ -584,24 +632,29 @@ mod tests {
     #[test]
     fn connectives_and_comparisons() {
         assert_eq!(goal("(and (<= 0 n) (< n 3))"), "((0 ≤ n) ∧ (n < 3))");
-        assert_eq!(goal("(or (>= x 1.0) (> x 2.0))"), "((x ≥ 1.0) ∨ (x > 2.0))");
+        assert_eq!(
+            goal("(or (>= x 1.0) (> x 2.0))"),
+            "((x ≥ (1 : ℝ)) ∨ (x > (2 : ℝ)))"
+        );
         assert_eq!(
             goal("(=> (< x 1.0) (not (= x 0.0)))"),
-            "((x < 1.0) → (¬ (x = 0.0)))"
+            "((x < (1 : ℝ)) → (¬ (x = (0 : ℝ))))"
         );
         assert_eq!(goal("(and)"), "True");
-        assert_eq!(goal("(= b (> x 0.0))"), "(b ↔ (x > 0.0))");
+        assert_eq!(goal("(= b (> x 0.0))"), "(b ↔ (x > (0 : ℝ)))");
         assert_eq!(goal("(<= 0 n 5)"), "(0 ≤ n ∧ n ≤ 5)");
     }
 
     #[test]
     fn arithmetic() {
-        assert_eq!(goal("(= x (+ x 1.0 2.0))"), "(x = (x + 1.0 + 2.0))");
-        assert_eq!(goal("(= x (* 2.0 x))"), "(x = (2.0 * x))");
+        assert_eq!(goal("(= x (+ x 1.0 2.0))"), "(x = (x + (1 : ℝ) + (2 : ℝ)))");
+        assert_eq!(goal("(= x (* 2.0 x))"), "(x = ((2 : ℝ) * x))");
         assert_eq!(goal("(= x (- x))"), "(x = (-x))");
-        assert_eq!(goal("(= x (- x 1.0 2.0))"), "(x = (x - 1.0 - 2.0))");
-        assert_eq!(goal("(= x (/ x 2.0))"), "(x = (x / 2.0 : ℝ))");
-        assert_eq!(goal("(= x (- 1.0))"), "(x = (-1.0))");
+        assert_eq!(goal("(= x (- x 1.0 2.0))"), "(x = (x - (1 : ℝ) - (2 : ℝ)))");
+        assert_eq!(goal("(= x (/ x 2.0))"), "(x = (x / (2 : ℝ) : ℝ))");
+        assert_eq!(goal("(= x (- 1.0))"), "(x = (-(1 : ℝ)))");
+        assert_eq!(goal("(= x 0.125)"), "(x = (0.125 : ℝ))");
+        assert_eq!(goal("(= (- 1 2) 0)"), "((1 - 2 : ℤ) = 0)");
     }
 
     #[test]
@@ -625,11 +678,11 @@ mod tests {
         );
         assert_eq!(
             goal("(= x (ite (< x 0.0) (- x) x))"),
-            "(x = (if (x < 0.0) then (-x) else x))"
+            "(x = (if (x < (0 : ℝ)) then (-x) else x))"
         );
         assert_eq!(
             goal("(ite b (> x 0.0) (< x 0.0))"),
-            "(if b then (x > 0.0) else (x < 0.0))"
+            "(if b then (x > (0 : ℝ)) else (x < (0 : ℝ)))"
         );
     }
 
@@ -643,6 +696,7 @@ mod tests {
         .unwrap_err();
         assert!(e.contains("foo"));
         assert!(to_lean(&ob("(declare-const x String)"), "f_1", "").is_err());
+        assert!(to_lean(&ob("(declare-const p_a$b Real)(declare-const p_a_b Real)(assert (not (= p_a$b p_a_b)))"), "f_1", "").is_err());
     }
 
     #[test]
@@ -662,6 +716,12 @@ mod tests {
         std::fs::write(&path, format!("{stmt} := by\n  rfl\n")).unwrap();
         assert!(!write_theorem(&dir, "t", &format!("{stmt} := by\n  sorry\n")).unwrap());
         assert!(std::fs::read_to_string(&path).unwrap().contains("rfl"));
+        let partial = format!("-- my notes\n{stmt} := by\n  skip\n  sorry\n");
+        std::fs::write(&path, &partial).unwrap();
+        assert!(
+            !write_theorem(&dir, "t", &format!("-- new note\n{stmt} := by\n  sorry\n")).unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), partial);
         assert!(write_theorem(&dir, "t", "theorem t : True := by\n  sorry\n").unwrap());
         write_project(&dir).unwrap();
         assert!(dir.join("lakefile.lean").is_file());
@@ -673,7 +733,7 @@ mod tests {
         let files = project_files();
         let names: Vec<&str> = files.iter().map(|(n, _)| *n).collect();
         assert_eq!(names, ["lean-toolchain", "lakefile.lean", "README.md"]);
-        assert!(files[1].1.contains("require mathlib"));
+        assert!(files[1].1.contains("require mathlib") && files[1].1.contains("@ \"v4.24.0\""));
         assert!(files[2].1.contains("sorry"));
     }
 }
