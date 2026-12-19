@@ -346,6 +346,26 @@ pub fn strip_native(src: &str) -> Stripped {
             continue;
         }
 
+        // A clause never continues into a declaration or another contract tag:
+        // an unbalanced clause is reported instead of swallowing the function.
+        if continuing.is_some()
+            && ([
+                "function ",
+                "export ",
+                "async ",
+                "type ",
+                "interface ",
+                "const ",
+                "let ",
+            ]
+            .iter()
+            .any(|k| trimmed.starts_with(k))
+                || trimmed
+                    .strip_prefix('@')
+                    .is_some_and(|r| TAGS.iter().any(|t| r.starts_with(t))))
+        {
+            continuing = None;
+        }
         if let Some(open) = continuing {
             let list = pending.clause_list(open).expect("only clauses continue");
             let (text, _) = list.last_mut().expect("continuing clause exists");
@@ -429,6 +449,11 @@ pub fn strip_native(src: &str) -> Stripped {
         }
     }
 
+    // Contracts at the end of the file with nothing after them: keep them so
+    // the parser reports them instead of dropping them.
+    if has_pending {
+        contracts.insert(src.len() as u32, pending);
+    }
     let source = String::from_utf8(out).expect("only ASCII bytes were replaced");
     Stripped {
         source,
@@ -453,8 +478,22 @@ fn blank(out: &mut [u8], start: usize, len: usize) {
 
 fn clause_continues(text: &str) -> bool {
     let mut depth = 0i32;
+    // Brackets inside string literals do not count.
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
     for ch in text.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
         match ch {
+            '"' | '\'' | '`' => quote = Some(ch),
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth -= 1,
             _ => {}

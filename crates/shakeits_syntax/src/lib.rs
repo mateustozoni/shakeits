@@ -574,4 +574,35 @@ mod tests {
         );
         assert_eq!(m.functions[0].ret, ir::Ty::String);
     }
+
+    #[test]
+    fn brackets_inside_string_literals_do_not_continue_a_clause() {
+        for lit in ["a[{", "@{", "(", "}}", "it's [", "`"] {
+            let esc = lit.replace('\\', "\\\\").replace('"', "\\\"");
+            let m = parse_module(&format!(
+                "@requires s !== \"{esc}\"\n@ensures result === \"{esc}\"\nfunction f(s: string): string {{ return \"{esc}\"; }}\n"
+            ));
+            assert!(m.errors.is_empty(), "{lit}: {:?}", m.errors);
+            assert_eq!(m.functions.len(), 1, "{lit}");
+        }
+    }
+
+    #[test]
+    fn a_contract_never_silently_drops_a_function() {
+        // Unbalanced clause: reported, and the function still exists.
+        let m = parse_module("@ensures (result === 1\nfunction f(): number { return 1; }\n");
+        assert!(!m.errors.is_empty());
+        // Contract at the end of the file with nothing to attach to.
+        let m = parse_module("function f(): number { return 1; }\n@ensures result === 1\n");
+        assert!(
+            m.errors
+                .iter()
+                .any(|e| e.message.contains("not followed by")),
+            "{:?}",
+            m.errors
+        );
+        // Unterminated trailing clause.
+        let m = parse_module("function f(): number { return 1; }\n@ensures result === (1\n");
+        assert!(!m.errors.is_empty());
+    }
 }
