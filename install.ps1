@@ -3,6 +3,7 @@
 # Environment:
 #   SHAKEITS_VERSION  release tag to install (default: latest), e.g. v0.1.0
 #   SHAKEITS_WITH_TSC=1  also install the optional shakeits-tsc helper
+#   SHAKEITS_NO_MODIFY_PATH=1  leave the user PATH unchanged
 #   SHAKEITS_HOME     install root (default: $HOME\.shakeits); binaries go in bin\
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -22,59 +23,98 @@ if ($env:SHAKEITS_VERSION) {
     $url = "https://github.com/$repo/releases/latest/download/$asset"
 }
 
+function Get-ShakeitsArchive($Uri, $Directory) {
+    $name = $Uri.Substring($Uri.LastIndexOf('/') + 1)
+    $archive = Join-Path $Directory $name
+    Write-Host "Downloading $name ..."
+    Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $archive
+    Invoke-WebRequest -UseBasicParsing -Uri "$Uri.sha256" -OutFile "$archive.sha256"
+    # GNU checksum records use either a space (text) or '*' (binary).
+    $record = [IO.File]::ReadAllText("$archive.sha256")
+    $pattern = '\A([a-fA-F0-9]{64}) [ *]' + [regex]::Escape($name) + '(\r?\n)?\z'
+    if ($record -cnotmatch $pattern) { throw "Malformed checksum or wrong filename in $name.sha256" }
+    $want = $Matches[1]
+    $got = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+    if ($want -ne $got) { throw "Checksum mismatch for $name (expected $want, got $got)" }
+
+    Expand-Archive -LiteralPath $archive -DestinationPath $Directory
+    return Join-Path $Directory ([IO.Path]::GetFileNameWithoutExtension($name))
+}
+
+function Install-ShakeitsFiles($Files, $Destination) {
+    # Stage both archives on the destination volume before replacing anything.
+    $stage = Join-Path $Destination ('.shakeits-' + [guid]::NewGuid())
+    $backup = Join-Path $stage 'previous'
+    New-Item -ItemType Directory -Path $backup -Force | Out-Null
+    $changed = @()
+    $keepBackup = $false
+    try {
+        foreach ($file in $Files) {
+            $dest = Join-Path $Destination $file.Name
+            if ((Test-Path -LiteralPath $dest) -and -not (Test-Path -LiteralPath $dest -PathType Leaf)) {
+                throw "Expected a file at $dest"
+            }
+            Copy-Item -LiteralPath $file.FullName -Destination $stage
+        }
+        foreach ($file in $Files) {
+            $dest = Join-Path $Destination $file.Name
+            if (Test-Path -LiteralPath $dest) {
+                [IO.File]::Move($dest, (Join-Path $backup $file.Name))
+            }
+            $changed += $file.Name
+            [IO.File]::Move((Join-Path $stage $file.Name), $dest)
+        }
+        & (Join-Path $Destination 'shakeits.exe') --version
+        if ($LASTEXITCODE -ne 0) { throw 'The installed CLI failed its version check' }
+    } catch {
+        foreach ($name in $changed) {
+            $dest = Join-Path $Destination $name
+            $old = Join-Path $backup $name
+            try {
+                [IO.File]::Delete($dest)
+                if (Test-Path -LiteralPath $old) { [IO.File]::Move($old, $dest) }
+            } catch {
+                $keepBackup = $true
+                Write-Warning "Could not restore $dest. Check $backup"
+            }
+        }
+        throw
+    } finally {
+        if (-not $keepBackup) { Remove-Item -Recurse -Force -LiteralPath $stage -ErrorAction SilentlyContinue }
+    }
+}
+
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("shakeits-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
-    $zip = Join-Path $tmp $asset
-    Write-Host "Downloading $asset ..."
-    try { Invoke-WebRequest -Uri $url -OutFile $zip }
-    catch { throw "Could not download $url`nThere may be no release yet. See https://github.com/$repo/releases" }
-
-    try {
-        $sumFile = "$zip.sha256"
-        Invoke-WebRequest -Uri "$url.sha256" -OutFile $sumFile
-        $want = (Get-Content $sumFile -Raw).Trim().Split(' ')[0].ToLower()
-        $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-        if ($want -ne $got) { throw "Checksum mismatch for $asset (expected $want, got $got)" }
-    } catch [System.Net.WebException] { }
-
-    Expand-Archive -Path $zip -DestinationPath $tmp -Force
-    $src = Get-ChildItem -Path $tmp -Directory -Filter 'shakeits-*' | Select-Object -First 1
-    if (-not $src) { throw 'Archive does not contain the expected folder' }
-    New-Item -ItemType Directory -Path $bin -Force | Out-Null
-    foreach ($f in Get-ChildItem -Path $src.FullName -File) {
-        $dest = Join-Path $bin $f.Name
-        if (Test-Path $dest) { Move-Item $dest "$dest.old" -Force -ErrorAction SilentlyContinue }
-        Copy-Item $f.FullName $dest -Force
-    }
-
-    if ($env:SHAKEITS_WITH_TSC -eq '1') {
-        $tscAsset = 'shakeits-tsc-x86_64-pc-windows-msvc.zip'
-        $tscUrl = $url.Substring(0, $url.LastIndexOf('/') + 1) + $tscAsset
-        try {
-            $tscZip = Join-Path $tmp $tscAsset
-            Invoke-WebRequest -Uri $tscUrl -OutFile $tscZip
-            $tscDir = Join-Path $tmp 'tsc'
-            Expand-Archive -Path $tscZip -DestinationPath $tscDir -Force
-            $exe = Get-ChildItem -Path $tscDir -Recurse -Filter 'shakeits-tsc.exe' | Select-Object -First 1
-            if (-not $exe) { throw 'no shakeits-tsc.exe in the archive' }
-            $dest = Join-Path $bin 'shakeits-tsc.exe'
-            if (Test-Path $dest) { Move-Item $dest "$dest.old" -Force -ErrorAction SilentlyContinue }
-            Copy-Item $exe.FullName $dest -Force
-            Write-Host 'Installed the shakeits-tsc helper.'
-        } catch {
-            Write-Warning "Could not install shakeits-tsc ($($_.Exception.Message)); it is optional, continuing."
+    $src = Get-ShakeitsArchive $url $tmp
+    foreach ($name in 'shakeits.exe', 'shakeits-mcp.exe', 'z3.exe', 'libz3.dll', 'LICENSE', 'LICENSE-z3.txt') {
+        if (-not (Test-Path -LiteralPath (Join-Path $src $name) -PathType Leaf)) {
+            throw "$asset does not contain $name"
         }
     }
+    $files = @(Get-ChildItem -LiteralPath $src -File)
+    if ($env:SHAKEITS_WITH_TSC -eq '1') {
+        $tscUrl = $url.Substring(0, $url.LastIndexOf('/') + 1) + 'shakeits-tsc-x86_64-pc-windows-msvc.zip'
+        $helper = Get-ShakeitsArchive $tscUrl $tmp
+        foreach ($name in 'shakeits-tsc.exe', 'LICENSE-tsc-rs.txt', 'NOTICE-tsc-rs.txt') {
+            $path = Join-Path $helper $name
+            # The consolidated notice was added after v0.4.0.
+            if ($name -eq 'NOTICE-tsc-rs.txt' -and -not (Test-Path -LiteralPath $path)) { continue }
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Helper does not contain $name" }
+            $files += Get-Item -LiteralPath $path
+        }
+    }
+    New-Item -ItemType Directory -Path $bin -Force | Out-Null
+    Install-ShakeitsFiles $files (Get-Item -LiteralPath $bin).FullName
 } finally {
-    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
 }
 
-& (Join-Path $bin 'shakeits.exe') --version
 Write-Host "Installed to $bin (shakeits, shakeits-mcp, z3)."
 
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (($userPath -split ';') -notcontains $bin) {
+if ($env:SHAKEITS_NO_MODIFY_PATH -ne '1' -and ($userPath -split ';') -notcontains $bin) {
     [Environment]::SetEnvironmentVariable('Path', "$bin;$userPath", 'User')
     Write-Host "Added $bin to your user PATH. Open a new terminal to use it."
 }

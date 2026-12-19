@@ -2,6 +2,7 @@
 //!
 //! Shells out to `curl` and `tar` so the CLI needs no HTTP or archive crates.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -67,7 +68,9 @@ pub fn normalize_tag(v: &str) -> String {
 
 fn latest_tag() -> Option<String> {
     let out = Command::new("curl")
-        .args(["-fsSLI", "-o", "/dev/null", "-w", "%{url_effective}"])
+        .args(["-q", "-fsSLI", "--proto", "=https", "-o"])
+        .arg(if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .args(["-w", "%{url_effective}"])
         .arg(format!("https://github.com/{REPO}/releases/latest"))
         .output()
         .ok()?;
@@ -79,7 +82,7 @@ fn latest_tag() -> Option<String> {
 
 fn curl_to(url: &str, dest: &Path) -> Result<(), i32> {
     let st = Command::new("curl")
-        .args(["-fsSL", "-o"])
+        .args(["-q", "-fsSL", "--proto", "=https", "-o"])
         .arg(dest)
         .arg(url)
         .status()
@@ -91,31 +94,76 @@ fn curl_to(url: &str, dest: &Path) -> Result<(), i32> {
     }
 }
 
-fn sha256_of(file: &Path) -> Option<String> {
-    for (cmd, args) in [("sha256sum", &[][..]), ("shasum", &["-a", "256"][..])] {
-        if let Ok(out) = Command::new(cmd).args(args).arg(file).output()
-            && out.status.success()
-        {
-            let s = String::from_utf8_lossy(&out.stdout);
-            return s.split_whitespace().next().map(str::to_lowercase);
-        }
-    }
-    None
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Replace `dest` with `src`, even if `dest` is the running executable.
-fn replace_file(src: &Path, dest: &Path) -> std::io::Result<()> {
-    let staged = dest.with_extension("new");
-    std::fs::copy(src, &staged)?;
-    if cfg!(windows) {
-        // A running .exe cannot be overwritten but can be renamed.
-        let old = dest.with_extension("old");
-        let _ = std::fs::remove_file(&old);
-        if dest.exists() {
-            std::fs::rename(dest, &old)?;
+/// One GNU-format digest, with the exact asset name. The Windows release
+/// uses the binary marker (*) while Unix builds use the text marker (space).
+fn expected_digest<'a>(sidecar: &'a str, asset: &str) -> Option<&'a str> {
+    let line = sidecar
+        .strip_suffix("\r\n")
+        .or_else(|| sidecar.strip_suffix('\n'))
+        .unwrap_or(sidecar);
+    let (digest, name) = line.split_once(' ')?;
+    let name = name.strip_prefix([' ', '*'])?;
+    (is_sha256(digest) && name == asset).then_some(digest)
+}
+
+fn sha256_of(file: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        // certutil's surrounding messages are localized. Only use a complete
+        // line of exactly 64 hex digits following a successful invocation.
+        let out = Command::new("certutil.exe")
+            .arg("-hashfile")
+            .arg(file)
+            .arg("SHA256")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
         }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|s| is_sha256(s))
+            .map(str::to_string)
     }
-    std::fs::rename(&staged, dest)
+    #[cfg(not(windows))]
+    {
+        for (cmd, args) in [("sha256sum", &[][..]), ("shasum", &["-a", "256"][..])] {
+            if let Ok(out) = Command::new(cmd)
+                .args(args)
+                .stdin(fs::File::open(file).ok()?)
+                .output()
+                && out.status.success()
+                && let Some(digest) = String::from_utf8_lossy(&out.stdout)
+                    .split_whitespace()
+                    .next()
+                && is_sha256(digest)
+            {
+                return Some(digest.to_string());
+            }
+        }
+        None
+    }
+}
+
+fn verify_digest(archive: &Path, asset: &str, sidecar: &str) -> Result<(), String> {
+    let expected = expected_digest(sidecar, asset)
+        .ok_or_else(|| format!("malformed checksum or wrong filename in {asset}.sha256"))?;
+    let got = sha256_of(archive).ok_or_else(|| {
+        format!(
+            "could not compute SHA-256 for {asset} (requires sha256sum, shasum or Windows certutil)"
+        )
+    })?;
+    if !got.eq_ignore_ascii_case(expected) {
+        return Err(format!(
+            "checksum mismatch for {asset}: expected {expected}, got {got}"
+        ));
+    }
+    Ok(())
 }
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -156,24 +204,13 @@ pub fn run(args: &[String]) -> ExitCode {
         None => println!("updating from {current} to the latest release"),
     }
 
-    let work = std::env::temp_dir().join(format!("shakeits-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    if let Err(e) = std::fs::create_dir_all(&work) {
-        eprintln!("error: {}: {e}", work.display());
-        return ExitCode::FAILURE;
-    }
-    let mut result = Ok(());
-    if !up_to_date {
-        let asset = asset_name(target);
-        let url = asset_url(version.as_deref(), &asset);
-        result = download_and_install(&url, &asset, &work);
-    }
-    if result.is_ok() && with_tsc {
-        let asset = tsc_asset_name(target);
-        let url = asset_url(version.as_deref(), &asset);
-        result = install_tsc(&url, &asset, &work.join("tsc"));
-    }
-    let _ = std::fs::remove_dir_all(&work);
+    let result = if up_to_date && !with_tsc {
+        Ok(())
+    } else {
+        std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|exe| update(&exe, wanted.as_deref(), !up_to_date, with_tsc))
+    };
     match result {
         Ok(()) => {
             println!("done. Run `shakeits doctor` to check the install.");
@@ -186,8 +223,7 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
-/// Download `asset` into `work`, verify its checksum when the release has
-/// one, and unpack it. Returns the unpacked directory.
+/// No extraction until both the download and its matching digest succeeded.
 fn fetch_and_unpack(url: &str, asset: &str, work: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
     let archive = work.join(asset);
@@ -205,24 +241,12 @@ fn fetch_and_unpack(url: &str, asset: &str, work: &Path) -> Result<PathBuf, Stri
         Err(code) => return Err(format!("download failed (curl exit {code}): {url}")),
     }
 
-    // Verify the checksum when the release has one and a hashing tool exists.
     let sum_file = work.join("asset.sha256");
-    if curl_to(&format!("{url}.sha256"), &sum_file).is_ok() {
-        let expected = std::fs::read_to_string(&sum_file)
-            .ok()
-            .and_then(|s| s.split_whitespace().next().map(str::to_lowercase));
-        match (expected, sha256_of(&archive)) {
-            (Some(e), Some(a)) if e != a => {
-                return Err(format!(
-                    "checksum mismatch for {asset}: expected {e}, got {a}"
-                ));
-            }
-            (Some(_), None) => {
-                eprintln!("warning: no sha256sum/shasum found; checksum not verified")
-            }
-            _ => {}
-        }
-    }
+    curl_to(&format!("{url}.sha256"), &sum_file)
+        .map_err(|code| format!("required {asset}.sha256 download failed (curl exit {code})"))?;
+    let sidecar =
+        fs::read_to_string(&sum_file).map_err(|e| format!("could not read {asset}.sha256: {e}"))?;
+    verify_digest(&archive, asset, &sidecar)?;
 
     let unpacked = work.join("unpacked");
     std::fs::create_dir_all(&unpacked).map_err(|e| e.to_string())?;
@@ -236,77 +260,143 @@ fn fetch_and_unpack(url: &str, asset: &str, work: &Path) -> Result<PathBuf, Stri
     if !st.success() {
         return Err(format!("could not unpack {asset}"));
     }
-    Ok(unpacked)
+    let folder = asset
+        .strip_suffix(".zip")
+        .or_else(|| asset.strip_suffix(".tar.gz"))
+        .unwrap();
+    Ok(unpacked.join(folder))
 }
 
-/// Put `shakeits-tsc` next to this binary, where `--typecheck-contracts` looks.
-fn install_tsc(url: &str, asset: &str, work: &Path) -> Result<(), String> {
-    let unpacked = fetch_and_unpack(url, asset, work).map_err(|e| {
-        format!("{e}\n(the optional shakeits-tsc helper is built best effort; it may be missing from this release)")
-    })?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let dir = exe.parent().ok_or("cannot find the install directory")?;
-    let name = format!("shakeits-tsc{}", std::env::consts::EXE_SUFFIX);
-    let src =
-        find_file(&unpacked, &name).ok_or_else(|| format!("{asset} does not contain {name}"))?;
-    let dest = dir.join(&name);
-    replace_file(&src, &dest).map_err(|e| {
-        format!(
-            "could not write {}: {e} (is the directory writable?)",
-            dest.display()
-        )
-    })?;
-    println!("  installed {}", dest.display());
+type Plan = Vec<(PathBuf, PathBuf)>;
+
+fn required_file(folder: &Path, name: &str) -> Result<PathBuf, String> {
+    let path = folder.join(name);
+    if !path.is_file() || path.is_symlink() {
+        return Err(format!("missing regular file {}", path.display()));
+    }
+    Ok(path)
+}
+
+fn plan_helper(folder: &Path, dir: &Path, plan: &mut Plan) -> Result<(), String> {
+    let exe = format!("shakeits-tsc{}", std::env::consts::EXE_SUFFIX);
+    for name in [&exe[..], "LICENSE-tsc-rs.txt", "NOTICE-tsc-rs.txt"] {
+        // v0.4.0 predates the consolidated third-party notices.
+        if name == "NOTICE-tsc-rs.txt"
+            && !folder.join(name).try_exists().map_err(|e| e.to_string())?
+        {
+            continue;
+        }
+        plan.push((required_file(folder, name)?, dir.join(name)));
+    }
     Ok(())
 }
 
-fn download_and_install(url: &str, asset: &str, work: &Path) -> Result<(), String> {
-    let unpacked = fetch_and_unpack(url, asset, work)?;
-
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+/// Extract on the destination filesystem so promotion and rollback are renames.
+/// Never replace the CLI before a requested helper has also been verified.
+fn update(exe: &Path, version: Option<&str>, core: bool, helper: bool) -> Result<(), String> {
     let dir = exe.parent().ok_or("cannot find the install directory")?;
-    let ext = if cfg!(windows) { ".exe" } else { "" };
-    let main = find_file(&unpacked, &format!("shakeits{ext}"))
-        .ok_or_else(|| format!("{asset} does not contain a shakeits binary"))?;
-    replace_file(&main, &exe).map_err(|e| {
-        format!(
-            "could not replace {}: {e} (is the directory writable?)",
-            exe.display()
-        )
-    })?;
-    println!("  replaced {}", exe.display());
-    // Keep the companions that live next to us in step.
-    for file in [
-        format!("shakeits-mcp{ext}"),
-        format!("z3{ext}"),
-        "libz3.so".to_string(),
-        "libz3.dylib".to_string(),
-        "libz3.dll".to_string(),
-    ] {
-        let target = dir.join(&file);
-        if target.is_file()
-            && let Some(src) = find_file(&unpacked, &file)
-        {
-            match replace_file(&src, &target) {
-                Ok(()) => println!("  replaced {}", target.display()),
-                Err(e) => eprintln!("warning: could not replace {}: {e}", target.display()),
+    let work = dir.join(format!(".shakeits-update-{}", std::process::id()));
+    fs::create_dir(&work).map_err(|e| format!("cannot create {}: {e}", work.display()))?;
+    let backup = work.join("previous");
+    let mut plan = Plan::new();
+    let mut keep_backup = false;
+    let result = (|| {
+        if core {
+            let asset = asset_name(target());
+            let folder = fetch_and_unpack(&asset_url(version, &asset), &asset, &work.join("core"))?;
+            let ext = std::env::consts::EXE_SUFFIX;
+            for file in [
+                format!("shakeits-mcp{ext}"),
+                format!("z3{ext}"),
+                "libz3.so".into(),
+                "libz3.dylib".into(),
+                "libz3.dll".into(),
+            ] {
+                let dest = dir.join(&file);
+                if dest.try_exists().map_err(|e| e.to_string())? {
+                    plan.push((required_file(&folder, &file)?, dest));
+                }
+            }
+            plan.push((
+                required_file(&folder, &format!("shakeits{ext}"))?,
+                exe.to_owned(),
+            ));
+        }
+        if helper {
+            let asset = tsc_asset_name(target());
+            let folder = fetch_and_unpack(&asset_url(version, &asset), &asset, &work.join("tsc"))?;
+            plan_helper(&folder, dir, &mut plan)?;
+        }
+        install(&plan, &backup, &mut keep_backup)
+    })();
+    #[cfg(windows)]
+    if result.is_ok() {
+        // An open Windows executable can be renamed but not deleted. Keep
+        // at most one previous version, separate from the download area.
+        for (i, (_, dest)) in plan.iter().enumerate() {
+            let old = backup.join(i.to_string());
+            if let Err(e) = fs::remove_file(&old)
+                && e.kind() == std::io::ErrorKind::PermissionDenied
+                && let Some(name) = dest.file_name()
+            {
+                let previous = dir.join(format!(".{}.shakeits-old", name.to_string_lossy()));
+                if let Err(e) = fs::rename(&old, &previous) {
+                    eprintln!("warning: could not move {} aside: {e}", old.display());
+                }
             }
         }
     }
+    if !keep_backup && let Err(e) = fs::remove_dir_all(&work) {
+        eprintln!("warning: could not remove {}: {e}", work.display());
+    }
+    result?;
+    for (_, dest) in plan {
+        println!("  installed {}", dest.display());
+    }
     Ok(())
 }
 
-/// Find `name` in `dir` or one level below it.
-fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
-    let direct = dir.join(name);
-    if direct.is_file() {
-        return Some(direct);
+/// Roll back the whole batch on a failed move, including the file whose
+/// original was just moved aside. Retain backups if recovery itself fails.
+fn install(plan: &Plan, backup: &Path, keep_backup: &mut bool) -> Result<(), String> {
+    fs::create_dir(backup).map_err(|e| e.to_string())?;
+    let mut applied = Vec::new();
+    for (i, (src, dest)) in plan.iter().enumerate() {
+        let result = (|| -> std::io::Result<()> {
+            let old = backup.join(i.to_string());
+            if dest.try_exists()? {
+                if !dest.is_file() || dest.is_symlink() {
+                    return Err(std::io::Error::other("expected an ordinary file"));
+                }
+                // Renaming works even for the running executable on Windows.
+                fs::rename(dest, &old)?;
+            }
+            applied.push((dest, old));
+            fs::rename(src, dest)
+        })();
+        if let Err(e) = result {
+            let mut msg = format!("could not install {}: {e}", dest.display());
+            for (dest, old) in applied.into_iter().rev() {
+                let restored = if old.is_file() {
+                    fs::rename(&old, dest)
+                } else if dest.exists() {
+                    fs::remove_file(dest)
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = restored {
+                    *keep_backup = true;
+                    msg.push_str(&format!(
+                        "\ncould not restore {}: {e}. Check {}",
+                        dest.display(),
+                        backup.display()
+                    ));
+                }
+            }
+            return Err(msg);
+        }
     }
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path().join(name))
-        .find(|p| p.is_file())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -359,14 +449,96 @@ mod tests {
         assert_eq!(normalize_tag("v0.1.0"), "v0.1.0");
     }
 
+    const DIGEST: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn fixture(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("shakeits-{name}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn replace_file_swaps_contents() {
-        let dir = std::env::temp_dir().join(format!("shakeits-repl-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("src"), "new").unwrap();
-        std::fs::write(dir.join("dest"), "old").unwrap();
-        replace_file(&dir.join("src"), &dir.join("dest")).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("dest")).unwrap(), "new");
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn digest_requires_one_complete_record_for_this_archive() {
+        for marker in ["  ", " *"] {
+            let ok = format!("{DIGEST}{marker}asset.zip\r\n");
+            assert_eq!(expected_digest(&ok, "asset.zip"), Some(DIGEST));
+        }
+        for bad in [
+            String::new(),
+            DIGEST.to_string(),
+            format!("{}  asset.zip", &DIGEST[..63]),
+            format!("{}  asset.zip", "g".repeat(64)),
+            format!("{DIGEST}  other.zip"),
+            format!("{DIGEST}  asset.zip\n{DIGEST}  asset.zip"),
+        ] {
+            assert_eq!(expected_digest(&bad, "asset.zip"), None);
+        }
+    }
+
+    #[test]
+    fn verifies_downloaded_bytes_and_fails_closed() {
+        let dir = fixture("checksum");
+        let path = dir.join("archive with spaces");
+        let sidecar = format!("{} *asset.zip\n", DIGEST.to_uppercase());
+        fs::write(&path, b"abc").unwrap();
+        verify_digest(&path, "asset.zip", &sidecar).unwrap();
+        fs::write(&path, b"abcd").unwrap();
+        assert!(
+            verify_digest(&path, "asset.zip", &sidecar)
+                .unwrap_err()
+                .contains("mismatch")
+        );
+        fs::remove_file(&path).unwrap();
+        assert!(verify_digest(&path, "asset.zip", &sidecar).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_install_restores_every_original() {
+        let dir = fixture("rollback");
+        let dest = dir.join("installed");
+        let new = dir.join("fresh");
+        let last = dir.join("other");
+        fs::write(&dest, b"old").unwrap();
+        fs::write(&last, b"old too").unwrap();
+        fs::write(dir.join("one"), b"new").unwrap();
+        fs::write(dir.join("two"), b"new too").unwrap();
+        let plan = vec![
+            (dir.join("one"), dest.clone()),
+            (dir.join("two"), new.clone()),
+            (dir.join("missing"), last.clone()),
+        ];
+        let mut keep = false;
+        assert!(install(&plan, &dir.join("backup"), &mut keep).is_err());
+        assert!(!keep && !new.exists());
+        assert_eq!(fs::read(dest).unwrap(), b"old");
+        assert_eq!(fs::read(last).unwrap(), b"old too");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn helper_includes_licenses_and_optional_notices() {
+        let dir = fixture("notices");
+        let dest = dir.join("bin");
+        fs::create_dir(&dest).unwrap();
+        let exe = format!("shakeits-tsc{}", std::env::consts::EXE_SUFFIX);
+        fs::write(dir.join(&exe), b"executable").unwrap();
+        assert!(plan_helper(&dir, &dest, &mut Plan::new()).is_err());
+        fs::write(dir.join("LICENSE-tsc-rs.txt"), b"license").unwrap();
+        let mut old_plan = Plan::new();
+        plan_helper(&dir, &dest, &mut old_plan).unwrap();
+        assert_eq!(old_plan.len(), 2);
+        fs::write(dir.join("NOTICE-tsc-rs.txt"), b"notice").unwrap();
+        let mut plan = Plan::new();
+        plan_helper(&dir, &dest, &mut plan).unwrap();
+        let mut keep = false;
+        install(&plan, &dir.join("backup"), &mut keep).unwrap();
+        assert_eq!(fs::read(dest.join(exe)).unwrap(), b"executable");
+        assert_eq!(
+            fs::read(dest.join("LICENSE-tsc-rs.txt")).unwrap(),
+            b"license"
+        );
+        assert_eq!(fs::read(dest.join("NOTICE-tsc-rs.txt")).unwrap(), b"notice");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
