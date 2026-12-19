@@ -96,12 +96,13 @@ fn tool_list() -> Value {
     };
     let solver = json!({
         "z3": {"type": "string", "description": "Path to the z3 binary (default: $SHAKEITS_Z3 or `z3` on PATH)."},
-        "timeout": {"type": "integer", "minimum": 1, "description": "Per-obligation solver timeout in seconds (default 10)."}
+        "timeout": {"type": "integer", "minimum": 1, "description": "Per-obligation solver timeout in seconds (default 10)."},
+        "strict": {"type": "boolean", "description": "Also report TypeScript holes (any, `as` casts, non-null `!` other than `xs[i]!`, @ts-ignore, eval, declare) as failures. Default false."}
     });
     json!([
         {
             "name": "shakeits_check",
-            "description": "Prove each function with a contract meets its @requires/@ensures (plus bounds, division and assert checks) using Z3. Returns each obligation's verdict, line, description and counterexample, plus @context staleness.",
+            "description": "Prove each function with a contract meets its @requires/@ensures (plus bounds, division and assert checks) using Z3. Returns each obligation's verdict, line, description and counterexample, plus @context staleness. With `strict`, also returns the TypeScript holes found in the file.",
             "inputSchema": input(solver, true)
         },
         {
@@ -274,6 +275,7 @@ fn tool_check(args: &Value) -> ToolResult {
             .unwrap_or_else(default_z3),
     );
     let timeout = args.get("timeout").and_then(Value::as_u64).unwrap_or(10) as u32;
+    let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(false);
     let module = parse_module_as(&i.src, i.lang);
     let file = &i.label;
     let (mut proved, mut failed, mut unknown, mut skipped) = (0u32, 0u32, 0u32, 0u32);
@@ -283,6 +285,17 @@ fn tool_check(args: &Value) -> ToolResult {
         text.push_str(&format!("\n  ! {file}:{}: {}", e.line, e.message));
         errors.push(json!({"line": e.line, "message": e.message}));
         failed += 1;
+    }
+    let mut strict_findings = Vec::new();
+    if strict {
+        for f in shakeits_syntax::strict::strict_findings(&i.src, i.lang) {
+            text.push_str(&format!(
+                "\n  ✗ {file}:{}: [{}] {}",
+                f.line, f.rule, f.message
+            ));
+            strict_findings.push(json!({"line": f.line, "rule": f.rule, "message": f.message}));
+            failed += 1;
+        }
     }
     let mut functions = Vec::new();
     for f in plan(&module) {
@@ -379,6 +392,7 @@ fn tool_check(args: &Value) -> ToolResult {
         "ok": failed == 0 && unknown == 0,
         "summary": {"proved": proved, "failed": failed, "unknown": unknown, "skipped": skipped},
         "errors": errors,
+        "strict": strict_findings,
         "functions": functions,
         "contexts_needing_work": stale
     });
@@ -472,6 +486,28 @@ mod tests {
         assert_eq!(r["isError"], false);
         assert_eq!(r["structuredContent"]["ok"], true);
         assert_eq!(r["structuredContent"]["functions"][0]["status"], "proved");
+    }
+
+    #[test]
+    fn strict_flag_reports_holes_without_z3() {
+        let call = |strict: Option<bool>| {
+            let mut args = json!({"source": "let x: any = 1;\n", "lang": "ts"});
+            if let Some(v) = strict {
+                args["strict"] = json!(v);
+            }
+            rpc(
+                "tools/call",
+                json!({"name": "shakeits_check", "arguments": args}),
+            )
+        };
+        let off = call(None);
+        assert_eq!(off["result"]["structuredContent"]["strict"], json!([]));
+        assert_eq!(off["result"]["structuredContent"]["ok"], true);
+        let on = call(Some(true));
+        let s = &on["result"]["structuredContent"];
+        assert_eq!(s["ok"], false);
+        assert_eq!(s["strict"][0]["rule"], "no-any");
+        assert_eq!(s["strict"][0]["line"], 1);
     }
 
     #[test]

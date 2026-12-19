@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 use shakeits_syntax::ir::ContextStatus;
+use shakeits_syntax::strict::StrictFinding;
 use shakeits_verify::Verdict;
 
 pub struct Summary {
@@ -18,6 +19,8 @@ pub struct FileReport {
     pub functions: Vec<FunctionReport>,
     /// Functions outside the verified set whose @context is stale.
     pub stale_context: Vec<String>,
+    /// `--strict` findings (empty unless strict mode is on).
+    pub strict: Vec<StrictFinding>,
 }
 
 pub struct FunctionReport {
@@ -38,6 +41,7 @@ impl FileReport {
             errors: vec![],
             functions: vec![],
             stale_context: vec![],
+            strict: vec![],
         }
     }
 }
@@ -108,6 +112,7 @@ pub fn report(version: &str, ok: bool, s: &Summary, files: &[FileReport]) -> Val
             "path": f.path,
             "errors": f.errors.iter().map(|(l, m)| json!({"line": l, "message": m})).collect::<Vec<_>>(),
             "stale_context": f.stale_context,
+            "strict": f.strict.iter().map(|x| json!({"line": x.line, "rule": x.rule, "message": x.message})).collect::<Vec<_>>(),
             "functions": f.functions.iter().map(function).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     })
@@ -121,6 +126,11 @@ mod tests {
     fn report_shape() {
         let mut file = FileReport::new("a.sts");
         file.errors.push((3, "bad".into()));
+        file.strict.push(StrictFinding {
+            line: 4,
+            rule: "no-any",
+            message: "any".into(),
+        });
         let mut f = FunctionReport::new("abs", 7);
         f.ok = false;
         f.context = Some("stale");
@@ -154,5 +164,7 @@ mod tests {
         assert_eq!(fns[0]["obligations"][2]["reason"], "timeout");
         assert_eq!(fns[1]["status"], "skipped");
         assert_eq!(v["files"][0]["errors"][0]["line"], 3);
+        assert_eq!(v["files"][0]["strict"][0]["rule"], "no-any");
+        assert_eq!(v["files"][0]["strict"][0]["line"], 4);
     }
 }

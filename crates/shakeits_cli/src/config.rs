@@ -16,6 +16,8 @@ pub struct Config {
     pub timeout: Option<u32>,
     /// `[check] require_context`.
     pub require_context: Option<bool>,
+    /// `[check] strict`: report TypeScript holes (see `shakeits check --strict`).
+    pub strict: Option<bool>,
 }
 
 pub fn parse(text: &str) -> Result<Config, String> {
@@ -46,17 +48,25 @@ pub fn parse(text: &str) -> Result<Config, String> {
                 cfg.timeout = Some(value.parse().map_err(|_| at("expected a whole number"))?)
             }
             ("check", "require_context") => {
-                cfg.require_context = Some(match value {
-                    "true" => true,
-                    "false" => false,
-                    _ => return Err(at("expected true or false")),
-                })
+                cfg.require_context =
+                    Some(parse_bool(value).ok_or_else(|| at("expected true or false"))?)
+            }
+            ("check", "strict") => {
+                cfg.strict = Some(parse_bool(value).ok_or_else(|| at("expected true or false"))?)
             }
             // Unknown keys are ignored so newer config files still load.
             _ => {}
         }
     }
     Ok(cfg)
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
 }
 
 /// Remove a trailing `# comment`, ignoring `#` inside a quoted string.
@@ -140,6 +150,8 @@ timeout = 10
 [check]
 # Fail when a verified function's @context is missing, unstamped or stale.
 require_context = false
+# Also fail on TypeScript holes: any, casts, non-null `!`, @ts-ignore, eval, declare.
+strict = false
 ";
 
 #[cfg(test)]
@@ -152,6 +164,14 @@ mod tests {
         assert_eq!(c.z3_path.as_deref(), Some("z3"));
         assert_eq!(c.timeout, Some(10));
         assert_eq!(c.require_context, Some(false));
+        assert_eq!(c.strict, Some(false));
+    }
+
+    #[test]
+    fn strict_key() {
+        let c = parse("[check]\nstrict = true\n").unwrap();
+        assert_eq!(c.strict, Some(true));
+        assert!(parse("[check]\nstrict = 1\n").is_err());
     }
 
     #[test]

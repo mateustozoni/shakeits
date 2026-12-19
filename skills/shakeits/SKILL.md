@@ -49,7 +49,10 @@ Never get a pass by:
   that precondition and every caller can meet it;
 - deleting a function, a `console.assert` or an obligation-producing line
   (an array read, a division) to make the proof go away;
-- turning the file into one ShakeITS skips (a skipped function proves nothing).
+- turning the file into one ShakeITS skips (a skipped function proves nothing);
+- adding `any`, `as` or `<T>` casts, `!` (other than `xs[i]!`), `@ts-ignore`,
+  `eval`, `new Function` or `declare` to verified code: `shakeits check --strict`
+  reports each as a failure, and the proof trusts what they assert.
 
 If a contract is truly unprovable, stop and report the failing obligation, the
 counterexample and why, instead of changing the contract.

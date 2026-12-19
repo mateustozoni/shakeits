@@ -8,6 +8,15 @@ bin=target/debug/shakeits
 
 $bin check examples/safe_index.sts examples/abs_clamp.sts examples/safe_index.js examples/loops.sts examples/loops.js
 
+# Strict mode: every rule must fire on strict.ts, and the file must fail.
+out=$($bin check --strict examples/strict.ts || true)
+echo "$out"
+for rule in no-any no-cast no-non-null no-ts-ignore no-eval no-declare; do
+  echo "$out" | grep -q "\[$rule\]" || { echo "strict.ts: $rule should fire"; exit 1; }
+done
+if $bin check --strict examples/strict.ts > /dev/null; then echo "strict.ts: --strict should fail"; exit 1; fi
+$bin check --strict examples/safe_index.sts
+
 out=$($bin check examples/bugs.sts || true)
 echo "$out"
 echo "$out" | grep -q " 4 failed" || { echo "bugs.sts: expected 4 failures"; exit 1; }
