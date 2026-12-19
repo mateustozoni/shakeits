@@ -30,3 +30,17 @@ export function badLoop(xs: readonly number[]): number {
   }
   return i;
 }
+
+// Strings: slice(1) drops the first character, so the length is off by one.
+@ensures result.length === s.length
+export function badTail(s: string): string {
+  return s.slice(1);
+}
+
+// Objects: the fields are swapped.
+type Pt = { x: number; y: number };
+
+@ensures result.x === p.x && result.y === p.y
+export function badCopy(p: Pt): Pt {
+  return { x: p.y, y: p.x };
+}

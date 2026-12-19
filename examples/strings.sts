@@ -1,0 +1,60 @@
+// Strings: SMT-LIB strings over UTF-16 code units (docs/DESIGN.md A15).
+
+@ensures result.length === a.length + b.length
+@ensures result.startsWith(a) && result.endsWith(b)
+export function join(a: string, b: string): string {
+  return a + b;
+}
+
+@ensures result.length === s.length + 2
+@ensures result.charAt(0) === "[" && result.endsWith("]")
+export function bracket(s: string): string {
+  return "[" + s + "]";
+}
+
+@requires s.length > 0
+@ensures result.length === 1
+@ensures s.startsWith(result)
+export function firstChar(s: string): string {
+  return s[0];
+}
+
+@requires Number.isInteger(n) && n >= 0 && n <= s.length
+@ensures result.length === n
+@ensures s.startsWith(result)
+export function take(s: string, n: number): string {
+  return s.slice(0, n);
+}
+
+@ensures result === (s.startsWith(prefix) ? s.slice(prefix.length) : s)
+@ensures result.length <= s.length
+export function stripPrefix(s: string, prefix: string): string {
+  if (s.startsWith(prefix)) {
+    return s.slice(prefix.length);
+  }
+  return s;
+}
+
+@ensures result === (s.indexOf(t) >= 0)
+@ensures implies(result, s.length >= t.length)
+export function contains(s: string, t: string): boolean {
+  return s.includes(t);
+}
+
+@ensures result === `Hello, ${name}!`
+@ensures result.length === name.length + 8
+export function greet(name: string): string {
+  return "Hello, " + name + "!";
+}
+
+@ensures result === (a === b)
+export function same(a: string, b: string): boolean {
+  return a.length === b.length && a.startsWith(b);
+}
+
+// Modular: the call is checked through take's contract.
+@requires s.length >= 3
+@ensures result.length === 3
+export function head3(s: string): string {
+  return take(s, 3);
+}

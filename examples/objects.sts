@@ -1,0 +1,77 @@
+// Immutable objects: fields are modelled one by one, never mutated.
+
+type Point = { readonly x: number; readonly y: number };
+
+interface Range {
+  readonly lo: number;
+  readonly hi: number;
+}
+
+type Person = { name: string; age: number; tags: number[] };
+
+type Segment = { from: Point; to: Point };
+
+@ensures result.x === p.x + q.x && result.y === p.y + q.y
+export function add(p: Point, q: Point): Point {
+  return { x: p.x + q.x, y: p.y + q.y };
+}
+
+@ensures result.x === p.y && result.y === p.x
+export function swap(p: Point): Point {
+  return { x: p.y, y: p.x };
+}
+
+@requires r.lo <= r.hi
+@ensures result.lo <= result.hi
+@ensures result.lo <= v && v <= result.hi
+export function extend(r: Range, v: number): Range {
+  const lo = v < r.lo ? v : r.lo;
+  const hi = v > r.hi ? v : r.hi;
+  return { lo: lo, hi: hi };
+}
+
+@requires r.lo <= r.hi
+@ensures result >= 0
+export function width(r: Range): number {
+  return r.hi - r.lo;
+}
+
+@requires p.age >= 0 && p.tags.length > 0
+@ensures result.name === p.name
+@ensures result.age === p.age + 1
+@ensures result.tags.length === p.tags.length
+export function birthday(p: Person): Person {
+  return { name: p.name, age: p.age + 1, tags: p.tags };
+}
+
+@ensures result.from.x === s.to.x && result.to.x === s.from.x
+@ensures result.from.y === s.to.y && result.to.y === s.from.y
+export function reverse(s: Segment): Segment {
+  return { from: s.to, to: s.from };
+}
+
+@ensures result.x <= result.y
+export function sorted(p: Point): Point {
+  if (p.x <= p.y) {
+    return p;
+  }
+  return { x: p.y, y: p.x };
+}
+
+@requires r.lo <= r.hi
+@ensures result.x >= r.lo && result.x <= r.hi
+export function midpoint(r: Range): Point {
+  const m = (r.lo + r.hi) / 2;
+  return { x: m, y: m };
+}
+
+@ensures result.x === 0 && result.y === 0
+export function origin(): Point {
+  return { x: 0, y: 0 };
+}
+
+// Modular: objects cross calls through the contracts.
+@ensures result.x === 2 * p.x && result.y === 2 * p.y
+export function double(p: Point): Point {
+  return add(p, p);
+}

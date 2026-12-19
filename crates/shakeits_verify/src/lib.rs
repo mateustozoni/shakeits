@@ -83,6 +83,93 @@ enum Val {
     Bool(String),
     /// An array parameter: `(Array Int Real)` plus its length (sort Int).
     Arr { arr: String, len: String },
+    /// An SMT term of sort String: a sequence of UTF-16 code units (DESIGN A15).
+    Str(String),
+    /// An immutable object, flattened: one value per field. There is no SMT
+    /// term for the object as a whole.
+    Obj(Vec<(String, Val)>),
+}
+
+/// Every character of a `String` term is a UTF-16 code unit (<= 0xFFFF).
+/// SMT-LIB strings hold Unicode code points, so without this fact a model
+/// could use characters JavaScript cannot represent in one unit.
+fn bmp_only(term: &str) -> String {
+    format!("(str.in_re {term} (re.* (re.range \"\\u{{0}}\" \"\\u{{ffff}}\")))")
+}
+
+/// A string literal (UTF-16 code units) as an SMT-LIB 2.6 string literal.
+fn smt_string(units: &[u16]) -> String {
+    let mut out = String::from("\"");
+    for &u in units {
+        match u {
+            0x22 => out.push_str("\"\""),
+            0x20..=0x7e if u != 0x5c => out.push(u as u8 as char),
+            _ => out.push_str(&format!("\\u{{{u:x}}}")),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The surface type of a value, to declare a fresh one of the same shape.
+fn ty_of(v: &Val) -> Ty {
+    match v {
+        Val::Num(_) | Val::Int(_) => Ty::Number,
+        Val::Bool(_) => Ty::Boolean,
+        Val::Arr { .. } => Ty::NumberArray,
+        Val::Str(_) => Ty::String,
+        Val::Obj(fs) => Ty::Object(fs.iter().map(|(n, v)| (n.clone(), ty_of(v))).collect()),
+    }
+}
+
+/// Does `v` have exactly the shape of `ty`?
+fn conforms(v: &Val, ty: &Ty) -> bool {
+    match (v, ty) {
+        (Val::Num(_) | Val::Int(_), Ty::Number)
+        | (Val::Bool(_), Ty::Boolean)
+        | (Val::Arr { .. }, Ty::NumberArray)
+        | (Val::Str(_), Ty::String) => true,
+        (Val::Obj(vs), Ty::Object(ts)) => {
+            vs.len() == ts.len()
+                && ts.iter().all(|(n, t)| {
+                    vs.iter()
+                        .find(|(m, _)| m == n)
+                        .is_some_and(|(_, v)| conforms(v, t))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// `c ? a : b` as a term; objects are merged field by field.
+fn ite(c: &str, a: Val, b: Val, line: Line) -> R<Val> {
+    Ok(match (a, b) {
+        (Val::Int(a), Val::Int(b)) => Val::Int(format!("(ite {c} {a} {b})")),
+        (a @ (Val::Int(_) | Val::Num(_)), b @ (Val::Int(_) | Val::Num(_))) => {
+            Val::Num(format!("(ite {c} {} {})", real(&a), real(&b)))
+        }
+        (Val::Bool(a), Val::Bool(b)) => Val::Bool(format!("(ite {c} {a} {b})")),
+        (Val::Str(a), Val::Str(b)) => Val::Str(format!("(ite {c} {a} {b})")),
+        (Val::Obj(fa), Val::Obj(fb)) if fa.len() == fb.len() => {
+            let mut out = Vec::new();
+            for (n, a) in fa {
+                let Some((_, b)) = fb.iter().find(|(m, _)| *m == n) else {
+                    return err(
+                        line,
+                        "both branches of `?:` must build the same object type",
+                    );
+                };
+                out.push((n, ite(c, a, b.clone(), line)?));
+            }
+            Val::Obj(out)
+        }
+        _ => {
+            return err(
+                line,
+                "both branches of `?:` must have the same type (number, boolean, string or object of those)",
+            );
+        }
+    })
 }
 
 #[derive(Clone, Default)]
@@ -127,33 +214,8 @@ impl<'m> Gen<'m> {
         let mut st = State::default();
         for (name, ty) in &f.params {
             let smt = format!("p_{name}");
-            let v = match ty {
-                Ty::Number if states_integer(&f.requires, name) => {
-                    self.decls.push(format!("(declare-const {smt} Int)"));
-                    self.watch.push((name.clone(), smt.clone()));
-                    Val::Int(smt)
-                }
-                Ty::Number => {
-                    self.decls.push(format!("(declare-const {smt} Real)"));
-                    self.watch.push((name.clone(), smt.clone()));
-                    Val::Num(smt)
-                }
-                Ty::Boolean => {
-                    self.decls.push(format!("(declare-const {smt} Bool)"));
-                    self.watch.push((name.clone(), smt.clone()));
-                    Val::Bool(smt)
-                }
-                Ty::NumberArray => {
-                    let len = format!("{smt}__len");
-                    self.decls
-                        .push(format!("(declare-const {smt} (Array Int Real))"));
-                    self.decls.push(format!("(declare-const {len} Int)"));
-                    st.path.push(format!("(>= {len} 0)"));
-                    self.watch.push((format!("{name}.length"), len.clone()));
-                    Val::Arr { arr: smt, len }
-                }
-                Ty::Void => return err(f.line, "parameter of type void"),
-            };
+            let int = *ty == Ty::Number && states_integer(&f.requires, name);
+            let v = self.declare_val(ty, &smt, name, &mut st.path, int, true, None, f.line)?;
             st.env.insert(name.clone(), v);
         }
         st.entry = st.env.clone();
@@ -164,6 +226,129 @@ impl<'m> Gen<'m> {
         }
         self.exec(body, st, f)?;
         Ok(self.obligations)
+    }
+
+    /// Declare solver constants for a value of type `ty`, named after `smt`.
+    /// `int` makes a top-level number an Int; `watch` shows it in
+    /// counterexamples as `display`; `no_arrays` is an error message for
+    /// contexts where an array cannot be made up.
+    #[allow(clippy::too_many_arguments)]
+    fn declare_val(
+        &mut self,
+        ty: &Ty,
+        smt: &str,
+        display: &str,
+        path: &mut Vec<String>,
+        int: bool,
+        watch: bool,
+        no_arrays: Option<&str>,
+        line: Line,
+    ) -> R<Val> {
+        let decl = |this: &mut Self, sort: &str| {
+            this.decls.push(format!("(declare-const {smt} {sort})"));
+            if watch {
+                this.watch.push((display.to_string(), smt.to_string()));
+            }
+        };
+        Ok(match ty {
+            Ty::Number if int => {
+                decl(self, "Int");
+                Val::Int(smt.to_string())
+            }
+            Ty::Number => {
+                decl(self, "Real");
+                Val::Num(smt.to_string())
+            }
+            Ty::Boolean => {
+                decl(self, "Bool");
+                Val::Bool(smt.to_string())
+            }
+            Ty::String => {
+                decl(self, "String");
+                path.push(bmp_only(smt));
+                Val::Str(smt.to_string())
+            }
+            Ty::NumberArray => {
+                if let Some(msg) = no_arrays {
+                    return err(line, msg);
+                }
+                let len = format!("{smt}__len");
+                self.decls
+                    .push(format!("(declare-const {smt} (Array Int Real))"));
+                self.decls.push(format!("(declare-const {len} Int)"));
+                path.push(format!("(>= {len} 0)"));
+                if watch {
+                    self.watch.push((format!("{display}.length"), len.clone()));
+                }
+                Val::Arr {
+                    arr: smt.to_string(),
+                    len,
+                }
+            }
+            Ty::Object(fields) => {
+                let mut out = Vec::new();
+                for (f, fty) in fields {
+                    let v = self.declare_val(
+                        fty,
+                        &format!("{smt}__{f}"),
+                        &format!("{display}.{f}"),
+                        path,
+                        false,
+                        watch,
+                        no_arrays,
+                        line,
+                    )?;
+                    out.push((f.clone(), v));
+                }
+                Val::Obj(out)
+            }
+            Ty::Void => return err(line, "a value of type void"),
+        })
+    }
+
+    /// A bounds-checked index into something of length `len`, as an Int term.
+    fn checked_index(&mut self, i: &Val, len: &str, what: &str, st: &State, line: Line) -> String {
+        match i {
+            Val::Int(i) => {
+                self.oblige(
+                    st,
+                    format!("(and (<= 0 {i}) (< {i} {len}))"),
+                    format!("{what} index is within bounds"),
+                    line,
+                );
+                i.clone()
+            }
+            other => {
+                let i = real(other);
+                self.oblige(
+                    st,
+                    format!("(and (is_int {i}) (<= 0.0 {i}) (< {i} (to_real {len})))"),
+                    format!("{what} index is an integer within bounds"),
+                    line,
+                );
+                format!("(to_int {i})")
+            }
+        }
+    }
+
+    /// A non-negative integer argument (JS would count negative ones from the end).
+    fn nat_arg(&mut self, v: &Val, what: &str, st: &State, line: Line) -> String {
+        match v {
+            Val::Int(i) => {
+                self.oblige(st, format!("(<= 0 {i})"), what.to_string(), line);
+                i.clone()
+            }
+            other => {
+                let i = real(other);
+                self.oblige(
+                    st,
+                    format!("(and (is_int {i}) (<= 0.0 {i}))"),
+                    what.to_string(),
+                    line,
+                );
+                format!("(to_int {i})")
+            }
+        }
     }
 
     fn oblige(&mut self, st: &State, goal: String, what: String, line: Line) {
@@ -239,6 +424,15 @@ impl<'m> Gen<'m> {
             }
             Stmt::Return { value, line } => {
                 let v = value.as_ref().map(|e| self.eval(e, &mut st)).transpose()?;
+                if let Some(v) = &v
+                    && f.ret != Ty::Void
+                    && !conforms(v, &f.ret)
+                {
+                    return err(
+                        *line,
+                        "the returned value does not have the declared return type (an object literal must have exactly the declared fields)",
+                    );
+                }
                 self.check_ensures(f, &st, v, *line)
             }
             Stmt::Assert { cond, line } => {
@@ -268,28 +462,26 @@ impl<'m> Gen<'m> {
                 //    keep only the invariants.
                 let mut head = st.clone();
                 for name in assigned(body) {
-                    let Some(old) = head.env.get(&name) else {
+                    let Some(old) = head.env.get(&name).cloned() else {
                         continue;
                     };
+                    let old = &old;
                     self.fresh += 1;
                     let v = format!("v{}_{name}", self.fresh);
-                    let val = match old {
-                        // Stays an integer only if the invariants say so, since
-                        // they are all that is known about later iterations.
-                        Val::Int(_) if states_integer(invariants, &name) => {
-                            self.decls.push(format!("(declare-const {v} Int)"));
-                            Val::Int(v)
-                        }
-                        Val::Num(_) | Val::Int(_) => {
-                            self.decls.push(format!("(declare-const {v} Real)"));
-                            Val::Num(v)
-                        }
-                        Val::Bool(_) => {
-                            self.decls.push(format!("(declare-const {v} Bool)"));
-                            Val::Bool(v)
-                        }
-                        Val::Arr { .. } => return err(*line, "arrays cannot be reassigned"),
-                    };
+                    // An integer stays one only if the invariants say so,
+                    // since they are all that is known about later iterations.
+                    let int = matches!(old, Val::Int(_)) && states_integer(invariants, &name);
+                    let ty = ty_of(old);
+                    let val = self.declare_val(
+                        &ty,
+                        &v,
+                        &name,
+                        &mut head.path,
+                        int,
+                        false,
+                        Some("arrays cannot be reassigned"),
+                        *line,
+                    )?;
                     head.env.insert(name, val);
                 }
                 let saved = std::mem::replace(&mut self.assume_mode, true);
@@ -397,6 +589,7 @@ impl<'m> Gen<'m> {
             }
             ExprKind::Num(v) => Val::Num(real_literal(*v)),
             ExprKind::Bool(b) => Val::Bool(b.to_string()),
+            ExprKind::Str(units) => Val::Str(smt_string(units)),
             ExprKind::Var(n) => match st.env.get(n) {
                 Some(v) => v.clone(),
                 None => return err(line, format!("unknown variable `{n}`")),
@@ -407,34 +600,41 @@ impl<'m> Gen<'m> {
             },
             ExprKind::Length(a) => match self.eval(a, st)? {
                 Val::Arr { len, .. } => Val::Int(len),
-                _ => return err(line, "`.length` is only supported on number[]"),
+                Val::Str(t) => Val::Int(format!("(str.len {t})")),
+                Val::Obj(fs) => match fs.into_iter().find(|(n, _)| n == "length") {
+                    Some((_, v)) => v,
+                    None => return err(line, "this object has no field `length`"),
+                },
+                _ => return err(line, "`.length` is only supported on number[] and string"),
             },
-            ExprKind::Index(a, i) => {
-                let Val::Arr { arr, len } = self.eval(a, st)? else {
-                    return err(line, "indexing is only supported on number[]");
-                };
-                match self.eval_numeric(i, st)? {
-                    Val::Int(i) => {
-                        self.oblige(
-                            st,
-                            format!("(and (<= 0 {i}) (< {i} {len}))"),
-                            "array index is within bounds".into(),
-                            line,
-                        );
-                        Val::Num(format!("(select {arr} {i})"))
-                    }
-                    other => {
-                        let i = real(&other);
-                        self.oblige(
-                            st,
-                            format!("(and (is_int {i}) (<= 0.0 {i}) (< {i} (to_real {len})))"),
-                            "array index is an integer within bounds".into(),
-                            line,
-                        );
-                        Val::Num(format!("(select {arr} (to_int {i}))"))
-                    }
+            ExprKind::Field(o, name) => match self.eval(o, st)? {
+                Val::Obj(fs) => match fs.into_iter().find(|(n, _)| n == name) {
+                    Some((_, v)) => v,
+                    None => return err(line, format!("the object has no field `{name}`")),
+                },
+                _ => return err(line, format!("`.{name}` is only supported on objects")),
+            },
+            ExprKind::Object(fields) => {
+                let mut out = Vec::new();
+                for (n, e) in fields {
+                    out.push((n.clone(), self.eval(e, st)?));
                 }
+                Val::Obj(out)
             }
+            ExprKind::Method(o, name, args) => self.method(o, name, args, st, line)?,
+            ExprKind::Index(a, i) => match self.eval(a, st)? {
+                Val::Arr { arr, len } => {
+                    let i = self.eval_numeric(i, st)?;
+                    let i = self.checked_index(&i, &len, "array", st, line);
+                    Val::Num(format!("(select {arr} {i})"))
+                }
+                Val::Str(s) => {
+                    let i = self.eval_numeric(i, st)?;
+                    let i = self.checked_index(&i, &format!("(str.len {s})"), "string", st, line);
+                    Val::Str(format!("(str.at {s} {i})"))
+                }
+                _ => return err(line, "indexing is only supported on number[] and string"),
+            },
             ExprKind::IsInteger(a) => match self.eval_numeric(a, st)? {
                 Val::Int(_) => Val::Bool("true".into()),
                 v => Val::Bool(format!("(is_int {})", real(&v))),
@@ -484,6 +684,7 @@ impl<'m> Gen<'m> {
                     }
                     (BinOp::Eq | BinOp::Ne, Val::Num(a), Val::Num(b))
                     | (BinOp::Eq | BinOp::Ne, Val::Int(a), Val::Int(b))
+                    | (BinOp::Eq | BinOp::Ne, Val::Str(a), Val::Str(b))
                     | (BinOp::Eq | BinOp::Ne, Val::Bool(a), Val::Bool(b)) => {
                         let eq = format!("(= {a} {b})");
                         Val::Bool(if *op == BinOp::Eq {
@@ -491,6 +692,24 @@ impl<'m> Gen<'m> {
                         } else {
                             format!("(not {eq})")
                         })
+                    }
+                    (BinOp::Eq | BinOp::Ne, Val::Obj(_), _)
+                    | (BinOp::Eq | BinOp::Ne, _, Val::Obj(_)) => {
+                        return err(
+                            line,
+                            "`===` on objects is reference equality in JavaScript, so it cannot be verified; compare the fields (`a.x === b.x`)",
+                        );
+                    }
+                    (BinOp::Add, Val::Str(a), Val::Str(b)) => Val::Str(format!("(str.++ {a} {b})")),
+                    (BinOp::Lt, Val::Str(a), Val::Str(b)) => Val::Bool(format!("(str.< {a} {b})")),
+                    (BinOp::Le, Val::Str(a), Val::Str(b)) => Val::Bool(format!("(str.<= {a} {b})")),
+                    (BinOp::Gt, Val::Str(a), Val::Str(b)) => Val::Bool(format!("(str.< {b} {a})")),
+                    (BinOp::Ge, Val::Str(a), Val::Str(b)) => Val::Bool(format!("(str.<= {b} {a})")),
+                    (_, Val::Str(_), _) | (_, _, Val::Str(_)) => {
+                        return err(
+                            line,
+                            "strings only combine with strings (`+`, comparisons): there is no implicit number-to-string conversion here",
+                        );
                     }
                     (_, Val::Num(a), Val::Num(b)) | (_, Val::Int(a), Val::Int(b)) => {
                         let smt_op = match op {
@@ -528,14 +747,7 @@ impl<'m> Gen<'m> {
                 let c = self.eval_bool(c, st)?;
                 let a = self.eval_under(a, st, c.clone())?;
                 let b = self.eval_under(b, st, format!("(not {c})"))?;
-                match (a, b) {
-                    (Val::Int(a), Val::Int(b)) => Val::Int(format!("(ite {c} {a} {b})")),
-                    (a @ (Val::Int(_) | Val::Num(_)), b @ (Val::Int(_) | Val::Num(_))) => {
-                        Val::Num(format!("(ite {c} {} {})", real(&a), real(&b)))
-                    }
-                    (Val::Bool(a), Val::Bool(b)) => Val::Bool(format!("(ite {c} {a} {b})")),
-                    _ => return err(line, "both branches of `?:` must be number or boolean"),
-                }
+                ite(&c, a, b, line)?
             }
             ExprKind::Call(name, args) => self.call(name, args, st, line)?,
             ExprKind::Quant {
@@ -546,6 +758,55 @@ impl<'m> Gen<'m> {
                 body,
             } => self.quantifier(*forall, var, lo, hi, body, st, line)?,
         })
+    }
+
+    /// `s.charAt(i)`, `s.startsWith(t)`, ... on a string.
+    fn method(
+        &mut self,
+        obj: &Expr,
+        name: &str,
+        args: &[Expr],
+        st: &mut State,
+        line: Line,
+    ) -> R<Val> {
+        let Val::Str(s) = self.eval(obj, st)? else {
+            return err(line, format!("`.{name}(...)` is only supported on strings"));
+        };
+        let len = format!("(str.len {s})");
+        match name {
+            "charAt" => {
+                let i = self.eval_numeric(&args[0], st)?;
+                let i = self.checked_index(&i, &len, "string", st, line);
+                Ok(Val::Str(format!("(str.at {s} {i})")))
+            }
+            "startsWith" | "endsWith" | "includes" | "indexOf" => {
+                let Val::Str(t) = self.eval(&args[0], st)? else {
+                    return err(line, format!("`.{name}` needs a string argument"));
+                };
+                Ok(match name {
+                    "startsWith" => Val::Bool(format!("(str.prefixof {t} {s})")),
+                    "endsWith" => Val::Bool(format!("(str.suffixof {t} {s})")),
+                    "includes" => Val::Bool(format!("(str.contains {s} {t})")),
+                    _ => Val::Int(format!("(str.indexof {s} {t} 0)")),
+                })
+            }
+            "slice" => {
+                let what = "string slice arguments are non-negative integers (negative indices count from the end in JS and are not modelled)";
+                let a = self.eval_numeric(&args[0], st)?;
+                let a = self.nat_arg(&a, what, st, line);
+                let b = match args.get(1) {
+                    Some(b) => {
+                        let b = self.eval_numeric(b, st)?;
+                        self.nat_arg(&b, what, st, line)
+                    }
+                    None => len,
+                };
+                // substr clamps like slice does for non-negative arguments:
+                // empty when a >= len or b <= a, otherwise s[a .. min(b, len)].
+                Ok(Val::Str(format!("(str.substr {s} {a} (- {b} {a}))")))
+            }
+            _ => err(line, format!("method `.{name}` is not supported")),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -624,8 +885,14 @@ impl<'m> Gen<'m> {
             path: st.path.clone(),
             ..State::default()
         };
-        for ((pname, _), a) in callee.params.iter().zip(args) {
+        for ((pname, pty), a) in callee.params.iter().zip(args) {
             let v = self.eval(a, st)?;
+            if !conforms(&v, pty) {
+                return err(
+                    line,
+                    format!("argument `{pname}` of `{name}` does not have the parameter's type"),
+                );
+            }
             callee_st.env.insert(pname.clone(), v);
         }
         callee_st.path = st.path.clone();
@@ -647,21 +914,21 @@ impl<'m> Gen<'m> {
 
         self.fresh += 1;
         let r = format!("r{}_{name}", self.fresh);
-        let result = match callee.ret {
-            Ty::Number if result_is_integer(&callee.ensures) => {
-                self.decls.push(format!("(declare-const {r} Int)"));
-                Val::Int(r)
-            }
-            Ty::Number => {
-                self.decls.push(format!("(declare-const {r} Real)"));
-                Val::Num(r)
-            }
-            Ty::Boolean => {
-                self.decls.push(format!("(declare-const {r} Bool)"));
-                Val::Bool(r)
-            }
+        let result = match &callee.ret {
             Ty::Void => Val::Bool("true".into()),
-            Ty::NumberArray => return err(line, "functions returning arrays cannot be called yet"),
+            ty => {
+                let int = *ty == Ty::Number && result_is_integer(&callee.ensures);
+                self.declare_val(
+                    ty,
+                    &r,
+                    "",
+                    &mut st.path,
+                    int,
+                    false,
+                    Some("functions returning arrays cannot be called yet"),
+                    line,
+                )?
+            }
         };
         callee_st.result = Some(result.clone());
         let saved = std::mem::replace(&mut self.assume_mode, true);
@@ -684,8 +951,9 @@ impl<'m> Gen<'m> {
 fn real(v: &Val) -> String {
     match v {
         Val::Int(t) => format!("(to_real {t})"),
-        Val::Num(t) | Val::Bool(t) => t.clone(),
+        Val::Num(t) | Val::Bool(t) | Val::Str(t) => t.clone(),
         Val::Arr { arr, .. } => arr.clone(),
+        Val::Obj(_) => String::new(),
     }
 }
 
@@ -908,5 +1176,184 @@ mod loop_tests {
             "{}",
             o[0].script
         );
+    }
+}
+
+#[cfg(test)]
+mod string_object_tests {
+    use super::*;
+
+    fn plan_of(src: &str) -> Result<Vec<Obligation>, LowerError> {
+        let m = shakeits_syntax::parse_module(src);
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        plan(&m).remove(0).obligations
+    }
+
+    /// Run z3 if it is installed: `Some(true)` when every obligation proves.
+    fn proves(src: &str) -> Option<bool> {
+        let obs = plan_of(src).expect("not skipped");
+        let mut all = true;
+        for o in &obs {
+            match check(o, std::path::Path::new("z3"), 20) {
+                Verdict::Proved => {}
+                Verdict::Refuted(_) => all = false,
+                Verdict::Unknown(m) if m.contains("could not run") => return None,
+                Verdict::Unknown(m) => panic!("{m}"),
+            }
+        }
+        Some(all)
+    }
+
+    #[test]
+    fn string_literals_are_escaped_as_utf16_units() {
+        assert_eq!(
+            smt_string(&[0x61, 0x22, 0x5c, 0x0a]),
+            "\"a\"\"\\u{5c}\\u{a}\""
+        );
+        // An astral character is two surrogate code units, as in JS.
+        let units: Vec<u16> = "😀".encode_utf16().collect();
+        assert_eq!(smt_string(&units), "\"\\u{d83d}\\u{de00}\"");
+    }
+
+    #[test]
+    fn string_parameters_are_bmp_only_and_length_is_int() {
+        let o = plan_of(
+            "@ensures result === s.length\nfunction f(s: string): number { return s.length; }\n",
+        )
+        .unwrap();
+        let script = &o[0].script;
+        assert!(script.contains("(declare-const p_s String)"));
+        assert!(script.contains("(str.in_re p_s (re.* (re.range"));
+        assert!(
+            script.contains("(= (str.len p_s) (str.len p_s))"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn char_access_has_a_bounds_obligation() {
+        for body in ["s[i]", "s.charAt(i)"] {
+            let o = plan_of(&format!(
+                "@verify\nfunction f(s: string, i: number): string {{ return {body}; }}\n"
+            ))
+            .unwrap();
+            let b = o.iter().find(|o| o.what.contains("bounds")).unwrap();
+            assert!(b.what.starts_with("string index"), "{}", b.what);
+            assert!(
+                b.script.contains("(< p_i (to_real (str.len p_s)))"),
+                "{}",
+                b.script
+            );
+        }
+    }
+
+    #[test]
+    fn slice_requires_non_negative_integers() {
+        let o =
+            plan_of("@verify\nfunction f(s: string, a: number): string { return s.slice(a); }\n")
+                .unwrap();
+        assert!(o[0].what.contains("non-negative"));
+        assert!(o[0].script.contains("(and (is_int p_a) (<= 0.0 p_a))"));
+    }
+
+    #[test]
+    fn object_parameters_are_flattened_per_field() {
+        let o = plan_of(
+            "type P = { x: number; n: string; ok: boolean };\n@ensures result === p.x\nfunction f(p: P): number { return p.x; }\n",
+        )
+        .unwrap();
+        let s = &o[0].script;
+        assert!(s.contains("(declare-const p_p__x Real)"));
+        assert!(s.contains("(declare-const p_p__n String)"));
+        assert!(s.contains("(declare-const p_p__ok Bool)"));
+        assert!(o[0].watch.iter().any(|(d, _)| d == "p.x"));
+    }
+
+    #[test]
+    fn object_equality_is_rejected() {
+        let e = plan_of("type P = { x: number };\n@verify\nfunction f(p: P, q: P): boolean { return p === q; }\n").unwrap_err();
+        assert!(e.message.contains("reference equality"), "{}", e.message);
+    }
+
+    #[test]
+    fn returned_object_must_have_the_declared_fields() {
+        let e = plan_of(
+            "type P = { x: number; y: number };\n@verify\nfunction f(): P { return { x: 1 }; }\n",
+        )
+        .unwrap_err();
+        assert!(e.message.contains("return type"), "{}", e.message);
+    }
+
+    #[test]
+    fn mixing_string_and_number_is_rejected() {
+        let e = plan_of("@verify\nfunction f(s: string): string { return s + 1; }\n").unwrap_err();
+        assert!(e.message.contains("strings only combine"), "{}", e.message);
+    }
+
+    #[test]
+    fn solver_agrees_on_string_semantics() {
+        // Each is (source, expected to prove).
+        let cases = [
+            (
+                "@ensures result === 2\nfunction f(): number { return \"\u{1F600}\".length; }",
+                true,
+            ),
+            (
+                "@ensures result === \"\"\nfunction f(s: string): string { return s.slice(3, 1); }",
+                true,
+            ),
+            (
+                "@ensures result === \"bc\"\nfunction f(): string { return \"abcd\".slice(1, 3); }",
+                true,
+            ),
+            (
+                "@ensures result === \"abcd\"\nfunction f(): string { return \"abcd\".slice(0, 99); }",
+                true,
+            ),
+            (
+                "@ensures result === -1\nfunction f(): number { return \"abc\".indexOf(\"d\"); }",
+                true,
+            ),
+            (
+                "@ensures result === 1\nfunction f(): number { return \"abc\".indexOf(\"bc\"); }",
+                true,
+            ),
+            (
+                "@ensures result.length === s.length\nfunction f(s: string): string { return s.slice(1); }",
+                false,
+            ),
+            (
+                "@ensures result.length === a.length + b.length\nfunction f(a: string, b: string): string { return a + b; }",
+                true,
+            ),
+        ];
+        for (src, expected) in cases {
+            if let Some(got) = proves(src) {
+                assert_eq!(got, expected, "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn solver_agrees_on_object_semantics() {
+        let cases = [
+            (
+                "type P = { x: number; y: number };\n@ensures result.x === p.y && result.y === p.x\nfunction f(p: P): P { return { x: p.y, y: p.x }; }",
+                true,
+            ),
+            (
+                "type P = { x: number; y: number };\n@ensures result.x === p.x\nfunction f(p: P): P { return { x: p.y, y: p.x }; }",
+                false,
+            ),
+            (
+                "type P = { x: number };\n@ensures result.x >= 0\nfunction f(p: P): P { return p.x < 0 ? { x: -p.x } : p; }",
+                true,
+            ),
+        ];
+        for (src, expected) in cases {
+            if let Some(got) = proves(src) {
+                assert_eq!(got, expected, "{src}");
+            }
+        }
     }
 }

@@ -101,6 +101,26 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
         return module;
     }
 
+    let mut types = lower::TypeEnv::new();
+    for stmt in &ret.program.body {
+        let decl = match stmt {
+            Statement::ExportDeclaration(e) => Some(&e.declaration),
+            other => other.as_declaration(),
+        };
+        match decl {
+            Some(Declaration::TSTypeAliasDeclaration(t)) => {
+                types.insert(
+                    t.id.name.to_string(),
+                    lower::TypeDef::Alias(&t.type_annotation),
+                );
+            }
+            Some(Declaration::TSInterfaceDeclaration(i)) => {
+                types.insert(i.id.name.to_string(), lower::TypeDef::Interface(i));
+            }
+            _ => {}
+        }
+    }
+
     for stmt in &ret.program.body {
         let func = match stmt {
             Statement::FunctionDeclaration(f) => f,
@@ -137,7 +157,7 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
             comments: &ret.program.comments,
             source,
         };
-        let lowered = lower::lower_function(func, &contract, &lines, &loops);
+        let lowered = lower::lower_function(func, &contract, &lines, &loops, &types);
         match lowered {
             Ok(f) => module.functions.push(f),
             // Functions that did not opt in may use any TypeScript at all.
@@ -380,7 +400,7 @@ mod tests {
     #[test]
     fn context_tracked_outside_verifiable_subset() {
         let m = parse_module(
-            "@context Greets.\n@end\nfunction hi(name: string): string { return name; }\n",
+            "@context Greets.\n@end\nfunction hi(name: string[]): string[] { return name; }\n",
         );
         assert!(m.functions.is_empty());
         assert!(
@@ -408,5 +428,81 @@ mod tests {
     fn plain_functions_are_not_opted_in() {
         let m = parse_module("function f(x: number): number { return x; }\n");
         assert!(!m.functions[0].verify);
+    }
+
+    #[test]
+    fn string_type_literals_and_methods_lower() {
+        let m = parse_module(
+            "@ensures result.startsWith(\"a\\n\") && result.length === s.length + 1\nfunction f(s: string): string { return `a${s}`.slice(0, 2); }\n",
+        );
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        let f = &m.functions[0];
+        assert_eq!(f.params[0].1, ir::Ty::String);
+        assert_eq!(f.ret, ir::Ty::String);
+        assert!(f.body.is_ok());
+    }
+
+    #[test]
+    fn object_types_resolve_aliases_interfaces_and_nesting() {
+        let m = parse_module(
+            "type P = { readonly x: number; n: string };\ninterface Q { p: P; xs: number[]; ok: boolean }\n/** @verify */\nfunction f(q: Q): P { return { x: q.p.x, n: q.p.n }; }\n",
+        );
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        let f = &m.functions[0];
+        let p = ir::Ty::Object(vec![
+            ("x".into(), ir::Ty::Number),
+            ("n".into(), ir::Ty::String),
+        ]);
+        assert_eq!(f.ret, p);
+        assert_eq!(
+            f.params[0].1,
+            ir::Ty::Object(vec![
+                ("p".into(), p),
+                ("xs".into(), ir::Ty::NumberArray),
+                ("ok".into(), ir::Ty::Boolean)
+            ])
+        );
+    }
+
+    #[test]
+    fn unsupported_object_types_are_rejected() {
+        for ty in [
+            "{ x?: number }",
+            "{ f(): number }",
+            "{ xs: string[] }",
+            "Missing",
+            "R",
+        ] {
+            let m = parse_module(&format!(
+                "type R = {{ r: R }};\n/** @verify */\nfunction f(p: {ty}): number {{ return 1; }}\n"
+            ));
+            assert!(!m.errors.is_empty(), "{ty} should be rejected");
+        }
+    }
+
+    #[test]
+    fn field_assignment_is_rejected_at_lowering() {
+        let m = parse_module(
+            "type P = { x: number };\n/** @verify */\nfunction f(p: P): number { p.x = 1; return 1; }\n",
+        );
+        let e = m.functions[0].body.as_ref().unwrap_err();
+        assert!(e.message.contains("immutable"), "{e}");
+    }
+
+    #[test]
+    fn javascript_jsdoc_objects_and_strings() {
+        let m = parse_module_as(
+            "/**\n * @param {{x: number, tag: string}} p\n * @returns {string}\n * @ensures result === p.tag\n */\nexport function f(p) {\n  return p.tag;\n}\n",
+            Lang::JavaScript,
+        );
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        assert_eq!(
+            m.functions[0].params[0].1,
+            ir::Ty::Object(vec![
+                ("x".into(), ir::Ty::Number),
+                ("tag".into(), ir::Ty::String)
+            ])
+        );
+        assert_eq!(m.functions[0].ret, ir::Ty::String);
     }
 }

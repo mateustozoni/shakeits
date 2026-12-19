@@ -3,7 +3,8 @@
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     self, AssignmentOperator, AssignmentTarget, BindingPattern, Expression, ForStatementInit,
-    SimpleAssignmentTarget, Statement, TSType, TSTypeOperatorOperator,
+    PropertyKey, SimpleAssignmentTarget, Statement, TSSignature, TSType, TSTypeName,
+    TSTypeOperatorOperator,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
@@ -27,11 +28,20 @@ fn err<T>(line: Line, message: impl Into<String>) -> R<T> {
     })
 }
 
-pub(crate) fn lower_function(
-    f: &ast::Function<'_>,
+/// A `type X = ...` or `interface X { ... }` declared at the top of the file.
+pub(crate) enum TypeDef<'a> {
+    Alias(&'a TSType<'a>),
+    Interface(&'a ast::TSInterfaceDeclaration<'a>),
+}
+
+pub(crate) type TypeEnv<'a> = HashMap<String, TypeDef<'a>>;
+
+pub(crate) fn lower_function<'a>(
+    f: &ast::Function<'a>,
     contract: &ContractText,
     lines: &LineIndex,
     loops: &LoopCtx<'_>,
+    types: &TypeEnv<'a>,
 ) -> R<Function> {
     let line = lines.line(f.span.start);
     let name = match &f.id {
@@ -62,7 +72,7 @@ pub(crate) fn lower_function(
             .find(|(n, _)| *n == pname)
             .map(|(_, t)| t.as_str());
         let ty = match (&p.type_annotation, jsdoc) {
-            (Some(t), _) => lower_type(&t.type_annotation, lines.line(t.span.start))?,
+            (Some(t), _) => lower_type(&t.type_annotation, lines.line(t.span.start), types, 0)?,
             (None, Some(t)) => jsdoc_ty(t, line)?,
             (None, None) => {
                 return err(
@@ -82,7 +92,7 @@ pub(crate) fn lower_function(
         );
     }
     let ret = match (&f.return_type, &contract.return_type) {
-        (Some(t), _) => lower_type(&t.type_annotation, lines.line(t.span.start))?,
+        (Some(t), _) => lower_type(&t.type_annotation, lines.line(t.span.start), types, 0)?,
         (None, Some(t)) => jsdoc_ty(t, line)?,
         (None, None) => {
             return err(
@@ -125,38 +135,176 @@ pub(crate) fn lower_function(
     })
 }
 
-fn lower_type(t: &TSType<'_>, line: Line) -> R<Ty> {
+const UNSUPPORTED_TYPE: &str = "supported types are `number`, `boolean`, `string`, `number[]`, `void` and immutable objects (type literals, or `type`/`interface` declared in this file) of those";
+
+fn lower_type<'a>(t: &TSType<'a>, line: Line, env: &TypeEnv<'a>, depth: u32) -> R<Ty> {
+    if depth > 16 {
+        return err(
+            line,
+            "type nesting is too deep (recursive types are not supported)",
+        );
+    }
     Ok(match t {
         TSType::TSNumberKeyword(_) => Ty::Number,
         TSType::TSBooleanKeyword(_) => Ty::Boolean,
+        TSType::TSStringKeyword(_) => Ty::String,
         TSType::TSVoidKeyword(_) => Ty::Void,
         TSType::TSArrayType(a) if matches!(a.element_type, TSType::TSNumberKeyword(_)) => {
             Ty::NumberArray
         }
         // `readonly number[]`: v0 never mutates arrays, so this is the same type.
         TSType::TSTypeOperatorType(op) if op.operator == TSTypeOperatorOperator::Readonly => {
-            return lower_type(&op.type_annotation, line);
+            return lower_type(&op.type_annotation, line, env, depth + 1);
         }
-        _ => {
-            return err(
-                line,
-                "only `number`, `boolean`, `number[]` and `void` are supported in v0",
-            );
+        TSType::TSTypeLiteral(l) => Ty::Object(object_fields(&l.members, line, env, depth)?),
+        TSType::TSTypeReference(r) => {
+            let TSTypeName::IdentifierReference(id) = &r.type_name else {
+                return err(line, UNSUPPORTED_TYPE);
+            };
+            let name = id.name.as_str();
+            if name == "Readonly"
+                && let Some(args) = &r.type_arguments
+                && let [inner] = args.params.as_slice()
+            {
+                return lower_type(inner, line, env, depth + 1);
+            }
+            if r.type_arguments.is_some() {
+                return err(line, format!("generic type `{name}<...>` is not supported"));
+            }
+            match env.get(name) {
+                Some(TypeDef::Alias(t)) => lower_type(t, line, env, depth + 1)?,
+                Some(TypeDef::Interface(i)) => {
+                    if !i.extends.is_empty() || i.type_parameters.is_some() {
+                        return err(
+                            line,
+                            format!(
+                                "interface `{name}` uses `extends` or generics, which are not supported"
+                            ),
+                        );
+                    }
+                    Ty::Object(object_fields(&i.body.body, line, env, depth)?)
+                }
+                None => {
+                    return err(
+                        line,
+                        format!(
+                            "unknown type `{name}` (only types declared in this file are supported)"
+                        ),
+                    );
+                }
+            }
         }
+        _ => return err(line, UNSUPPORTED_TYPE),
     })
 }
 
-/// A JSDoc type string, for `.js` files.
+fn object_fields<'a>(
+    members: &[TSSignature<'a>],
+    line: Line,
+    env: &TypeEnv<'a>,
+    depth: u32,
+) -> R<Vec<(String, Ty)>> {
+    let mut fields: Vec<(String, Ty)> = Vec::new();
+    for m in members {
+        let TSSignature::TSPropertySignature(p) = m else {
+            return err(
+                line,
+                "object types may only contain plain fields (no methods or index signatures)",
+            );
+        };
+        let PropertyKey::StaticIdentifier(key) = &p.key else {
+            return err(line, "object field names must be plain identifiers");
+        };
+        let name = key.name.to_string();
+        if p.optional || p.computed {
+            return err(
+                line,
+                format!("field `{name}` is optional or computed, which is not supported"),
+            );
+        }
+        let Some(ann) = &p.type_annotation else {
+            return err(line, format!("field `{name}` needs a type"));
+        };
+        let ty = lower_type(&ann.type_annotation, line, env, depth + 1)?;
+        if ty == Ty::Void {
+            return err(line, format!("field `{name}` cannot have type void"));
+        }
+        if fields.iter().any(|(n, _)| *n == name) {
+            return err(line, format!("duplicate field `{name}`"));
+        }
+        fields.push((name, ty));
+    }
+    Ok(fields)
+}
+
+/// A JSDoc type string, for `.js` files. Objects are written inline:
+/// `{x: number, y: string}`.
 fn jsdoc_ty(t: &str, line: Line) -> R<Ty> {
+    let t = t.trim();
+    if let Some(inner) = t.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        let mut fields: Vec<(String, Ty)> = Vec::new();
+        for part in split_top_level(inner) {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let Some((name, ty)) = part.split_once(':') else {
+                return err(
+                    line,
+                    format!("JSDoc object field `{part}` needs `name: type`"),
+                );
+            };
+            let name = name.trim();
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            {
+                return err(
+                    line,
+                    format!("JSDoc object field `{name}` is not a plain identifier"),
+                );
+            }
+            let ty = jsdoc_ty(ty, line)?;
+            if ty == Ty::Void || fields.iter().any(|(n, _)| n == name) {
+                return err(
+                    line,
+                    format!("bad or duplicate JSDoc object field `{name}`"),
+                );
+            }
+            fields.push((name.to_string(), ty));
+        }
+        return Ok(Ty::Object(fields));
+    }
     Ok(match t.replace(' ', "").as_str() {
         "number" => Ty::Number,
         "boolean" => Ty::Boolean,
+        "string" => Ty::String,
         "void" | "undefined" => Ty::Void,
         "number[]" | "Array<number>" | "readonlynumber[]" | "ReadonlyArray<number>" => {
             Ty::NumberArray
         }
         other => return err(line, format!("JSDoc type `{other}` is not supported in v0")),
     })
+}
+
+/// Split at commas that are not inside `{}`, `<>` or `()`.
+fn split_top_level(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0i32, 0);
+    for (i, c) in s.char_indices() {
+        match c {
+            '{' | '<' | '(' | '[' => depth += 1,
+            '}' | '>' | ')' | ']' => depth -= 1,
+            ',' | ';' if depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
 }
 
 /// Contract expressions are parsed on their own with oxc's expression parser.
@@ -190,8 +338,20 @@ fn lower_contract_expr(text: &str, line: Line, in_ensures: bool) -> R<Expr> {
 fn set_line(e: &mut Expr, line: Line) {
     e.line = line;
     match &mut e.kind {
-        ExprKind::Num(_) | ExprKind::Bool(_) | ExprKind::Var(_) | ExprKind::Result => {}
-        ExprKind::Length(a) | ExprKind::IsInteger(a) | ExprKind::Unary(_, a) => set_line(a, line),
+        ExprKind::Num(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Var(_)
+        | ExprKind::Result => {}
+        ExprKind::Length(a)
+        | ExprKind::IsInteger(a)
+        | ExprKind::Unary(_, a)
+        | ExprKind::Field(a, _) => set_line(a, line),
+        ExprKind::Object(fields) => fields.iter_mut().for_each(|(_, a)| set_line(a, line)),
+        ExprKind::Method(a, _, args) => {
+            set_line(a, line);
+            args.iter_mut().for_each(|a| set_line(a, line));
+        }
         ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
             set_line(a, line);
             set_line(b, line);
@@ -347,7 +507,7 @@ impl Lower<'_, '_> {
                 let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left else {
                     return err(
                         line,
-                        "only assignment to local variables is supported (no mutation of arrays or objects yet)",
+                        "only assignment to local variables is supported: objects are immutable (build a new object instead of assigning a field) and arrays are read-only",
                     );
                 };
                 let name = id.name.to_string();
@@ -371,7 +531,10 @@ impl Lower<'_, '_> {
             }
             Expression::UpdateExpression(u) => {
                 let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument else {
-                    return err(line, "`++`/`--` only on local variables");
+                    return err(
+                        line,
+                        "`++`/`--` only on local variables (object fields cannot be mutated)",
+                    );
                 };
                 let name = id.name.to_string();
                 let op = match u.operator {
@@ -476,12 +639,68 @@ impl Lower<'_, '_> {
         })
     }
 
+    /// `` `a${x}b` `` is `"a" + x + "b"`: the verifier then insists that `x`
+    /// is a string, so no implicit number-to-string conversion sneaks in.
+    fn template(&self, t: &ast::TemplateLiteral<'_>, line: Line) -> R<Expr> {
+        let lit = |s: Vec<u16>| Expr {
+            kind: ExprKind::Str(s),
+            line,
+        };
+        let mut acc: Option<Expr> = None;
+        let push = |acc: &mut Option<Expr>, e: Expr| {
+            *acc = Some(match acc.take() {
+                None => e,
+                Some(a) => Expr {
+                    kind: ExprKind::Binary(BinOp::Add, Box::new(a), Box::new(e)),
+                    line,
+                },
+            });
+        };
+        for (i, q) in t.quasis.iter().enumerate() {
+            let Some(cooked) = &q.value.cooked else {
+                return err(line, "invalid escape in template literal");
+            };
+            if !cooked.is_empty() || i == 0 {
+                push(&mut acc, lit(cooked.encode_utf16().collect()));
+            }
+            if let Some(e) = t.expressions.get(i) {
+                push(&mut acc, self.expr(e)?);
+            }
+        }
+        Ok(acc.unwrap_or_else(|| lit(Vec::new())))
+    }
+
     fn expr(&self, e: &Expression<'_>) -> R<Expr> {
         let line = self.line(e);
         let b = |x: Expr| Box::new(x);
         let kind = match e {
             Expression::NumericLiteral(n) => ExprKind::Num(n.value),
             Expression::BooleanLiteral(v) => ExprKind::Bool(v.value),
+            Expression::StringLiteral(s) => ExprKind::Str(s.value.encode_utf16().collect()),
+            Expression::TemplateLiteral(t) => return self.template(t, line),
+            Expression::ObjectExpression(o) => {
+                let mut fields: Vec<(String, Expr)> = Vec::new();
+                for p in &o.properties {
+                    let ast::ObjectPropertyKind::ObjectProperty(p) = p else {
+                        return err(line, "object spread is not supported");
+                    };
+                    if p.kind != ast::PropertyKind::Init || p.method || p.computed {
+                        return err(
+                            line,
+                            "object literals may only contain `name: value` fields",
+                        );
+                    }
+                    let PropertyKey::StaticIdentifier(key) = &p.key else {
+                        return err(line, "object field names must be plain identifiers");
+                    };
+                    let name = key.name.to_string();
+                    if fields.iter().any(|(n, _)| *n == name) {
+                        return err(line, format!("duplicate field `{name}`"));
+                    }
+                    fields.push((name, self.expr(&p.value)?));
+                }
+                ExprKind::Object(fields)
+            }
             Expression::Identifier(id) => {
                 if self.in_ensures && id.name == "result" {
                     ExprKind::Result
@@ -504,6 +723,9 @@ impl Lower<'_, '_> {
             }
             Expression::StaticMemberExpression(m) if m.property.name == "length" && !m.optional => {
                 ExprKind::Length(b(self.expr(&m.object)?))
+            }
+            Expression::StaticMemberExpression(m) if !m.optional => {
+                ExprKind::Field(b(self.expr(&m.object)?), m.property.name.to_string())
             }
             Expression::ComputedMemberExpression(m) if !m.optional => {
                 ExprKind::Index(b(self.expr(&m.object)?), b(self.expr(&m.expression)?))
@@ -580,6 +802,28 @@ impl Lower<'_, '_> {
                         line,
                     })?;
                     ExprKind::IsInteger(b(a))
+                } else if let Expression::StaticMemberExpression(m) = &c.callee
+                    && !m.optional
+                {
+                    let name = m.property.name.as_str();
+                    let ok = match name {
+                        "charAt" | "startsWith" | "endsWith" | "includes" | "indexOf" => {
+                            args.len() == 1
+                        }
+                        "slice" => matches!(args.len(), 1 | 2),
+                        _ => {
+                            return err(
+                                line,
+                                format!(
+                                    "method `.{name}(...)` is not supported (strings: charAt, startsWith, endsWith, includes, indexOf, slice)"
+                                ),
+                            );
+                        }
+                    };
+                    if !ok {
+                        return err(line, format!("wrong number of arguments to `.{name}`"));
+                    }
+                    ExprKind::Method(b(self.expr(&m.object)?), name.to_string(), args)
                 } else if let Expression::Identifier(id) = &c.callee
                     && id.name == "implies"
                 {
