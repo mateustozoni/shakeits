@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 cargo build --quiet -p shakeits_cli
 bin=target/debug/shakeits
 
-$bin check examples/safe_index.sts examples/abs_clamp.sts examples/safe_index.js examples/loops.sts examples/loops.js examples/strings.sts examples/objects.sts examples/objects.js examples/arrays.sts examples/arrays.js examples/math.sts examples/unions.sts examples/unions.js
+$bin check examples/safe_index.sts examples/abs_clamp.sts examples/safe_index.js examples/loops.sts examples/loops.js examples/strings.sts examples/strings2.sts examples/objects.sts examples/objects.js examples/arrays.sts examples/arrays.js examples/math.sts examples/unions.sts examples/unions.js
 
 # Strict mode: every rule must fire on strict.ts, and the file must fail.
 out=$($bin check --strict examples/strict.ts || true)
@@ -19,7 +19,7 @@ $bin check --strict examples/safe_index.sts
 
 out=$($bin check examples/bugs.sts || true)
 echo "$out"
-echo "$out" | grep -q " 10 failed" || { echo "bugs.sts: expected 10 failures"; exit 1; }
+echo "$out" | grep -q " 11 failed" || { echo "bugs.sts: expected 11 failures"; exit 1; }
 
 # Termination: every loop in these has a @decreases; one without fails --require-termination.
 $bin check --require-termination examples/loops.js examples/math.sts examples/recursion.sts
@@ -83,7 +83,7 @@ echo "examples OK"
 # Contract type-checking (experimental): only when a checker is available
 # (SHAKEITS_TSC, or the shakeits-tsc helper built from crates/shakeits_tscheck).
 if [ -n "${SHAKEITS_TSC:-}" ] || command -v shakeits-tsc > /dev/null; then
-  $bin check --typecheck-contracts examples/safe_index.sts examples/abs_clamp.sts examples/loops.sts examples/strings.sts examples/objects.sts
+  $bin check --typecheck-contracts examples/safe_index.sts examples/abs_clamp.sts examples/loops.sts examples/strings.sts examples/strings2.sts examples/objects.sts
   out=$($bin check --typecheck-contracts examples/typo_contract.ts || true)
   echo "$out"
   echo "$out" | grep -q "TS2551" || { echo "typo_contract.ts: expected TS2551"; exit 1; }

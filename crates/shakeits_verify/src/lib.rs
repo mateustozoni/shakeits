@@ -14,6 +14,7 @@
 mod lean;
 mod leancheck;
 mod smt;
+mod strings;
 
 use std::collections::{HashMap, HashSet};
 
@@ -2329,7 +2330,7 @@ impl<'m> Gen<'m> {
         })
     }
 
-    /// `s.charAt(i)`, `s.startsWith(t)`, ... on a string.
+    /// `s.charAt(i)`, `s.startsWith(t)`, ... on a string (see `strings.rs`).
     fn method(
         &mut self,
         obj: &Expr,
@@ -2338,7 +2339,11 @@ impl<'m> Gen<'m> {
         st: &mut State,
         line: Line,
     ) -> R<Val> {
-        let s = match self.eval(obj, st)? {
+        let v = self.eval(obj, st)?;
+        if name == "$toString" {
+            return self.stringify_val(v, st, line);
+        }
+        let s = match v {
             Val::Str(s) => s,
             v @ Val::Arr { .. } if name == "slice" && args.is_empty() => return Ok(v),
             _ => {
@@ -2350,44 +2355,7 @@ impl<'m> Gen<'m> {
                 );
             }
         };
-        if name == "slice" && args.is_empty() {
-            return err(line, "string `slice` needs at least one argument");
-        }
-        let len = format!("(str.len {s})");
-        match name {
-            "charAt" => {
-                let i = self.eval_numeric(&args[0], st)?;
-                let i = self.checked_index(&i, &len, "string", st, line);
-                Ok(Val::Str(format!("(str.at {s} {i})")))
-            }
-            "startsWith" | "endsWith" | "includes" | "indexOf" => {
-                let Val::Str(t) = self.eval(&args[0], st)? else {
-                    return err(line, format!("`.{name}` needs a string argument"));
-                };
-                Ok(match name {
-                    "startsWith" => Val::Bool(format!("(str.prefixof {t} {s})")),
-                    "endsWith" => Val::Bool(format!("(str.suffixof {t} {s})")),
-                    "includes" => Val::Bool(format!("(str.contains {s} {t})")),
-                    _ => Val::Int(format!("(str.indexof {s} {t} 0)")),
-                })
-            }
-            "slice" => {
-                let what = "string slice arguments are non-negative integers (negative indices count from the end in JS and are not modelled)";
-                let a = self.eval_numeric(&args[0], st)?;
-                let a = self.nat_arg(&a, what, st, line);
-                let b = match args.get(1) {
-                    Some(b) => {
-                        let b = self.eval_numeric(b, st)?;
-                        self.nat_arg(&b, what, st, line)
-                    }
-                    None => len,
-                };
-                // substr clamps like slice does for non-negative arguments:
-                // empty when a >= len or b <= a, otherwise s[a .. min(b, len)].
-                Ok(Val::Str(format!("(str.substr {s} {a} (- {b} {a}))")))
-            }
-            _ => err(line, format!("method `.{name}` is not supported")),
-        }
+        self.string_method(s, name, args, st, line)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2906,12 +2874,12 @@ mod string_object_tests {
     }
 
     #[test]
-    fn slice_requires_non_negative_integers() {
+    fn slice_requires_integer_arguments() {
         let o =
             plan_of("@verify\nfunction f(s: string, a: number): string { return s.slice(a); }\n")
                 .unwrap();
-        assert!(o[0].what.contains("non-negative"));
-        assert!(o[0].script.contains("(and (is_int p_a) (<= 0.0 p_a))"));
+        assert!(o[0].what.contains("integers"));
+        assert!(o[0].script.contains("(is_int p_a)"));
     }
 
     #[test]

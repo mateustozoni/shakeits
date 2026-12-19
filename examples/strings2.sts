@@ -1,0 +1,88 @@
+// More string methods, with JavaScript semantics (docs/DESIGN.md A27).
+
+// Negative indices count from the end, as in JS.
+@requires Number.isInteger(n) && 0 < n && n <= s.length
+@ensures result.length === n && s.endsWith(result)
+export function lastN(s: string, n: number): string {
+  return s.slice(-n);
+}
+
+@requires s.length > 0
+@ensures result === s[s.length - 1]
+export function lastChar(s: string): string {
+  return s.at(-1);
+}
+
+// substring swaps its arguments and clamps them.
+@requires Number.isInteger(a) && Number.isInteger(b)
+@ensures result === s.substring(b, a) && result.length <= s.length
+export function between(s: string, a: number, b: number): string {
+  return s.substring(a, b);
+}
+
+@ensures result >= -1 && (result === -1) === !s.includes(t)
+export function lastPos(s: string, t: string): number {
+  return s.lastIndexOf(t);
+}
+
+@ensures result.length === 3 * s.length
+export function triple(s: string): string {
+  return s.repeat(3);
+}
+
+// Zero-pad a non-negative integer to at least `width` digits.
+@requires Number.isInteger(n) && 0 <= n && n < 1000 && Number.isInteger(width) && 0 <= width
+@ensures result.length >= width && result.endsWith(String(n))
+export function zeroPad(n: number, width: number): string {
+  return String(n).padStart(width, "0");
+}
+
+// trim removes exactly the ECMAScript white space and line terminators.
+@ensures result.length <= s.length && s.includes(result)
+@ensures result === result.trim()
+export function clean(s: string): string {
+  return s.trim();
+}
+
+@ensures result === "x"
+export function unicodeSpaces(): string {
+  return "\u00a0\u2003x\u3000\ufeff\n".trim();
+}
+
+// Case conversion is modelled for ASCII only: say so in the contract.
+@requires isAscii(s)
+@ensures result.length === s.length
+@ensures result.toUpperCase() === result
+export function shout(s: string): string {
+  return s.toUpperCase();
+}
+
+@requires isAscii(a) && isAscii(b)
+@ensures result === (a.toLowerCase() === b.toLowerCase())
+export function equalsIgnoreCase(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
+}
+
+// replace changes the first match, replaceAll every non-overlapping one.
+@ensures !s.includes(a) ? result === s : result.length === s.length - a.length + 1
+export function firstOnly(s: string, a: string): string {
+  return s.replace(a, "x");
+}
+
+@ensures result.length === s.length
+export function semicolons(s: string): string {
+  return s.replaceAll(",", ";");
+}
+
+// Integers convert to their decimal digits; `${n}` is the same.
+@requires Number.isInteger(n) && -100 < n && n < 100
+@ensures result.length >= 1 && result.length <= 3 && (n < 0) === result.startsWith("-")
+export function show(n: number): string {
+  return `${n}`;
+}
+
+@requires Number.isInteger(n) && 0 <= n && n < 10
+@ensures result === `#${n}`
+export function tag(n: number): string {
+  return "#" + String(n);
+}

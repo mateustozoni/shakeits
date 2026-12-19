@@ -37,6 +37,7 @@ fn every_example_obligation_translates() {
         include_str!("../../../examples/abs_clamp.sts"),
         include_str!("../../../examples/bugs.sts"),
         include_str!("../../../examples/objects.sts"),
+        include_str!("../../../examples/strings2.sts"),
     ] {
         let module = parse_module_as(src, Lang::ShakeTs);
         for f in plan(&module) {
