@@ -5,12 +5,12 @@ Machine-checked contracts for TypeScript and JavaScript. Write `@requires` /
 Z3 and prints a counterexample when it doesn't.
 
 ```console
-$ npm i -g shakeits
+$ npm i -g @gadoscript/shakeits
 $ shakeits init my-project && cd my-project
 $ shakeits check hello.sts
 ```
 
-Or run it without installing: `npx shakeits check file.sts`.
+Or run it without installing: `npx @gadoscript/shakeits check file.sts`.
 
 This package is a thin launcher. On first run it downloads the release archive
 for your platform (Linux, macOS, Windows x86_64; Linux and macOS arm64) from
@@ -22,14 +22,14 @@ Commands:
 
 - `shakeits` is the CLI (`check`, `context`, `build`, `init`, `doctor`).
 - `shakeits-mcp` is the Model Context Protocol server for AI agents:
-  `claude mcp add shakeits -- npx -y -p shakeits shakeits-mcp`, or with a global
+  `claude mcp add shakeits -- npx -y -p @gadoscript/shakeits shakeits-mcp`, or with a global
   install, `claude mcp add shakeits -- shakeits-mcp`.
 
 Offline or air-gapped: unpack a release archive yourself and set
 `SHAKEITS_BINARY_DIR` to the folder.
 
 The package version matches the ShakeITS release it downloads. To update, run
-`npm i -g shakeits@latest` (`shakeits update` also works for a binary installed
+`npm i -g @gadoscript/shakeits@latest` (`shakeits update` also works for a binary installed
 with `install.sh`).
 
 Docs, source and issues: https://github.com/mateustozoni/shakeits (Apache-2.0).

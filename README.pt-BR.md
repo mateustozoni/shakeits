@@ -58,7 +58,7 @@ primeiras) o [Z3](https://github.com/Z3Prover/z3), sem mais nada para instalar.
 ```console
 $ curl -fsSL https://raw.githubusercontent.com/mateustozoni/shakeits/main/install.sh | sh   # Linux, macOS
 $ irm https://raw.githubusercontent.com/mateustozoni/shakeits/main/install.ps1 | iex         # Windows (PowerShell)
-$ npm i -g shakeits
+$ npm i -g @gadoscript/shakeits
 $ cargo install --git https://github.com/mateustozoni/shakeits shakeits_cli shakeits_mcp    # do código; precisa do z3 no PATH
 ```
 

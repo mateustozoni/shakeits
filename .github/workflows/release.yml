@@ -164,28 +164,31 @@ jobs:
 
   npm:
     # Publishes the launcher package after the GitHub release exists, because
-    # the package downloads its binaries from that release. Skipped (not failed)
-    # when the NPM_TOKEN secret is not set.
+    # the package downloads its binaries from that release. Authenticates with
+    # npm Trusted Publishing (OIDC): no token. On npmjs.com, the package
+    # @gadoscript/shakeits must list this repository and `release.yml` as a
+    # trusted publisher with `npm publish` allowed.
     needs: release
     runs-on: ubuntu-latest
-    env:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - name: Check for NPM_TOKEN
-        run: |
-          if [ -z "$NPM_TOKEN" ]; then echo "NPM_TOKEN is not set: skipping npm publish"; fi
       - uses: actions/checkout@v4
-        if: env.NPM_TOKEN != ''
       - uses: actions/setup-node@v4
-        if: env.NPM_TOKEN != ''
         with:
-          node-version: 20
+          node-version: 24
           registry-url: https://registry.npmjs.org
+      - name: Update npm (Trusted Publishing needs npm 11.15 or newer)
+        run: npm install -g npm@latest
       - name: Publish to npm
-        if: env.NPM_TOKEN != ''
         working-directory: npm/shakeits
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
+          version="${GITHUB_REF_NAME#v}"
+          npm version "$version" --no-git-tag-version --allow-same-version
+          name=$(node -p "require('./package.json').name")
+          if npm view "$name@$version" version >/dev/null 2>&1; then
+            echo "$name@$version is already on npm: nothing to publish"
+            exit 0
+          fi
           npm publish --access public
