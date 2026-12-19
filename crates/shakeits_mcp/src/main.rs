@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use shakeits_syntax::ir::{ContextStatus, FunctionDoc};
 use shakeits_syntax::prompts::context_prompt;
 use shakeits_syntax::{Lang, build, parse_module_as, stamp_contexts};
-use shakeits_verify::{Verdict, check, plan, theorem_name, to_lean};
+use shakeits_verify::{Verdict, check, plan_with, theorem_name, to_lean};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -97,7 +97,8 @@ fn tool_list() -> Value {
     let solver = json!({
         "z3": {"type": "string", "description": "Path to the z3 binary (default: $SHAKEITS_Z3 or `z3` on PATH)."},
         "timeout": {"type": "integer", "minimum": 1, "description": "Per-obligation solver timeout in seconds (default 10)."},
-        "strict": {"type": "boolean", "description": "Also report TypeScript holes (any, `as` casts, non-null `!` other than `xs[i]!`, @ts-ignore, eval, declare) as failures. Default false."}
+        "strict": {"type": "boolean", "description": "Also report TypeScript holes (any, `as` casts, non-null `!` other than `xs[i]!`, @ts-ignore, eval, declare) as failures. Default false."},
+        "float": {"type": "boolean", "description": "Model `number` as an IEEE 754 double (NaN, Infinity, rounding, no division-by-zero obligation) instead of a mathematical real. Default false."}
     });
     let lean = json!({
         "lean": {"type": "boolean", "description": "Also return each obligation Z3 did not prove (refuted ones too, marked) as a Lean 4 theorem with `sorry`, in `structuredContent.lean` and appended to the text."},
@@ -282,6 +283,7 @@ fn tool_check(args: &Value) -> ToolResult {
     );
     let timeout = args.get("timeout").and_then(Value::as_u64).unwrap_or(10) as u32;
     let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(false);
+    let float = args.get("float").and_then(Value::as_bool).unwrap_or(false);
     let want_lean = args.get("lean").and_then(Value::as_bool).unwrap_or(false);
     let lean_all = args
         .get("lean_all")
@@ -311,7 +313,7 @@ fn tool_check(args: &Value) -> ToolResult {
         }
     }
     let mut functions = Vec::new();
-    for f in plan(&module) {
+    for f in plan_with(&module, shakeits_verify::Options { float }) {
         let context = module
             .docs
             .iter()

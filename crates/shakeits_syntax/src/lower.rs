@@ -345,6 +345,8 @@ fn set_line(e: &mut Expr, line: Line) {
         | ExprKind::Result => {}
         ExprKind::Length(a)
         | ExprKind::IsInteger(a)
+        | ExprKind::IsNaN(a)
+        | ExprKind::IsFinite(a)
         | ExprKind::Unary(_, a)
         | ExprKind::Field(a, _) => set_line(a, line),
         ExprKind::Object(fields) => fields.iter_mut().for_each(|(_, a)| set_line(a, line)),
@@ -704,6 +706,10 @@ impl Lower<'_, '_> {
             Expression::Identifier(id) => {
                 if self.in_ensures && id.name == "result" {
                     ExprKind::Result
+                } else if id.name == "NaN" {
+                    ExprKind::Num(f64::NAN)
+                } else if id.name == "Infinity" {
+                    ExprKind::Num(f64::INFINITY)
                 } else {
                     ExprKind::Var(id.name.to_string())
                 }
@@ -796,12 +802,19 @@ impl Lower<'_, '_> {
                         None => return err(line, "spread arguments are not supported"),
                     }
                 }
-                if is_member(&c.callee, "Number", "isInteger") {
+                let number_pred = ["isInteger", "isNaN", "isFinite"]
+                    .into_iter()
+                    .find(|p| is_member(&c.callee, "Number", p));
+                if let Some(pred) = number_pred {
                     let [a] = <[Expr; 1]>::try_from(args).map_err(|_| LowerError {
-                        message: "Number.isInteger takes one argument".into(),
+                        message: format!("Number.{pred} takes one argument"),
                         line,
                     })?;
-                    ExprKind::IsInteger(b(a))
+                    match pred {
+                        "isInteger" => ExprKind::IsInteger(b(a)),
+                        "isNaN" => ExprKind::IsNaN(b(a)),
+                        _ => ExprKind::IsFinite(b(a)),
+                    }
                 } else if let Expression::StaticMemberExpression(m) = &c.callee
                     && !m.optional
                 {

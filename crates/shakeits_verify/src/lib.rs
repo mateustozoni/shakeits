@@ -43,8 +43,21 @@ pub struct FunctionPlan {
     pub obligations: Result<Vec<Obligation>, LowerError>,
 }
 
+/// How to model things. The default is the original, Real-based model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Model `number` as an IEEE 754 double (`Float64`, round to nearest even)
+    /// instead of a mathematical real (docs/DESIGN.md A20).
+    pub float: bool,
+}
+
 /// Generate the obligations for every opted-in function in `module`.
 pub fn plan(module: &Module) -> Vec<FunctionPlan> {
+    plan_with(module, Options::default())
+}
+
+/// [`plan`] with explicit [`Options`].
+pub fn plan_with(module: &Module, opts: Options) -> Vec<FunctionPlan> {
     let funcs: HashMap<&str, &Function> = module
         .functions
         .iter()
@@ -59,7 +72,7 @@ pub fn plan(module: &Module) -> Vec<FunctionPlan> {
             line: f.line,
             obligations: match &f.body {
                 Err(e) => Err(e.clone()),
-                Ok(body) => Gen::new(&funcs, f).run(f, body),
+                Ok(body) => Gen::new(&funcs, f, opts.float).run(f, body),
             },
         })
         .collect()
@@ -76,7 +89,7 @@ fn err<T>(line: Line, message: impl Into<String>) -> R<T> {
 
 #[derive(Clone, Debug)]
 enum Val {
-    /// An SMT term of sort Real.
+    /// An SMT term of sort Real (`Float64` in float mode).
     Num(String),
     /// An SMT term of sort Int: a `number` known to be an integer (a literal,
     /// a length, a counter whose invariant says `Number.isInteger`). Keeping
@@ -146,11 +159,11 @@ fn conforms(v: &Val, ty: &Ty) -> bool {
 }
 
 /// `c ? a : b` as a term; objects are merged field by field.
-fn ite(c: &str, a: Val, b: Val, line: Line) -> R<Val> {
+fn ite(float: bool, c: &str, a: Val, b: Val, line: Line) -> R<Val> {
     Ok(match (a, b) {
         (Val::Int(a), Val::Int(b)) => Val::Int(format!("(ite {c} {a} {b})")),
         (a @ (Val::Int(_) | Val::Num(_)), b @ (Val::Int(_) | Val::Num(_))) => {
-            Val::Num(format!("(ite {c} {} {})", real(&a), real(&b)))
+            Val::Num(format!("(ite {c} {} {})", numt(float, &a), numt(float, &b)))
         }
         (Val::Bool(a), Val::Bool(b)) => Val::Bool(format!("(ite {c} {a} {b})")),
         (Val::Str(a), Val::Str(b)) => Val::Str(format!("(ite {c} {a} {b})")),
@@ -163,7 +176,7 @@ fn ite(c: &str, a: Val, b: Val, line: Line) -> R<Val> {
                         "both branches of `?:` must build the same object type",
                     );
                 };
-                out.push((n, ite(c, a, b.clone(), line)?));
+                out.push((n, ite(float, c, a, b.clone(), line)?));
             }
             Val::Obj(out)
         }
@@ -199,11 +212,14 @@ struct Gen<'m> {
     /// when instantiating a callee's contract, whose well-formedness is the
     /// callee's own business.
     assume_mode: bool,
+    /// IEEE 754 mode: `number` is `Float64` instead of `Real`.
+    float: bool,
 }
 
 impl<'m> Gen<'m> {
-    fn new(funcs: &'m HashMap<&'m str, &'m Function>, f: &Function) -> Self {
+    fn new(funcs: &'m HashMap<&'m str, &'m Function>, f: &Function, float: bool) -> Self {
         Gen {
+            float,
             funcs,
             function: f.name.clone(),
             decls: Vec::new(),
@@ -218,7 +234,7 @@ impl<'m> Gen<'m> {
         let mut st = State::default();
         for (name, ty) in &f.params {
             let smt = format!("p_{name}");
-            let int = *ty == Ty::Number && states_integer(&f.requires, name);
+            let int = *ty == Ty::Number && !self.float && states_integer(&f.requires, name);
             let v = self.declare_val(ty, &smt, name, &mut st.path, int, true, None, f.line)?;
             st.env.insert(name.clone(), v);
         }
@@ -260,7 +276,7 @@ impl<'m> Gen<'m> {
                 Val::Int(smt.to_string())
             }
             Ty::Number => {
-                decl(self, "Real");
+                decl(self, if self.float { FLOAT64 } else { "Real" });
                 Val::Num(smt.to_string())
             }
             Ty::Boolean => {
@@ -277,8 +293,9 @@ impl<'m> Gen<'m> {
                     return err(line, msg);
                 }
                 let len = format!("{smt}__len");
+                let elem = if self.float { FLOAT64 } else { "Real" };
                 self.decls
-                    .push(format!("(declare-const {smt} (Array Int Real))"));
+                    .push(format!("(declare-const {smt} (Array Int {elem}))"));
                 self.decls.push(format!("(declare-const {len} Int)"));
                 path.push(format!("(>= {len} 0)"));
                 if watch {
@@ -322,8 +339,22 @@ impl<'m> Gen<'m> {
                 );
                 i.clone()
             }
+            other if self.float => {
+                let i = numt(true, other);
+                self.oblige(
+                    st,
+                    format!(
+                        "(and {} (fp.leq {FP_ZERO} {i}) (fp.lt {i} {}))",
+                        fp_is_int(&i),
+                        numt(true, &Val::Int(len.to_string()))
+                    ),
+                    format!("{what} index is an integer within bounds"),
+                    line,
+                );
+                format!("(to_int (fp.to_real {i}))")
+            }
             other => {
-                let i = real(other);
+                let i = numt(false, other);
                 self.oblige(
                     st,
                     format!("(and (is_int {i}) (<= 0.0 {i}) (< {i} (to_real {len})))"),
@@ -342,8 +373,18 @@ impl<'m> Gen<'m> {
                 self.oblige(st, format!("(<= 0 {i})"), what.to_string(), line);
                 i.clone()
             }
+            other if self.float => {
+                let i = numt(true, other);
+                self.oblige(
+                    st,
+                    format!("(and {} (fp.leq {FP_ZERO} {i}))", fp_is_int(&i)),
+                    what.to_string(),
+                    line,
+                );
+                format!("(to_int (fp.to_real {i}))")
+            }
             other => {
-                let i = real(other);
+                let i = numt(false, other);
                 self.oblige(
                     st,
                     format!("(and (is_int {i}) (<= 0.0 {i}))"),
@@ -588,8 +629,15 @@ impl<'m> Gen<'m> {
     fn eval(&mut self, e: &Expr, st: &mut State) -> R<Val> {
         let line = e.line;
         Ok(match &e.kind {
-            ExprKind::Num(v) if v.fract() == 0.0 && v.abs() < 9.0e15 => {
+            ExprKind::Num(v) if v.fract() == 0.0 && v.abs() < 9.0e15 && !v.is_sign_negative() => {
                 Val::Int(format!("{}", *v as i64))
+            }
+            ExprKind::Num(v) if self.float => Val::Num(fp_literal(*v)),
+            ExprKind::Num(v) if !v.is_finite() => {
+                return err(
+                    line,
+                    "NaN and Infinity only exist in float mode (`shakeits check --float`)",
+                );
             }
             ExprKind::Num(v) => Val::Num(real_literal(*v)),
             ExprKind::Bool(b) => Val::Bool(b.to_string()),
@@ -641,11 +689,29 @@ impl<'m> Gen<'m> {
             },
             ExprKind::IsInteger(a) => match self.eval_numeric(a, st)? {
                 Val::Int(_) => Val::Bool("true".into()),
-                v => Val::Bool(format!("(is_int {})", real(&v))),
+                v if self.float => Val::Bool(fp_is_int(&numt(true, &v))),
+                v => Val::Bool(format!("(is_int {})", numt(false, &v))),
             },
+            // A real is never NaN and always finite.
+            ExprKind::IsNaN(a) => match self.eval_numeric(a, st)? {
+                v @ Val::Num(_) if self.float => {
+                    Val::Bool(format!("(fp.isNaN {})", numt(true, &v)))
+                }
+                _ => Val::Bool("false".into()),
+            },
+            ExprKind::IsFinite(a) => match self.eval_numeric(a, st)? {
+                v @ Val::Num(_) if self.float => {
+                    let x = numt(true, &v);
+                    Val::Bool(format!("(not (or (fp.isNaN {x}) (fp.isInfinite {x})))"))
+                }
+                _ => Val::Bool("true".into()),
+            },
+            // `-0` is not the same double as `0`.
             ExprKind::Unary(UnOp::Neg, a) => match self.eval_numeric(a, st)? {
+                Val::Int(t) if self.float && t == "0" => Val::Num(fp_literal(-0.0)),
                 Val::Int(t) => Val::Int(format!("(- {t})")),
-                v => Val::Num(format!("(- {})", real(&v))),
+                v if self.float => Val::Num(format!("(fp.neg {})", numt(true, &v))),
+                v => Val::Num(format!("(- {})", numt(false, &v))),
             },
             ExprKind::Unary(UnOp::Not, a) => Val::Bool(format!("(not {})", self.eval_bool(a, st)?)),
             ExprKind::Binary(op @ (BinOp::And | BinOp::Or | BinOp::Implies), l, r) => {
@@ -668,12 +734,16 @@ impl<'m> Gen<'m> {
             ExprKind::Binary(op, l, r) => {
                 let lv = self.eval(l, st)?;
                 let rv = self.eval(r, st)?;
-                let both_int = matches!((&lv, &rv), (Val::Int(_), Val::Int(_)));
+                // Integer arithmetic (lengths, small literals) stays exact in
+                // both modes; in float mode a division is a double division.
+                let both_int = matches!((&lv, &rv), (Val::Int(_), Val::Int(_)))
+                    && !(self.float && *op == BinOp::Div);
                 let (lv, rv) = match (lv, rv) {
-                    (Val::Int(a), Val::Int(b)) => (Val::Int(a), Val::Int(b)),
-                    (a @ (Val::Int(_) | Val::Num(_)), b @ (Val::Int(_) | Val::Num(_))) => {
-                        (Val::Num(real(&a)), Val::Num(real(&b)))
-                    }
+                    (Val::Int(a), Val::Int(b)) if both_int => (Val::Int(a), Val::Int(b)),
+                    (a @ (Val::Int(_) | Val::Num(_)), b @ (Val::Int(_) | Val::Num(_))) => (
+                        Val::Num(numt(self.float, &a)),
+                        Val::Num(numt(self.float, &b)),
+                    ),
                     other => other,
                 };
                 match (op, lv, rv) {
@@ -685,6 +755,15 @@ impl<'m> Gen<'m> {
                             line,
                         );
                         Val::Num(format!("(/ (to_real {a}) (to_real {b}))"))
+                    }
+                    // `===` on doubles: NaN !== NaN and 0 === -0, which is fp.eq.
+                    (BinOp::Eq | BinOp::Ne, Val::Num(a), Val::Num(b)) if self.float => {
+                        let eq = format!("(fp.eq {a} {b})");
+                        Val::Bool(if *op == BinOp::Eq {
+                            eq
+                        } else {
+                            format!("(not {eq})")
+                        })
                     }
                     (BinOp::Eq | BinOp::Ne, Val::Num(a), Val::Num(b))
                     | (BinOp::Eq | BinOp::Ne, Val::Int(a), Val::Int(b))
@@ -714,6 +793,24 @@ impl<'m> Gen<'m> {
                             line,
                             "strings only combine with strings (`+`, comparisons): there is no implicit number-to-string conversion here",
                         );
+                    }
+                    (_, Val::Num(a), Val::Num(b)) if self.float => {
+                        let t = match op {
+                            BinOp::Add => format!("(fp.add RNE {a} {b})"),
+                            BinOp::Sub => format!("(fp.sub RNE {a} {b})"),
+                            BinOp::Mul => format!("(fp.mul RNE {a} {b})"),
+                            BinOp::Div => format!("(fp.div RNE {a} {b})"),
+                            BinOp::Lt => format!("(fp.lt {a} {b})"),
+                            BinOp::Le => format!("(fp.leq {a} {b})"),
+                            BinOp::Gt => format!("(fp.gt {a} {b})"),
+                            BinOp::Ge => format!("(fp.geq {a} {b})"),
+                            _ => unreachable!(),
+                        };
+                        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+                            Val::Num(t)
+                        } else {
+                            Val::Bool(t)
+                        }
                     }
                     (_, Val::Num(a), Val::Num(b)) | (_, Val::Int(a), Val::Int(b)) => {
                         let smt_op = match op {
@@ -751,7 +848,7 @@ impl<'m> Gen<'m> {
                 let c = self.eval_bool(c, st)?;
                 let a = self.eval_under(a, st, c.clone())?;
                 let b = self.eval_under(b, st, format!("(not {c})"))?;
-                ite(&c, a, b, line)?
+                ite(self.float, &c, a, b, line)?
             }
             ExprKind::Call(name, args) => self.call(name, args, st, line)?,
             ExprKind::Quant {
@@ -834,15 +931,24 @@ impl<'m> Gen<'m> {
         let hi = self.eval_numeric(hi, st)?;
         self.fresh += 1;
         let n = self.fresh;
-        let bound_of = |v: &Val, k: &str| match v {
-            Val::Int(t) => (t.clone(), k.to_string()),
-            other => (real(other), format!("(to_real {k})")),
+        let float = self.float;
+        // `lo <= k` and `k < hi`, in Int, Real or Float64 depending on the bounds.
+        let cmp = |v: &Val, k: &str, le: bool| match v {
+            Val::Int(t) if le => format!("(<= {t} {k})"),
+            Val::Int(t) => format!("(< {k} {t})"),
+            other if float => {
+                let kf = numt(true, &Val::Int(k.to_string()));
+                let b = numt(true, other);
+                if le {
+                    format!("(fp.leq {b} {kf})")
+                } else {
+                    format!("(fp.lt {kf} {b})")
+                }
+            }
+            other if le => format!("(<= {} (to_real {k}))", numt(false, other)),
+            other => format!("(< (to_real {k}) {})", numt(false, other)),
         };
-        let range = |k: &str| {
-            let (l, kl) = bound_of(&lo, k);
-            let (h, kh) = bound_of(&hi, k);
-            format!("(and (<= {l} {kl}) (< {kh} {h}))")
-        };
+        let range = |k: &str| format!("(and {} {})", cmp(&lo, k, true), cmp(&hi, k, false));
 
         // Well-formedness of the body (array bounds etc.) for an arbitrary k
         // in range: proving it for a fresh constant proves it for all k.
@@ -921,7 +1027,7 @@ impl<'m> Gen<'m> {
         let result = match &callee.ret {
             Ty::Void => Val::Bool("true".into()),
             ty => {
-                let int = *ty == Ty::Number && result_is_integer(&callee.ensures);
+                let int = *ty == Ty::Number && !self.float && result_is_integer(&callee.ensures);
                 self.declare_val(
                     ty,
                     &r,
@@ -951,9 +1057,41 @@ impl<'m> Gen<'m> {
     }
 }
 
-/// A number as a Real term.
-fn real(v: &Val) -> String {
+const FLOAT64: &str = "(_ FloatingPoint 11 53)";
+const FP_ZERO: &str = "(_ +zero 11 53)";
+
+/// An f64 as an exact SMT-LIB `Float64` constant.
+fn fp_literal(v: f64) -> String {
+    if v.is_nan() {
+        return "(_ NaN 11 53)".into();
+    }
+    if v.is_infinite() {
+        let sign = if v < 0.0 { '-' } else { '+' };
+        return format!("(_ {sign}oo 11 53)");
+    }
+    let bits = v.to_bits();
+    format!(
+        "(fp #b{} #b{:011b} #b{:052b})",
+        bits >> 63,
+        (bits >> 52) & 0x7ff,
+        bits & ((1u64 << 52) - 1)
+    )
+}
+
+/// `x` is a finite integral double (NaN is never equal to its rounding and
+/// infinity rounds to itself, hence the second test).
+fn fp_is_int(x: &str) -> String {
+    format!("(and (fp.eq (fp.roundToIntegral RTZ {x}) {x}) (not (fp.isInfinite {x})))")
+}
+
+/// A number as a Real term, or as a `Float64` term in float mode. Ints
+/// convert exactly (lengths and small literals are far below 2^53).
+fn numt(float: bool, v: &Val) -> String {
     match v {
+        Val::Int(t) if float => match t.parse::<i64>() {
+            Ok(n) if n.unsigned_abs() < 1 << 53 => fp_literal(n as f64),
+            _ => format!("((_ to_fp 11 53) RNE (to_real {t}))"),
+        },
         Val::Int(t) => format!("(to_real {t})"),
         Val::Num(t) | Val::Bool(t) | Val::Str(t) => t.clone(),
         Val::Arr { arr, .. } => arr.clone(),
@@ -1359,5 +1497,84 @@ mod string_object_tests {
                 assert_eq!(got, expected, "{src}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod float_tests {
+    use super::*;
+
+    fn plan_float(src: &str, float: bool) -> Vec<Obligation> {
+        let m = shakeits_syntax::parse_module(src);
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        plan_with(&m, Options { float })
+            .remove(0)
+            .obligations
+            .expect("not skipped")
+    }
+
+    #[test]
+    fn float_mode_uses_fp_theory() {
+        let src =
+            "/** @ensures result >= x */\nfunction f(x: number): number { return x + 0.5; }\n";
+        let o = plan_float(src, true);
+        let s = &o[0].script;
+        assert!(
+            s.contains("(declare-const p_x (_ FloatingPoint 11 53))"),
+            "{s}"
+        );
+        assert!(
+            s.contains("(fp.add RNE p_x (fp #b0 #b01111111110 #b"),
+            "{s}"
+        );
+        assert!(s.contains("fp.geq"), "{s}");
+        let o = plan_float(src, false);
+        assert!(o[0].script.contains("(declare-const p_x Real)"));
+    }
+
+    #[test]
+    fn division_by_zero_is_an_obligation_only_for_reals() {
+        let src = "/** @verify */\nfunction f(x: number, y: number): number { return x / y; }\n";
+        assert_eq!(plan_float(src, false).len(), 1);
+        assert!(plan_float(src, true).is_empty());
+    }
+
+    #[test]
+    fn float_index_must_be_an_integer_in_range() {
+        let o = plan_float(
+            "/** @verify */\nfunction f(xs: number[], i: number): number { return xs[i]; }\n",
+            true,
+        );
+        assert!(
+            o[0].script.contains("fp.roundToIntegral RTZ p_i"),
+            "{}",
+            o[0].script
+        );
+        assert!(
+            o[0].script
+                .contains("(declare-const p_xs (Array Int (_ FloatingPoint 11 53)))")
+        );
+    }
+
+    #[test]
+    fn nan_and_infinity_need_float_mode() {
+        let m = shakeits_syntax::parse_module(
+            "/** @ensures result === Infinity */\nfunction f(): number { return Infinity; }\n",
+        );
+        assert!(plan(&m)[0].obligations.is_err());
+        assert!(
+            plan_with(&m, Options { float: true })[0]
+                .obligations
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn literals_are_exact() {
+        assert_eq!(
+            fp_literal(0.1),
+            "(fp #b0 #b01111111011 #b1001100110011001100110011001100110011001100110011010)"
+        );
+        assert_eq!(fp_literal(f64::NEG_INFINITY), "(_ -oo 11 53)");
     }
 }

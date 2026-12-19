@@ -1,0 +1,35 @@
+// Floating point (IEEE 754). Try both:
+//   shakeits check examples/floats.sts           (number is a real: everything proves)
+//   shakeits check --float examples/floats.sts   (number is a double: the first two fail)
+
+/** @requires Number.isFinite(a) && Number.isFinite(b)
+    @ensures result === a */
+function addThenSubtract(a: number, b: number): number {
+  return (a + b) - b;
+}
+
+/** @requires Number.isFinite(x)
+    @ensures result > x */
+function increment(x: number): number {
+  return x + 1;
+}
+
+// Proved in both modes: the bounds keep every intermediate value finite.
+/** @requires Number.isFinite(x) && x >= 0 && x <= 1000
+    @ensures result >= 0 && result <= 2000 */
+function double(x: number): number {
+  return x + x;
+}
+
+/** @requires Number.isFinite(a) && Number.isFinite(b) && Number.isFinite(x) && a <= b
+    @ensures result >= a && result <= b */
+function clamp(a: number, b: number, x: number): number {
+  if (x < a) { return a; }
+  if (x > b) { return b; }
+  return x;
+}
+
+/** @ensures Number.isNaN(result) === Number.isNaN(x) */
+function passThrough(x: number): number {
+  return x;
+}
