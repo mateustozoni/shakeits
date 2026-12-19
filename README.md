@@ -187,7 +187,12 @@ the result is a one-character string), `startsWith`, `endsWith`, `includes`,
 - `String(n)` and `` `${n}` ``: strings are themselves, booleans are `"true"` /
   `"false"`, integers print their decimal digits (`|n| <= 2^53`, an obligation
   that `n` is such an integer). Fractions, `"a" + 1` and implicit conversions are
-  errors; `split` and regular expressions are rejected.
+  errors; regular expressions are rejected.
+- `split(sep)` / `split()` (DESIGN A28): a string array with JS semantics
+  (`"".split(",")` is `[""]`, `"".split("")` is `[]`, an empty separator splits
+  into UTF-16 units). `.length` and `result[i]` work in contracts. A separator
+  must be a string and a `limit` is rejected; refuting a symbolic goal about a
+  split may time out (reported as unknown, never as proved).
 
 Strings are sequences of UTF-16 code units, as in JavaScript (see DESIGN A16).
 Z3 handles ground and length/inclusion reasoning well; deep equational facts
@@ -257,7 +262,10 @@ measured, quantified over, passed to and returned from verified functions.
 
 You can build and mutate arrays you **created in the function**: `[]` (write
 the type: `const xs: number[] = []`), `[1, 2]`, `new Array(n).fill(v)`,
-`xs.slice()` (a copy), or a call that returns an array. On those:
+`xs.slice()` (a copy), `xs.slice(a, b?)` (a fresh sub-array with JS index
+semantics: negative indices count from the end, out-of-range ones are clamped,
+`from >= to` gives `[]`; integer arguments, DESIGN A28), `s.split(sep)` (a
+`string[]`), or a call that returns an array. On those:
 `xs[i] = v` (the index must be in bounds: JS would grow the array, which is
 not modelled), `xs.push(v)` (one argument, statement only) and
 `xs.pop()` / `const x = xs.pop()` (needs `xs.length > 0`). Arrays are values
@@ -712,7 +720,7 @@ v0 is a working skeleton, not a sound verifier for real code yet:
   arrays or of optional/union elements, or object/array equality. `null` and
   `undefined` are not told apart, optional chaining works on fields only
   (no `f?.()` or `xs?.[i]`), and `switch` cases cannot fall through.
-- Strings: no `split`, regular expressions, `localeCompare`, non-ASCII case
+- Strings: no `split` with a limit or regular-expression separator, regular expressions, `localeCompare`, non-ASCII case
   conversion, `$` replacement patterns, a symbolic `repeat` count, a
   non-literal `padStart` pad, or non-integer number-to-string conversion.
 - Loops: `while` and `for (init; cond; update)` only (`break`/`continue` work,

@@ -2,6 +2,14 @@
 
 ShakeITS is a research preview: expect breaking changes between minor versions.
 
+## Unreleased
+
+- `xs.slice(a, b?)` on arrays and `s.split(sep)` / `s.split()` on strings, with
+  exact JS semantics (negative indices, clamping, empty separator, `""` splits
+  to `[""]`); the result of either is a fresh array, usable with `.length`,
+  indexing and `forall` in contracts (DESIGN A28). `split` with a limit or a
+  regular expression is rejected.
+
 ## 0.4.0
 
 - Recursive and mutually recursive functions can prove termination with a

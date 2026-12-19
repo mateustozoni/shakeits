@@ -346,11 +346,38 @@ lets recursion through, at the price of proving partial correctness only.
     `-` prefix for negatives (`-0` prints `"0"`, as in JS). The digit count is
     stated explicitly in the path because Z3 reasons poorly about `str.from_int`.
     Floating point (fractions, `NaN`, `Infinity`) is rejected.
-  - `split` is rejected: its result array has no quantifier-free, bounded
-    encoding that stays sound; use `indexOf`/`slice`. Regular expressions,
+  - `split` is modelled in A28. Regular expressions,
     `localeCompare`, `normalize` and non-ASCII case mapping are not modelled.
   - The lean export does not translate strings (A19) and still refuses these
     obligations with an error instead of a bad theorem.
+- **A28. `xs.slice(a, b)` and `s.split(sep)`.** Both live in
+  `crates/shakeits_verify/src/strings.rs` and return a *fresh* array (so the
+  result may be mutated and returned, A22); the source is never touched.
+  - `xs.slice(a, b?)` on arrays: indices are integers (an obligation) resolved
+    as in A27 (`a < 0 ? max(len + a, 0) : min(a, len)`; `b` defaults to `len`),
+    `n = max(to - from, 0)`. The result is a fresh column set `r` with the path
+    fact `forall k. 0 <= k < n => r[k] = xs[from + k]` (per column for objects)
+    and length `n`; elements at `k >= n` are unconstrained and unobservable.
+    `xs.slice()` still returns the array itself. Nested arrays do not exist (A22).
+  - `s.split(sep)`: `sep` must be a string term (regular expressions,
+    `undefined` and the `limit` argument are rejected with an error); `s.split()`
+    is `[s]`. Otherwise a fresh string array `p`, an auxiliary `Array Int Int`
+    `e` and length `n` are *uniquely* determined by: for a non-empty `sep`,
+    `n >= 1`, `e[0] = 0`, and for `k < n - 1` with `i = indexof(s, sep, e[k])`:
+    `i >= 0`, `p[k] = substr(s, e[k], i - e[k])`, `e[k+1] = i + |sep|`; then
+    `indexof(s, sep, e[n-1]) = -1` and `p[n-1] = s[e[n-1]..]`. This is JS's
+    left-to-right, non-overlapping scan (`"aaa".split("aa")` is `["", "a"]`,
+    `"".split(",")` is `[""]`). For `sep = ""` (decided by an `ite` unless `sep`
+    is a literal) `n = |s|` and `p[k] = s[k]`, so `"".split("")` is `[]`. The
+    solver sees one universally quantified fact, so proofs about `.length`,
+    `result[i]` and `forall` over the pieces usually succeed, but *refuting* a
+    symbolic claim (finding a counterexample) can time out; that is reported as
+    unknown, never as proved. Pieces are substrings of `s`, hence BMP-only (A16).
+  - Not modelled and rejected: `split(sep, limit)`, a regular-expression or
+    non-string separator, `slice` with more than two arguments or with
+    fractional / `NaN` indices (the integer obligation fails, as in A27), and
+    `concat`, `splice`, `join` and the other array methods. Lean export reports
+    the usual unsupported array sorts (A22).
 
 ## Open questions
 

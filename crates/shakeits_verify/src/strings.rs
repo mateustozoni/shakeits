@@ -45,6 +45,21 @@ fn clamp_index(x: &str, len: &str) -> String {
     imin(&imax(x, "0"), len)
 }
 
+/// The pairs of backing arrays of two columns of the same shape.
+fn col_pairs(a: &Col, b: &Col, out: &mut Vec<(String, String)>) {
+    match (a, b) {
+        (Col::Num(x), Col::Num(y)) | (Col::Bool(x), Col::Bool(y)) | (Col::Str(x), Col::Str(y)) => {
+            out.push((x.clone(), y.clone()));
+        }
+        (Col::Obj(xs), Col::Obj(ys)) => {
+            for ((_, x), (_, y)) in xs.iter().zip(ys) {
+                col_pairs(x, y, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Does the SMT term name a constant (so it can be repeated freely)?
 fn is_atom(t: &str) -> bool {
     !t.contains([' ', '(', ')'])
@@ -138,6 +153,118 @@ impl Gen<'_> {
         name
     }
 
+    /// `xs.slice(a, b)` on an array (A28): a fresh array `r` with
+    /// `r[k] = xs[from + k]` for `0 <= k < n`, `n = max(to - from, 0)`, where
+    /// `from`/`to` are resolved exactly as for strings.
+    pub(crate) fn array_slice(
+        &mut self,
+        elem: Col,
+        len: String,
+        args: &[Expr],
+        st: &mut State,
+        line: Line,
+    ) -> R<Val> {
+        if args.len() > 2 {
+            return err(line, "`slice` takes at most two arguments");
+        }
+        let len = if is_atom(&len) {
+            len
+        } else {
+            self.bind("Int", len, st)
+        };
+        let a = self.eval_numeric(&args[0], st)?;
+        let a = self.int_arg(&a, "`slice` arguments are integers", st, line);
+        let from = self.bind("Int", slice_index(&a, &len), st);
+        let to = match args.get(1) {
+            Some(b) => {
+                let b = self.eval_numeric(b, st)?;
+                let b = self.int_arg(&b, "`slice` arguments are integers", st, line);
+                self.bind("Int", slice_index(&b, &len), st)
+            }
+            None => len.clone(),
+        };
+        let n = self.bind(
+            "Int",
+            format!("(ite (> {to} {from}) (- {to} {from}) 0)"),
+            st,
+        );
+        self.fresh += 1;
+        let name = format!("u{}", self.fresh);
+        let new = self.declare_col(&elem.ty(), &name, &mut st.path, line)?;
+        let mut pairs = Vec::new();
+        col_pairs(&new, &elem, &mut pairs);
+        let eqs: Vec<String> = pairs
+            .iter()
+            .map(|(n, o)| format!("(= (select {n} k) (select {o} (+ {from} k)))"))
+            .collect();
+        st.path.push(format!(
+            "(forall ((k Int)) (=> (and (<= 0 k) (< k {n})) (and {})))",
+            eqs.join(" ")
+        ));
+        Ok(Val::Arr { elem: new, len: n })
+    }
+
+    /// `s.split(sep)` (A28): a fresh string array `p` of length `n` that is
+    /// uniquely determined. For a non-empty separator, `e[k]` is where piece
+    /// `k` starts: `e[0] = 0`, piece `k < n - 1` runs to the next occurrence of
+    /// `sep` (`str.indexof` from `e[k]`) and `e[k+1]` is just past it, and the
+    /// last piece is the rest, after which `sep` no longer occurs. An empty
+    /// separator gives one piece per UTF-16 unit (so none for `""`).
+    fn split(&mut self, s: String, args: &[Expr], st: &mut State, line: Line) -> R<Val> {
+        if args.is_empty() {
+            let elem = self.col_filled(&Val::Str(s), line)?;
+            return Ok(Val::Arr {
+                elem,
+                len: "1".into(),
+            });
+        }
+        let sep = match self.eval(&args[0], st)? {
+            Val::Str(t) => t,
+            _ => {
+                return err(
+                    line,
+                    "`split` needs a string separator (regular expressions and `undefined` are not modelled, DESIGN A28)",
+                );
+            }
+        };
+        let s = self.name_str(s, st);
+        let sep = self.name_str(sep, st);
+        self.fresh += 1;
+        let (p, e, n) = (
+            format!("u{}", self.fresh),
+            format!("sp{}", self.fresh),
+            format!("sn{}", self.fresh),
+        );
+        let elem = self.declare_col(&Ty::String, &p, &mut st.path, line)?;
+        self.decls
+            .push(format!("(declare-const {e} (Array Int Int))"));
+        self.decls.push(format!("(declare-const {n} Int)"));
+        let len = format!("(str.len {s})");
+        let each = format!(
+            "(and (= {n} {len}) (forall ((k Int)) (=> (and (<= 0 k) (< k {n})) (= (select {p} k) (str.at {s} k)))))"
+        );
+        let ek = format!("(select {e} k)");
+        let idx = format!("(str.indexof {s} {sep} {ek})");
+        let last = format!("(select {e} (- {n} 1))");
+        let pieces = format!(
+            "(and (>= {n} 1) (= (select {e} 0) 0) \
+             (forall ((k Int)) (=> (and (<= 0 k) (< k (- {n} 1))) \
+                (and (>= {idx} 0) \
+                     (= (select {p} k) (str.substr {s} {ek} (- {idx} {ek}))) \
+                     (= (select {e} (+ k 1)) (+ {idx} (str.len {sep})))))) \
+             (= (str.indexof {s} {sep} {last}) (- 1)) \
+             (= (select {p} (- {n} 1)) (str.substr {s} {last} (- {len} {last}))))"
+        );
+        st.path.push(if sep == "\"\"" {
+            each
+        } else if sep.starts_with('"') {
+            pieces
+        } else {
+            format!("(ite (= {sep} \"\") {each} {pieces})")
+        });
+        Ok(Val::Arr { elem, len: n })
+    }
+
     pub(crate) fn string_method(
         &mut self,
         s: String,
@@ -148,6 +275,9 @@ impl Gen<'_> {
     ) -> R<Val> {
         if name == "$isAscii" {
             return Ok(Val::Bool(format!("(str.in_re {s} {ASCII_RE})")));
+        }
+        if name == "split" {
+            return self.split(s, args, st, line);
         }
         if name == "slice" && args.is_empty() {
             return err(line, "string `slice` needs at least one argument");
@@ -568,8 +698,8 @@ mod tests {
                 "string literal",
             ),
             (
-                "@verify\nfunction f(s: string): string { return s.split(\",\"); }",
-                "split",
+                "@verify\nfunction f(s: string): string[] { return s.split(\",\", 2); }",
+                "limit",
             ),
             (
                 "@verify\nfunction f(s: string): string { return s + 1; }",
@@ -673,6 +803,151 @@ mod tests {
             (
                 "@requires Number.isInteger(n)\n@verify\nfunction f(n: number): string { return String(n); }",
                 false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn array_slice_has_js_semantics() {
+        expect(&[
+            // ground cases, all index shapes (Node: [1,2,3,4,5].slice(..))
+            (
+                "@ensures result.length === 2 && result[0] === 4 && result[1] === 5\nfunction f(): number[] { return [1, 2, 3, 4, 5].slice(-2); }",
+                true,
+            ),
+            (
+                "@ensures result.length === 2 && result[0] === 2 && result[1] === 3\nfunction f(): number[] { return [1, 2, 3, 4, 5].slice(1, 3); }",
+                true,
+            ),
+            (
+                "@ensures result.length === 3 && result[0] === 2 && result[2] === 4\nfunction f(): number[] { return [1, 2, 3, 4, 5].slice(-4, -1); }",
+                true,
+            ),
+            (
+                "@ensures result.length === 0\nfunction f(): number[] { return [1, 2, 3, 4, 5].slice(3, 1); }",
+                true,
+            ),
+            (
+                "@ensures result.length === 5\nfunction f(): number[] { return [1, 2, 3, 4, 5].slice(-99, 99); }",
+                true,
+            ),
+            (
+                "@ensures result.length === 0\nfunction f(): number[] { return [1, 2, 3, 4, 5].slice(99); }",
+                true,
+            ),
+            (
+                "@ensures result.length === 1\nfunction f(): number[] { return [1, 2, 3, 4, 5].slice(-2, -1); }",
+                true,
+            ),
+            (
+                "@ensures result.length === 2\nfunction f(): number[] { return [1, 2, 3, 4, 5].slice(-2, -1); }",
+                false,
+            ),
+            // symbolic
+            (
+                "@requires xs.length >= 2\n@ensures result.length === xs.length - 1 && result[0] === xs[1]\nfunction f(xs: number[]): number[] { return xs.slice(1); }",
+                true,
+            ),
+            (
+                "@requires xs.length >= 2\n@ensures result.length === xs.length\nfunction f(xs: number[]): number[] { return xs.slice(1); }",
+                false,
+            ),
+            (
+                "@requires Number.isInteger(n) && 0 <= n && n <= xs.length\n@ensures result.length === n && forall(0, n, i => result[i] === xs[i])\nfunction f(xs: number[], n: number): number[] { return xs.slice(0, n); }",
+                true,
+            ),
+            (
+                "@requires Number.isInteger(n) && 0 < n && n <= xs.length\n@ensures result.length === n && result[0] === xs[xs.length - n]\nfunction f(xs: string[], n: number): string[] { return xs.slice(-n); }",
+                true,
+            ),
+            (
+                "@requires Number.isInteger(n)\n@ensures result.length <= xs.length\nfunction f(xs: boolean[], n: number): boolean[] { return xs.slice(n); }",
+                true,
+            ),
+            (
+                "@requires Number.isInteger(n) && Number.isInteger(m)\n@ensures result.length >= 0 && result.length <= xs.length\nfunction f(xs: number[], n: number, m: number): number[] { return xs.slice(n, m); }",
+                true,
+            ),
+            // a slice is a fresh array: it can be mutated, the source is not
+            (
+                "@requires xs.length >= 2\n@ensures result.length === xs.length - 1 && result[0] === 7\nfunction f(xs: number[]): number[] { const ys = xs.slice(1); ys[0] = 7; return ys; }",
+                true,
+            ),
+            (
+                "@verify\nfunction f(xs: number[], n: number): number[] { return xs.slice(n); }",
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn split_has_js_semantics() {
+        expect(&[
+            (
+                "@ensures result.length === 3 && result[0] === \"a\" && result[1] === \"b\" && result[2] === \"c\"\nfunction f(): string[] { return \"a,b,c\".split(\",\"); }",
+                true,
+            ),
+            (
+                "@ensures result.length === 4 && result[0] === \"\" && result[1] === \"a\" && result[2] === \"\" && result[3] === \"\"\nfunction f(): string[] { return \",a,,\".split(\",\"); }",
+                true,
+            ),
+            (
+                "@ensures result.length === 1 && result[0] === \"\"\nfunction f(): string[] { return \"\".split(\",\"); }",
+                true,
+            ),
+            (
+                "@ensures result.length === 0\nfunction f(): string[] { return \"\".split(\"\"); }",
+                true,
+            ),
+            (
+                "@ensures result.length === 3 && result[1] === \"b\"\nfunction f(): string[] { return \"abc\".split(\"\"); }",
+                true,
+            ),
+            (
+                "@ensures result.length === 2 && result[0] === \"a\" && result[1] === \"b\"\nfunction f(): string[] { return \"a--b\".split(\"--\"); }",
+                true,
+            ),
+            (
+                "@ensures result.length === 3 && result[1] === \"\"\nfunction f(): string[] { return \"a---b\".split(\"--\"); }",
+                false,
+            ),
+            (
+                "@ensures result.length === 1 && result[0] === \"abc\"\nfunction f(): string[] { return \"abc\".split(); }",
+                true,
+            ),
+            // overlapping candidates are consumed left to right: "aaa".split("aa") is ["", "a"]
+            (
+                "@ensures result.length === 2 && result[0] === \"\" && result[1] === \"a\"\nfunction f(): string[] { return \"aaa\".split(\"aa\"); }",
+                true,
+            ),
+            // symbolic
+            (
+                "@ensures result.length >= 1\nfunction f(s: string): string[] { return s.split(\",\"); }",
+                true,
+            ),
+            (
+                "@ensures result.length >= 1\nfunction f(s: string, t: string): string[] { return s.split(t); }",
+                false,
+            ),
+            (
+                "@requires !s.includes(\",\")\n@ensures result.length === 1 && result[0] === s\nfunction f(s: string): string[] { return s.split(\",\"); }",
+                true,
+            ),
+            (
+                "@requires s.includes(\",\")\n@ensures result.length >= 2\nfunction f(s: string): string[] { return s.split(\",\"); }",
+                true,
+            ),
+            (
+                "@requires t.length > 0\n@ensures result.length >= 1\nfunction f(s: string, t: string): string[] { return s.split(t); }",
+                true,
+            ),
+            (
+                "@ensures result.length === s.length\nfunction f(s: string): string[] { return s.split(\"\"); }",
+                true,
+            ),
+            (
+                "@requires s.startsWith(\"k=\") && s.indexOf(\",\") < 0\n@ensures result.length === 1\nfunction f(s: string): string[] { return s.split(\",\"); }",
+                true,
             ),
         ]);
     }
