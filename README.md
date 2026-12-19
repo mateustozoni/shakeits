@@ -254,7 +254,8 @@ $ shakeits update --version v0.1.0
 numbers in the `.ts` output match the `.sts` source and no source map is needed.
 
 Options for `check`: `--z3 <path>` (or `SHAKEITS_Z3`), `--timeout <seconds>`,
-`--json` (machine-readable output for tools and agents), `--emit-smt <dir>`
+`--json` (machine-readable output for tools and agents), `--emit-lean <dir>`
+(see [Lean 4](#hard-obligations-lean-4)), `--emit-smt <dir>`
 to keep each proof obligation as an SMT-LIB file, `--require-context` and
 `--strict` (see [Strict mode](#strict-mode)). They can also be set in
 `shakeits.toml` (found from the current directory upward):
@@ -313,6 +314,35 @@ obligation, plus `@context` staleness; optional `z3`, `timeout` and `strict`),
 `shakeits_stamp` (`path` only; rewrites the file). It finds the bundled Z3, or
 one on `PATH` (or set `SHAKEITS_Z3`).
 
+## Hard obligations: Lean 4
+
+When Z3 answers `unknown` or times out (nonlinear arithmetic, tricky
+quantifiers), the obligation does not have to stay open. Export it as a Lean 4
+theorem and prove it there:
+
+```sh
+shakeits check --emit-lean lean/ src/mathy.sts   # unproved and refuted obligations
+shakeits check --emit-lean lean/ --lean-all ...  # every obligation
+```
+
+`lean/` becomes a [Lake](https://github.com/leanprover/lean4/tree/master/src/lake)
+project that depends on [Mathlib](https://github.com/leanprover-community/mathlib4)
+(needed for `ℝ`). Each obligation is `lean/Obligations/<function>_<n>.lean`: a
+theorem whose hypotheses `h1`, `h2`, ... are the assumed facts and whose goal is
+the claim, with proof `sorry`. `number` becomes `ℝ`, integers `ℤ`, arrays
+`ℤ → ℝ`, `Number.isInteger(x)` becomes `∃ k : ℤ, x = k`. Replace `sorry` with a
+proof (a person or an agent: see
+[`skills/shakeits/references/lean.md`](skills/shakeits/references/lean.md)),
+then run `lake build`. Obligations Z3 *refuted* are exported too, marked in
+their doc comment: they are false, so fix the code instead. Re-exporting keeps
+files whose statement did not change, so finished proofs survive.
+
+The MCP tool `shakeits_check` takes `lean: true` (and `lean_all: true`) and
+returns the theorems in `structuredContent.lean`.
+
+ShakeITS does not check Lean proofs back yet: the translation is trusted, and a
+clean `lake build` with no `sorry` is your evidence, not ShakeITS's output.
+
 ## How it works
 
 ```
@@ -355,6 +385,8 @@ v0 is a working skeleton, not a sound verifier for real code yet:
    Done: see [Strict mode](#strict-mode).
 4. Strings, objects and immutable records; IEEE 754 numbers.
 5. Lean 4 back end for obligations Z3 can't do, with proofs written by agents.
+   Export is done (see [above](#hard-obligations-lean-4)); checking finished
+   proofs back is not.
 6. Agent Skills and an MCP server so Claude can write and fix proofs, and
    fill in stale `@context` blocks during `shakeits build`.
 7. ~~`npm` package with prebuilt binaries.~~ Done: see [Install](#install).

@@ -236,4 +236,5 @@ function is meant for whole numbers.
 | --- | --- |
 | a message from `shakeits check` | `references/errors.md` |
 | writing and refreshing `@context` | `references/context.md` |
+| a `?` obligation Z3 cannot close: proving it in Lean 4 | `references/lean.md` |
 | design, assumptions and what is not proved | `docs/DESIGN.md` in the ShakeITS repo |

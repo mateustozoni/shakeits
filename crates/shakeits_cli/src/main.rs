@@ -34,6 +34,9 @@ OPTIONS (check):
     --z3 <PATH>          solver binary (default: $SHAKEITS_Z3 or `z3` on PATH)
     --timeout <SECONDS>  per-obligation solver timeout (default: 10)
     --emit-smt <DIR>     also write each obligation as an SMT-LIB file into DIR
+    --emit-lean <DIR>    write each obligation Z3 did not prove (refuted ones too, marked)
+                         as a Lean 4 theorem with `sorry` into a Lake project in DIR
+    --lean-all           with --emit-lean, export proved obligations as well
     --json               print one JSON document instead of text (for tools and agents)
     --require-context    fail when a verified function's @context is missing or stale
     --strict             also fail on TypeScript holes: any, `as` casts, non-null `!`,
@@ -173,6 +176,9 @@ fn run_check(args: &[String]) -> ExitCode {
     let mut z3_flag: Option<String> = None;
     let mut timeout = cfg.timeout.unwrap_or(10);
     let mut emit_smt: Option<PathBuf> = None;
+    let mut emit_lean: Option<PathBuf> = None;
+    let mut lean_all = false;
+    let mut lean_names = std::collections::HashSet::new();
     let mut require_context = cfg.require_context.unwrap_or(false);
     let mut strict = cfg.strict.unwrap_or(false);
     let mut json = false;
@@ -183,6 +189,8 @@ fn run_check(args: &[String]) -> ExitCode {
             "--z3" => z3_flag = it.next().cloned().or(z3_flag),
             "--timeout" => timeout = it.next().and_then(|t| t.parse().ok()).unwrap_or(timeout),
             "--emit-smt" => emit_smt = it.next().map(PathBuf::from),
+            "--emit-lean" => emit_lean = it.next().map(PathBuf::from),
+            "--lean-all" => lean_all = true,
             "--require-context" => require_context = true,
             "--strict" => strict = true,
             "--json" => json = true,
@@ -273,6 +281,9 @@ fn run_check(args: &[String]) -> ExitCode {
                 let verdict = check(ob, &z3, timeout);
                 jfn.obligations
                     .push((ob.line as u64, ob.what.clone(), verdict.clone()));
+                if let Some(dir) = &emit_lean {
+                    export_lean(dir, &mut lean_names, &f.name, n, ob, &verdict, lean_all);
+                }
                 match verdict {
                     Verdict::Proved => proved += 1,
                     Verdict::Refuted(model) => {
@@ -363,5 +374,47 @@ fn run_check(args: &[String]) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// Write one obligation as a Lean theorem, unless Z3 proved it and `all` is off.
+fn export_lean(
+    dir: &std::path::Path,
+    used: &mut std::collections::HashSet<String>,
+    function: &str,
+    n: usize,
+    ob: &shakeits_verify::Obligation,
+    verdict: &Verdict,
+    all: bool,
+) {
+    let note = match verdict {
+        Verdict::Proved if all => {
+            "Z3 proved this obligation; exported for completeness.".to_string()
+        }
+        Verdict::Proved => return,
+        Verdict::Refuted(model) => {
+            let cex: Vec<String> = model.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+            format!(
+                "REFUTED: Z3 found a counterexample ({}), so this statement is false and has no proof. Fix the code or its contract.",
+                cex.join(", ")
+            )
+        }
+        Verdict::Unknown(why) => format!("Z3 could not decide this obligation: {why}."),
+    };
+    let mut name = shakeits_verify::theorem_name(function, n + 1);
+    let mut k = 2;
+    while !used.insert(name.clone()) {
+        name = format!("{}_{k}", shakeits_verify::theorem_name(function, n + 1));
+        k += 1;
+    }
+    let result = shakeits_verify::to_lean(ob, &name, &note)
+        .map_err(|e| e.to_string())
+        .and_then(|text| {
+            shakeits_verify::write_theorem(dir, &name, &text)
+                .and_then(|_| shakeits_verify::write_project(dir))
+                .map_err(|e| e.to_string())
+        });
+    if let Err(e) = result {
+        eprintln!("warning: --emit-lean: {function} obligation {}: {e}", n + 1);
     }
 }

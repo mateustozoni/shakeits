@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use shakeits_syntax::ir::{ContextStatus, FunctionDoc};
 use shakeits_syntax::prompts::context_prompt;
 use shakeits_syntax::{Lang, build, parse_module_as, stamp_contexts};
-use shakeits_verify::{Verdict, check, plan};
+use shakeits_verify::{Verdict, check, plan, theorem_name, to_lean};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -99,11 +99,17 @@ fn tool_list() -> Value {
         "timeout": {"type": "integer", "minimum": 1, "description": "Per-obligation solver timeout in seconds (default 10)."},
         "strict": {"type": "boolean", "description": "Also report TypeScript holes (any, `as` casts, non-null `!` other than `xs[i]!`, @ts-ignore, eval, declare) as failures. Default false."}
     });
+    let lean = json!({
+        "lean": {"type": "boolean", "description": "Also return each obligation Z3 did not prove (refuted ones too, marked) as a Lean 4 theorem with `sorry`, in `structuredContent.lean` and appended to the text."},
+        "lean_all": {"type": "boolean", "description": "With `lean`, include proved obligations as well."}
+    });
+    let mut check_props = solver.as_object().cloned().unwrap_or_default();
+    check_props.extend(lean.as_object().cloned().unwrap_or_default());
     json!([
         {
             "name": "shakeits_check",
             "description": "Prove each function with a contract meets its @requires/@ensures (plus bounds, division and assert checks) using Z3. Returns each obligation's verdict, line, description and counterexample, plus @context staleness. With `strict`, also returns the TypeScript holes found in the file.",
-            "inputSchema": input(solver, true)
+            "inputSchema": input(Value::Object(check_props), true)
         },
         {
             "name": "shakeits_build",
@@ -276,6 +282,13 @@ fn tool_check(args: &Value) -> ToolResult {
     );
     let timeout = args.get("timeout").and_then(Value::as_u64).unwrap_or(10) as u32;
     let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(false);
+    let want_lean = args.get("lean").and_then(Value::as_bool).unwrap_or(false);
+    let lean_all = args
+        .get("lean_all")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut lean_out: Vec<Value> = Vec::new();
+    let mut lean_text = String::new();
     let module = parse_module_as(&i.src, i.lang);
     let file = &i.label;
     let (mut proved, mut failed, mut unknown, mut skipped) = (0u32, 0u32, 0u32, 0u32);
@@ -323,8 +336,28 @@ fn tool_check(args: &Value) -> ToolResult {
         let mut ok = true;
         let mut details = String::new();
         let mut obs = Vec::new();
-        for ob in &obligations {
-            let (verdict, cex, reason) = match check(ob, &z3, timeout) {
+        for (n, ob) in obligations.iter().enumerate() {
+            let result = check(ob, &z3, timeout);
+            if want_lean && (lean_all || result != Verdict::Proved) {
+                let name = theorem_name(&f.name, n + 1);
+                let note = match &result {
+                    Verdict::Proved => "Z3 proved this obligation; exported for completeness.".to_string(),
+                    Verdict::Refuted(_) => "REFUTED: Z3 found a counterexample, so this statement is false and has no proof. Fix the code or its contract.".to_string(),
+                    Verdict::Unknown(why) => format!("Z3 could not decide this obligation: {why}."),
+                };
+                match to_lean(ob, &name, &note) {
+                    Ok(t) => {
+                        lean_text.push_str(&format!("\n\n-- Obligations/{name}.lean\n{t}"));
+                        lean_out.push(
+                            json!({"name": name, "function": f.name, "line": ob.line, "text": t}),
+                        );
+                    }
+                    Err(e) => {
+                        lean_text.push_str(&format!("\n\n-- {name}: not exportable to Lean: {e}"))
+                    }
+                }
+            }
+            let (verdict, cex, reason) = match result {
                 Verdict::Proved => {
                     proved += 1;
                     ("proved", Value::Null, Value::Null)
@@ -387,7 +420,8 @@ fn tool_check(args: &Value) -> ToolResult {
     text.push_str(&format!(
         "\n\n{proved} proved, {failed} failed, {unknown} unknown, {skipped} functions skipped"
     ));
-    let structured = json!({
+    text.push_str(&lean_text);
+    let mut structured = json!({
         "file": file,
         "ok": failed == 0 && unknown == 0,
         "summary": {"proved": proved, "failed": failed, "unknown": unknown, "skipped": skipped},
@@ -396,6 +430,9 @@ fn tool_check(args: &Value) -> ToolResult {
         "functions": functions,
         "contexts_needing_work": stale
     });
+    if want_lean {
+        structured["lean"] = Value::Array(lean_out);
+    }
     Ok((text, Some(structured)))
 }
 
@@ -529,6 +566,39 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("counterexample")
+        );
+    }
+
+    #[test]
+    fn check_returns_lean_for_unproved_only() {
+        if !z3_available() {
+            eprintln!("z3 not found: skipping");
+            return;
+        }
+        let src = "@ensures result > x\nfunction f(x: number): number {\n  return x;\n}\n";
+        let call = |extra: Value| {
+            let mut a = json!({"source": src, "lang": "sts"});
+            for (k, v) in extra.as_object().unwrap() {
+                a[k] = v.clone();
+            }
+            rpc(
+                "tools/call",
+                json!({"name": "shakeits_check", "arguments": a}),
+            )["result"]
+                .clone()
+        };
+        let r = call(json!({}));
+        assert!(r["structuredContent"]["lean"].is_null());
+        let r = call(json!({"lean": true}));
+        let lean = r["structuredContent"]["lean"].as_array().unwrap();
+        assert_eq!(lean.len(), 1);
+        let t = lean[0]["text"].as_str().unwrap();
+        assert!(t.contains("theorem f_1") && t.contains("REFUTED") && t.contains("sorry"));
+        assert!(
+            r["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("import Mathlib")
         );
     }
 

@@ -1,0 +1,669 @@
+//! Export obligations as Lean 4 theorems.
+//!
+//! An [`Obligation`] is an SMT-LIB script. When Z3 cannot close it, the same
+//! statement can be proved in Lean 4 (with Mathlib, for `ℝ`). This module reads
+//! the small SMT-LIB fragment that [`crate::plan`] emits and prints it as a
+//! theorem whose body is `sorry`: hypotheses are the `assert`ed facts, the goal
+//! is the negated final assert.
+//!
+//! The translation is part of the trusted base: ShakeITS does not check a
+//! finished Lean proof back against the obligation.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use crate::Obligation;
+
+/// A parsed s-expression.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sexp {
+    Atom(String),
+    List(Vec<Sexp>),
+}
+
+/// Parse every top-level s-expression in `src`. `;` starts a line comment.
+pub fn parse_sexps(src: &str) -> Result<Vec<Sexp>, String> {
+    let mut tokens = Vec::new();
+    let mut chars = src.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        match c {
+            ';' => {
+                while let Some(&c) = chars.peek() {
+                    if c == '\n' {
+                        break;
+                    }
+                    chars.next();
+                }
+            }
+            '(' | ')' => {
+                tokens.push(c.to_string());
+                chars.next();
+            }
+            c if c.is_whitespace() => {
+                chars.next();
+            }
+            '|' => {
+                // Quoted symbol: keep the bars off, the name is what matters.
+                chars.next();
+                let mut s = String::new();
+                loop {
+                    match chars.next() {
+                        Some('|') => break,
+                        Some(c) => s.push(c),
+                        None => return Err("unterminated |symbol|".into()),
+                    }
+                }
+                tokens.push(s);
+            }
+            _ => {
+                let mut s = String::new();
+                while let Some(&c) = chars.peek() {
+                    if c.is_whitespace() || c == '(' || c == ')' {
+                        break;
+                    }
+                    s.push(c);
+                    chars.next();
+                }
+                tokens.push(s);
+            }
+        }
+    }
+    let mut stack: Vec<Vec<Sexp>> = vec![Vec::new()];
+    for t in tokens {
+        match t.as_str() {
+            "(" => stack.push(Vec::new()),
+            ")" => {
+                let done = stack.pop().ok_or("unbalanced `)`")?;
+                stack
+                    .last_mut()
+                    .ok_or("unbalanced `)`")?
+                    .push(Sexp::List(done));
+            }
+            _ => stack
+                .last_mut()
+                .expect("stack non-empty")
+                .push(Sexp::Atom(t)),
+        }
+    }
+    if stack.len() != 1 {
+        return Err("unbalanced `(`".into());
+    }
+    Ok(stack.pop().expect("one frame"))
+}
+
+const KEYWORDS: &[&str] = &[
+    "fun",
+    "at",
+    "by",
+    "do",
+    "end",
+    "from",
+    "have",
+    "if",
+    "in",
+    "let",
+    "match",
+    "open",
+    "show",
+    "then",
+    "else",
+    "theorem",
+    "variable",
+    "with",
+    "where",
+    "import",
+    "namespace",
+    "section",
+    "instance",
+    "def",
+    "example",
+    "forall",
+    "exists",
+    "sorry",
+    "true",
+    "false",
+    "Type",
+    "Prop",
+    "Sort",
+    "using",
+    "this",
+    "mut",
+    "return",
+    "for",
+    "universe",
+    "class",
+    "structure",
+    "set_option",
+];
+
+/// Make `s` a valid Lean identifier (ASCII letters, digits, `_`).
+pub fn ident(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert_str(0, "x_");
+    }
+    if KEYWORDS.contains(&out.as_str()) {
+        out.push('_');
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sort {
+    Real,
+    Int,
+    Bool,
+    Array,
+}
+
+fn sort_of(s: &Sexp) -> Result<Sort, String> {
+    match s {
+        Sexp::Atom(a) if a == "Real" => Ok(Sort::Real),
+        Sexp::Atom(a) if a == "Int" => Ok(Sort::Int),
+        Sexp::Atom(a) if a == "Bool" => Ok(Sort::Bool),
+        Sexp::List(l)
+            if matches!(l.as_slice(), [Sexp::Atom(a), Sexp::Atom(i), Sexp::Atom(r)]
+                if a == "Array" && i == "Int" && r == "Real") =>
+        {
+            Ok(Sort::Array)
+        }
+        other => Err(format!("unsupported sort {other:?}")),
+    }
+}
+
+fn lean_sort(s: Sort) -> &'static str {
+    match s {
+        Sort::Real => "ℝ",
+        Sort::Int => "ℤ",
+        Sort::Bool => "Prop",
+        Sort::Array => "ℤ → ℝ",
+    }
+}
+
+/// Does `e` denote a proposition (as opposed to a number)?
+fn is_prop(e: &Sexp, bools: &HashSet<String>) -> bool {
+    match e {
+        Sexp::Atom(a) => a == "true" || a == "false" || bools.contains(a),
+        Sexp::List(l) => match l.first() {
+            Some(Sexp::Atom(h)) => match h.as_str() {
+                "and" | "or" | "not" | "=>" | "<" | "<=" | ">" | ">=" | "=" | "forall"
+                | "exists" | "is_int" | "xor" | "distinct" => true,
+                "ite" => l.get(2).is_some_and(|t| is_prop(t, bools)),
+                _ => false,
+            },
+            _ => false,
+        },
+    }
+}
+
+fn number(a: &str) -> Option<String> {
+    let body = a.strip_suffix(".0").unwrap_or(a);
+    (!body.is_empty() && body.chars().all(|c| c.is_ascii_digit())).then(|| a.to_string())
+}
+
+struct Tr {
+    bools: HashSet<String>,
+}
+
+impl Tr {
+    fn term(&self, e: &Sexp) -> Result<String, String> {
+        match e {
+            Sexp::Atom(a) => {
+                if a == "true" {
+                    Ok("True".into())
+                } else if a == "false" {
+                    Ok("False".into())
+                } else if let Some(n) = number(a) {
+                    Ok(n)
+                } else {
+                    Ok(ident(a))
+                }
+            }
+            Sexp::List(l) => {
+                let Some(Sexp::Atom(head)) = l.first() else {
+                    return Err(format!("unsupported term {e:?}"));
+                };
+                let args = &l[1..];
+                match (head.as_str(), args.len()) {
+                    ("and" | "or", 0) => Ok(if head == "and" { "True" } else { "False" }.into()),
+                    ("and" | "or", _) => {
+                        let sep = if head == "and" { " ∧ " } else { " ∨ " };
+                        Ok(format!("({})", self.terms(args)?.join(sep)))
+                    }
+                    ("not", 1) => Ok(format!("(¬ {})", self.term(&args[0])?)),
+                    ("=>", n) if n >= 2 => Ok(format!("({})", self.terms(args)?.join(" → "))),
+                    ("<" | "<=" | ">" | ">=", n) if n >= 2 => {
+                        let op = match head.as_str() {
+                            "<=" => "≤",
+                            "<" => "<",
+                            ">=" => "≥",
+                            _ => ">",
+                        };
+                        let ts = self.terms(args)?;
+                        let parts: Vec<String> = ts
+                            .windows(2)
+                            .map(|w| format!("{} {op} {}", w[0], w[1]))
+                            .collect();
+                        Ok(format!("({})", parts.join(" ∧ ")))
+                    }
+                    ("=", 2) => {
+                        let op = if is_prop(&args[0], &self.bools) || is_prop(&args[1], &self.bools)
+                        {
+                            "↔"
+                        } else {
+                            "="
+                        };
+                        Ok(format!(
+                            "({} {op} {})",
+                            self.term(&args[0])?,
+                            self.term(&args[1])?
+                        ))
+                    }
+                    ("distinct", 2) => Ok(format!(
+                        "({} ≠ {})",
+                        self.term(&args[0])?,
+                        self.term(&args[1])?
+                    )),
+                    ("ite", 3) => Ok(format!(
+                        "(if {} then {} else {})",
+                        self.term(&args[0])?,
+                        self.term(&args[1])?,
+                        self.term(&args[2])?
+                    )),
+                    ("+" | "*", n) if n >= 1 => Ok(format!(
+                        "({})",
+                        self.terms(args)?.join(&format!(" {head} "))
+                    )),
+                    ("-", 1) => Ok(format!("(-{})", self.term(&args[0])?)),
+                    ("-", n) if n >= 2 => Ok(format!("({})", self.terms(args)?.join(" - "))),
+                    ("/", n) if n >= 2 => Ok(format!("({} : ℝ)", self.terms(args)?.join(" / "))),
+                    ("to_real", 1) => Ok(format!("(({} : ℤ) : ℝ)", self.term(&args[0])?)),
+                    ("to_int", 1) => Ok(format!("⌊{}⌋", self.term(&args[0])?)),
+                    ("is_int", 1) => Ok(format!("(∃ k : ℤ, {} = (k : ℝ))", self.term(&args[0])?)),
+                    ("select", 2) => Ok(format!(
+                        "({} {})",
+                        self.term(&args[0])?,
+                        self.term(&args[1])?
+                    )),
+                    ("forall" | "exists", 2) => {
+                        let Sexp::List(binders) = &args[0] else {
+                            return Err("quantifier without binder list".into());
+                        };
+                        let mut bs = Vec::new();
+                        let mut inner = Tr {
+                            bools: self.bools.clone(),
+                        };
+                        for b in binders {
+                            let Sexp::List(p) = b else {
+                                return Err("malformed binder".into());
+                            };
+                            let [Sexp::Atom(name), sort] = p.as_slice() else {
+                                return Err("malformed binder".into());
+                            };
+                            let s = sort_of(sort)?;
+                            if s == Sort::Bool {
+                                inner.bools.insert(name.clone());
+                            }
+                            bs.push(format!("({} : {})", ident(name), lean_sort(s)));
+                        }
+                        let q = if head == "forall" { "∀" } else { "∃" };
+                        Ok(format!("({q} {}, {})", bs.join(" "), inner.term(&args[1])?))
+                    }
+                    (h, n) => Err(format!("unsupported operator `{h}` with {n} argument(s)")),
+                }
+            }
+        }
+    }
+
+    fn terms(&self, es: &[Sexp]) -> Result<Vec<String>, String> {
+        es.iter().map(|e| self.term(e)).collect()
+    }
+}
+
+/// Render `ob` as a standalone Lean 4 file with one theorem named `theorem`
+/// (use [`theorem_name`]). `note` is extra text for the doc comment, such as
+/// "Z3 refuted this obligation".
+pub fn to_lean(ob: &Obligation, theorem: &str, note: &str) -> Result<String, String> {
+    let cmds = parse_sexps(&ob.script)?;
+    let mut tr = Tr {
+        bools: HashSet::new(),
+    };
+    let mut binders = Vec::new();
+    let mut asserts: Vec<&Sexp> = Vec::new();
+    for c in &cmds {
+        let Sexp::List(l) = c else {
+            return Err("stray atom at top level".into());
+        };
+        match l.as_slice() {
+            [Sexp::Atom(h), Sexp::Atom(name), sort] if h == "declare-const" => {
+                let s = sort_of(sort)?;
+                if s == Sort::Bool {
+                    tr.bools.insert(name.clone());
+                }
+                binders.push(format!("({} : {})", ident(name), lean_sort(s)));
+            }
+            [Sexp::Atom(h), body] if h == "assert" => asserts.push(body),
+            _ => {}
+        }
+    }
+    // The last assert is `(not GOAL)`; without it the goal is `False`.
+    let mut goal = "False".to_string();
+    if let Some(last) = asserts.last()
+        && let Sexp::List(l) = last
+        && let [Sexp::Atom(h), g] = l.as_slice()
+        && h == "not"
+    {
+        goal = tr.term(g)?;
+        asserts.pop();
+    }
+    let mut out = String::new();
+    out.push_str("import Mathlib\n\nopen Classical\n\nset_option linter.unusedVariables false\n\n");
+    out.push_str("/-- ");
+    out.push_str(&format!(
+        "`{}` (line {}): {}.",
+        doc_text(&ob.function),
+        ob.line,
+        doc_text(&ob.what)
+    ));
+    if !note.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&doc_text(note));
+    }
+    out.push_str("\n-/\n");
+    out.push_str(&format!("theorem {theorem}"));
+    for b in &binders {
+        out.push_str(&format!("\n    {b}"));
+    }
+    for (i, a) in asserts.iter().enumerate() {
+        out.push_str(&format!("\n    (h{} : {})", i + 1, tr.term(a)?));
+    }
+    out.push_str(&format!("\n    : {goal} := by\n  sorry\n"));
+    Ok(out)
+}
+
+/// Keep text from closing the doc comment early.
+fn doc_text(s: &str) -> String {
+    s.replace("-/", "- /")
+}
+
+/// Lean theorem (and module) name of obligation number `n` (1-based) of `function`.
+pub fn theorem_name(function: &str, n: usize) -> String {
+    format!("{}_{n}", ident(function))
+}
+
+/// The files that turn a directory of theorems into a Lake project. The
+/// theorems themselves go in `Obligations/<theorem>.lean`.
+pub fn project_files() -> Vec<(&'static str, String)> {
+    vec![
+        ("lean-toolchain", "leanprover/lean4:v4.24.0\n".to_string()),
+        (
+            "lakefile.lean",
+            "import Lake\nopen Lake DSL\n\n\
+             package shakeits_obligations\n\n\
+             require mathlib from git \"https://github.com/leanprover-community/mathlib4\"\n\n\
+             @[default_target]\n\
+             lean_lib Obligations where\n  globs := #[.submodules `Obligations]\n"
+                .to_string(),
+        ),
+        ("README.md", README.to_string()),
+    ]
+}
+
+/// Write `text` as `<dir>/Obligations/<name>.lean`. An existing file whose
+/// statement (everything before `:= by`) is unchanged is kept, so finished
+/// proofs survive a re-export. Returns whether the file was written.
+pub fn write_theorem(dir: &Path, name: &str, text: &str) -> std::io::Result<bool> {
+    let sub = dir.join("Obligations");
+    std::fs::create_dir_all(&sub)?;
+    let path = sub.join(format!("{name}.lean"));
+    let statement = |t: &str| t.split(":= by").next().unwrap_or("").to_string();
+    if let Ok(old) = std::fs::read_to_string(&path)
+        && statement(&old) == statement(text)
+    {
+        return Ok(false);
+    }
+    std::fs::write(path, text)?;
+    Ok(true)
+}
+
+/// Write the Lake project stubs into `dir`, leaving existing files alone.
+pub fn write_project(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for (name, text) in project_files() {
+        let path = dir.join(name);
+        if !path.exists() {
+            std::fs::write(path, text)?;
+        }
+    }
+    Ok(())
+}
+
+const README: &str = "\
+# ShakeITS obligations in Lean 4
+
+Each file in `Obligations/` is one proof obligation that Z3 could not close,
+written as a Lean 4 theorem whose proof is `sorry`. Hypotheses `h1`, `h2`, ...
+are the facts ShakeITS assumes (preconditions, path conditions, loop
+invariants); the goal after `:` is what must follow from them.
+
+## Setup
+
+```sh
+lake update                                    # fetches Mathlib
+cp .lake/packages/mathlib/lean-toolchain .     # use the toolchain Mathlib expects
+lake exe cache get                             # prebuilt Mathlib, saves an hour of compiling
+```
+
+## Filling in the proofs
+
+1. Open a file and replace `sorry` with a proof. Real arithmetic is usually
+   `nlinarith`, `linarith`, `positivity` or `field_simp`; integers `omega`;
+   quantifiers `intro` / `obtain` / `refine ⟨_, _⟩` first.
+2. Check it: `lake env lean Obligations/<name>.lean`, or `lake build`.
+3. Do not edit the statement. A proof of a changed statement proves nothing
+   about your code.
+4. The proofs are done only when no `sorry` remains and `lake build` reports
+   no `declaration uses 'sorry'` warning:
+   `grep -rn sorry Obligations/` must print nothing.
+
+## Refuted obligations
+
+A file marked *refuted* is false: Z3 found a counterexample, so no proof exists.
+Fix the code or its contract, then run `shakeits check --emit-lean` again.
+
+## Trust
+
+ShakeITS does not check Lean proofs back. The translation from SMT-LIB to Lean
+is trusted, and a passing `lake build` is your evidence, not ShakeITS's.
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ob(script: &str) -> Obligation {
+        Obligation {
+            function: "f".into(),
+            what: "postcondition `result >= 0`".into(),
+            line: 7,
+            script: script.into(),
+            watch: Vec::new(),
+        }
+    }
+
+    fn lean(script: &str) -> String {
+        to_lean(&ob(script), "f_1", "").unwrap()
+    }
+
+    /// The `: GOAL` of a one-assert script `(assert (not G))`.
+    fn goal(g: &str) -> String {
+        let out = lean(&format!(
+            "(declare-const x Real)(declare-const n Int)(declare-const b Bool)\
+             (declare-const xs (Array Int Real))(assert (not {g}))(check-sat)"
+        ));
+        let line = out.lines().find(|l| l.starts_with("    : ")).unwrap();
+        line["    : ".len()..line.len() - " := by".len()].to_string()
+    }
+
+    #[test]
+    fn sexp_parser() {
+        let s = parse_sexps("(a (b c) ; comment\n d) e |q r|").unwrap();
+        assert_eq!(
+            s,
+            vec![
+                Sexp::List(vec![
+                    Sexp::Atom("a".into()),
+                    Sexp::List(vec![Sexp::Atom("b".into()), Sexp::Atom("c".into())]),
+                    Sexp::Atom("d".into())
+                ]),
+                Sexp::Atom("e".into()),
+                Sexp::Atom("q r".into())
+            ]
+        );
+        assert!(parse_sexps("(a").is_err());
+        assert!(parse_sexps("a)").is_err());
+        assert!(parse_sexps("|a").is_err());
+        assert_eq!(parse_sexps("").unwrap(), vec![]);
+    }
+
+    #[test]
+    fn identifiers() {
+        assert_eq!(ident("p_xs"), "p_xs");
+        assert_eq!(ident("a$b"), "a_b");
+        assert_eq!(ident("1a"), "x_1a");
+        assert_eq!(ident("fun"), "fun_");
+        assert_eq!(theorem_name("my-fn", 3), "my_fn_3");
+    }
+
+    #[test]
+    fn sorts_and_binders() {
+        let out = lean(
+            "(declare-const x Real)(declare-const n Int)(declare-const b Bool)\
+             (declare-const xs (Array Int Real))(assert (not true))",
+        );
+        assert!(out.contains("(x : ℝ)\n    (n : ℤ)\n    (b : Prop)\n    (xs : ℤ → ℝ)"));
+        assert!(out.contains(": True := by\n  sorry"));
+        assert!(out.starts_with("import Mathlib"));
+    }
+
+    #[test]
+    fn hypotheses_numbered() {
+        let out =
+            lean("(declare-const n Int)(assert (> n 0))(assert (< n 5))(assert (not (= n 3)))");
+        assert!(out.contains("(h1 : (n > 0))"));
+        assert!(out.contains("(h2 : (n < 5))"));
+        assert!(out.contains(": (n = 3) := by"));
+    }
+
+    #[test]
+    fn missing_goal_is_false() {
+        let out = lean("(declare-const n Int)(assert (> n 0))");
+        assert!(out.contains(": False := by"));
+        assert!(out.contains("(h1 : (n > 0))"));
+    }
+
+    #[test]
+    fn connectives_and_comparisons() {
+        assert_eq!(goal("(and (<= 0 n) (< n 3))"), "((0 ≤ n) ∧ (n < 3))");
+        assert_eq!(goal("(or (>= x 1.0) (> x 2.0))"), "((x ≥ 1.0) ∨ (x > 2.0))");
+        assert_eq!(
+            goal("(=> (< x 1.0) (not (= x 0.0)))"),
+            "((x < 1.0) → (¬ (x = 0.0)))"
+        );
+        assert_eq!(goal("(and)"), "True");
+        assert_eq!(goal("(= b (> x 0.0))"), "(b ↔ (x > 0.0))");
+        assert_eq!(goal("(<= 0 n 5)"), "(0 ≤ n ∧ n ≤ 5)");
+    }
+
+    #[test]
+    fn arithmetic() {
+        assert_eq!(goal("(= x (+ x 1.0 2.0))"), "(x = (x + 1.0 + 2.0))");
+        assert_eq!(goal("(= x (* 2.0 x))"), "(x = (2.0 * x))");
+        assert_eq!(goal("(= x (- x))"), "(x = (-x))");
+        assert_eq!(goal("(= x (- x 1.0 2.0))"), "(x = (x - 1.0 - 2.0))");
+        assert_eq!(goal("(= x (/ x 2.0))"), "(x = (x / 2.0 : ℝ))");
+        assert_eq!(goal("(= x (- 1.0))"), "(x = (-1.0))");
+    }
+
+    #[test]
+    fn conversions_and_arrays() {
+        assert_eq!(goal("(= x (to_real n))"), "(x = ((n : ℤ) : ℝ))");
+        assert_eq!(goal("(= n (to_int x))"), "(n = ⌊x⌋)");
+        assert_eq!(goal("(is_int x)"), "(∃ k : ℤ, x = (k : ℝ))");
+        assert_eq!(goal("(<= (select xs n) x)"), "((xs n) ≤ x)");
+        assert_eq!(goal("(<= (select xs (+ n 1)) x)"), "((xs (n + 1)) ≤ x)");
+    }
+
+    #[test]
+    fn quantifiers_and_ite() {
+        assert_eq!(
+            goal("(forall ((k Int)) (=> (and (<= 0 k) (< k n)) (<= (select xs k) x)))"),
+            "(∀ (k : ℤ), (((0 ≤ k) ∧ (k < n)) → ((xs k) ≤ x)))"
+        );
+        assert_eq!(
+            goal("(exists ((k Int) (y Real)) (= (select xs k) y))"),
+            "(∃ (k : ℤ) (y : ℝ), ((xs k) = y))"
+        );
+        assert_eq!(
+            goal("(= x (ite (< x 0.0) (- x) x))"),
+            "(x = (if (x < 0.0) then (-x) else x))"
+        );
+        assert_eq!(
+            goal("(ite b (> x 0.0) (< x 0.0))"),
+            "(if b then (x > 0.0) else (x < 0.0))"
+        );
+    }
+
+    #[test]
+    fn unsupported_is_an_error() {
+        let e = to_lean(
+            &ob("(declare-const x Real)(assert (not (foo x)))"),
+            "f_1",
+            "",
+        )
+        .unwrap_err();
+        assert!(e.contains("foo"));
+        assert!(to_lean(&ob("(declare-const x String)"), "f_1", "").is_err());
+    }
+
+    #[test]
+    fn doc_comment_cannot_be_closed_early() {
+        let mut o = ob("(assert (not true))");
+        o.what = "tricky -/ text".into();
+        let out = to_lean(&o, "f_1", "").unwrap();
+        assert!(out.contains("(line 7): tricky - / text."));
+    }
+
+    #[test]
+    fn rewrite_keeps_finished_proofs() {
+        let dir = std::env::temp_dir().join(format!("shakeits_lean_{}", std::process::id()));
+        let stmt = "theorem t (n : ℤ) : n = n";
+        assert!(write_theorem(&dir, "t", &format!("{stmt} := by\n  sorry\n")).unwrap());
+        let path = dir.join("Obligations/t.lean");
+        std::fs::write(&path, format!("{stmt} := by\n  rfl\n")).unwrap();
+        assert!(!write_theorem(&dir, "t", &format!("{stmt} := by\n  sorry\n")).unwrap());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("rfl"));
+        assert!(write_theorem(&dir, "t", "theorem t : True := by\n  sorry\n").unwrap());
+        write_project(&dir).unwrap();
+        assert!(dir.join("lakefile.lean").is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn project_files_present() {
+        let files = project_files();
+        let names: Vec<&str> = files.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["lean-toolchain", "lakefile.lean", "README.md"]);
+        assert!(files[1].1.contains("require mathlib"));
+        assert!(files[2].1.contains("sorry"));
+    }
+}
