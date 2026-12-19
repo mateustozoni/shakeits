@@ -67,8 +67,10 @@ A contract can also be too weak and still prove. Break the body on purpose
 whenever you change a function, rewrite its context to match. The stamp
 (`#1a2b3c4d`) is a fingerprint of code and contracts; run
 `shakeits context --stamp FILE` only after you reviewed the text against the
-new code. Stamping unreviewed text defeats the check. See
-`references/context.md`.
+new code. Stamping unreviewed text defeats the check. If the project sets
+`[context] command` in `shakeits.toml`, `shakeits context --fill FILE` (add
+`--dry-run` first) writes and stamps the missing or stale ones for you: read
+the diff afterwards. See `references/context.md`.
 
 ## A whole file
 

@@ -6,6 +6,16 @@ use crate::ir::FunctionDoc;
 /// A self-contained prompt an LLM (or a person) can answer with a new
 /// `@context` block for one function.
 pub fn context_prompt(file: &str, lang: Lang, doc: &FunctionDoc) -> String {
+    prompt(file, lang, doc, false)
+}
+
+/// Like [`context_prompt`], but asks for the plain text only, so a program
+/// (`shakeits context --fill`) can place it itself.
+pub fn context_fill_prompt(file: &str, lang: Lang, doc: &FunctionDoc) -> String {
+    prompt(file, lang, doc, true)
+}
+
+fn prompt(file: &str, lang: Lang, doc: &FunctionDoc, plain: bool) -> String {
     let form = match lang {
         Lang::ShakeTs => {
             "ShakeITS syntax, directly above the function (above any @requires/@ensures lines):\n\n@context\n<your text>\n@end"
@@ -33,6 +43,14 @@ pub fn context_prompt(file: &str, lang: Lang, doc: &FunctionDoc) -> String {
     }
     for e in &doc.ensures {
         p.push_str(&format!("@ensures {e}\n"));
+    }
+    if plain {
+        p.push_str(&format!(
+            "```\n{}\n```\n\nAnswer with only the text of the context: plain prose, no @context or @end \
+             lines, no code fences, no markdown headings, no line starting with @.\n",
+            doc.source.trim()
+        ));
+        return p;
     }
     p.push_str(&format!(
         "```\n{}\n```\n\nAnswer with only the block, as {form}\n\n",

@@ -102,10 +102,46 @@ $ shakeits check examples/context.sts
 | `shakeits context FILE...` | Lista o `@context` de cada função como faltando, sem etiqueta, atualizado ou desatualizado; sai com código diferente de zero se algum faltar ou estiver desatualizado |
 | `shakeits context --prompt FILE...` | Imprime um prompt pronto para enviar, por função faltando ou desatualizada (código, contratos e contexto antigo), pedindo a uma LLM que escreva o novo bloco |
 | `shakeits context --stamp FILE...` | Depois que você (ou o agente) revisou o texto, grava a impressão digital atual |
+| `shakeits context --fill FILE...` | Escreve cada contexto faltando ou desatualizado com um comando que você configura e depois grava a etiqueta (veja abaixo) |
 | `shakeits check --require-context` | Faz um contexto faltando, sem etiqueta ou desatualizado reprovar o build, para CI |
 
 `shakeits build` mantém cada contexto como um comentário `/** @context ... */` no
 `.ts` gerado, para que o editor o mostre ao passar o mouse.
+
+### Preenchendo contextos com um modelo
+
+`--fill` não depende de provedor: você indica um comando, o ShakeITS manda o
+prompt de uma função na entrada padrão e lê o texto do novo contexto na saída
+padrão. Serve qualquer CLI assim (`claude -p`, `llm`, `ollama run ...`, um
+script seu).
+
+```toml
+# shakeits.toml
+[context]
+command = "claude -p"   # ou $SHAKEITS_CONTEXT_CMD, ou --command "..."
+timeout = 120           # segundos por função
+```
+
+```console
+$ shakeits context --fill --dry-run src/price.sts   # mostra a diferença, não muda nada
+$ shakeits context --fill src/price.sts             # escreve e grava a etiqueta
+$ shakeits build --fill-context src/price.sts -o price.ts
+```
+
+A linha de comando é dividida em argumentos (aspas e barras invertidas
+funcionam) e executada direto, sem shell. O ShakeITS coloca o texto como bloco
+`@context ... @end` nativo em `.sts`, ou dentro do comentário `/** */` da função
+em `.ts` e `.js`, grava a etiqueta e imprime um resumo com `-`/`+`. Só mexe em
+funções com contexto **faltando ou desatualizado**: os atualizados e os
+escritos à mão sem etiqueta ficam como estão. Ele recusa (e segue para a
+próxima função) quando o comando falha, estoura o tempo, não imprime nada ou
+imprime texto que quebraria o comentário (`*/`, uma linha `@end`, uma linha
+começando com `@`). Revise a diferença como qualquer outra mudança; o `--fill`
+grava a etiqueta no que o modelo escreveu.
+
+Sem comando, `shakeits context --prompt` imprime os prompts para você responder,
+e um agente pode usar as ferramentas MCP `shakeits_context_prompt` e
+`shakeits_stamp`.
 
 ## Strings e objetos
 
@@ -354,8 +390,23 @@ sobrevivem.
 A ferramenta MCP `shakeits_check` aceita `lean: true` (e `lean_all: true`) e
 devolve os teoremas em `structuredContent.lean`.
 
-O ShakeITS ainda não confere as provas Lean de volta: a tradução é confiada, e
-um `lake build` limpo, sem `sorry`, é a sua evidência, não a saída do ShakeITS.
+### Conferindo as provas de volta
+
+```sh
+shakeits lean check lean/ src/mathy.sts          # relatório por obrigação
+shakeits lean check --require-lean --json lean/ src/mathy.sts
+shakeits check --lean-proofs lean/ src/mathy.sts # obrigações provadas no Lean contam como provadas
+```
+
+Passe os mesmos arquivos de onde exportou. Para cada obrigação, o `lean check`
+regera o teorema e exige que `Obligations/<nome>.lean` enuncie exatamente isso,
+rejeita `sorry`, `admit`, `axiom`, `native_decide` e afins e, se houver `lake`
+no `PATH`, roda o Lean no arquivo e confere os axiomas (`propext`,
+`Classical.choice`, `Quot.sound`). Sem `lake` só valem as checagens textuais e
+nada conta como provado. Com `--lean-proofs`, uma obrigação que o Z3 deixou
+`unknown` passa a provada se a prova Lean passar; as refutadas nunca são
+sobrescritas. A ferramenta MCP `shakeits_lean_check` faz o mesmo. A tradução
+SMT para Lean em si continua confiada.
 
 ## Como funciona
 
@@ -402,12 +453,13 @@ A v0 é um esqueleto funcional, não um verificador sólido para código real ai
 3. ~~Strings, objetos e registros imutáveis.~~ Feito: veja
    [Strings e objetos](#strings-e-objetos). Em aberto: números IEEE 754.
 4. Back end em Lean 4 para obrigações que o Z3 não resolve, com provas escritas
-   por agentes. A exportação está pronta (veja [acima](#obrigações-difíceis-lean-4));
-   reconferir as provas prontas ainda não.
+   por agentes. A exportação e a conferência das provas prontas estão feitas
+   (veja [acima](#obrigações-difíceis-lean-4)); em aberto: mais automação de provas.
 5. ~~Agent Skills e um servidor MCP para que o Claude possa escrever e corrigir
    provas.~~ Feito: a skill está em [`skills/shakeits`](skills/shakeits) e o
-   servidor em [`crates/shakeits_mcp`](crates/shakeits_mcp). Em aberto: preencher
-   os blocos `@context` desatualizados durante o `shakeits build`.
+   servidor em [`crates/shakeits_mcp`](crates/shakeits_mcp). Os blocos `@context`
+   desatualizados podem ser preenchidos por um comando configurável: veja
+   [Preenchendo contextos com um modelo](#preenchendo-contextos-com-um-modelo).
 6. ~~Pacote `npm` com binários pré-compilados.~~ Feito: veja [Instalação](#instalação).
 
 Veja [docs/DESIGN.md](docs/DESIGN.md) para o raciocínio e as questões em aberto.

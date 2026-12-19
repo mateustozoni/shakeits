@@ -22,6 +22,10 @@ pub struct Config {
     pub float: Option<bool>,
     /// `[check] typecheck_contracts`: type-check contracts (needs `shakeits-tsc`).
     pub typecheck_contracts: Option<bool>,
+    /// `[context] command`: program that writes `@context` text (see `context --fill`).
+    pub context_command: Option<String>,
+    /// `[context] timeout`: seconds that command may take per function.
+    pub context_timeout: Option<u32>,
 }
 
 pub fn parse(text: &str) -> Result<Config, String> {
@@ -64,6 +68,13 @@ pub fn parse(text: &str) -> Result<Config, String> {
             ("check", "typecheck_contracts") => {
                 cfg.typecheck_contracts =
                     Some(parse_bool(value).ok_or_else(|| at("expected true or false"))?)
+            }
+            ("context", "command") => {
+                cfg.context_command = Some(string(value).ok_or_else(|| at("expected a string"))?)
+            }
+            ("context", "timeout") => {
+                cfg.context_timeout =
+                    Some(value.parse().map_err(|_| at("expected a whole number"))?)
             }
             // Unknown keys are ignored so newer config files still load.
             _ => {}
@@ -177,6 +188,14 @@ timeout = 10
 require_context = false
 # Also fail on TypeScript holes: any, casts, non-null `!`, @ts-ignore, eval, declare.
 strict = false
+
+[context]
+# Program `shakeits context --fill` runs to write @context text: it gets one
+# function's prompt on stdin and prints the text on stdout. Split on spaces,
+# no shell. Also settable with $SHAKEITS_CONTEXT_CMD.
+# command = \"claude -p\"
+# Seconds that command may take per function.
+# timeout = 120
 ";
 
 #[cfg(test)]
@@ -191,6 +210,14 @@ mod tests {
         assert_eq!(c.timeout, Some(10));
         assert_eq!(c.require_context, Some(false));
         assert_eq!(c.strict, Some(false));
+    }
+
+    #[test]
+    fn context_section() {
+        let c = parse("[context]\ncommand = \"claude -p \\\"a b\\\"\"\ntimeout = 30\n").unwrap();
+        assert_eq!(c.context_command.as_deref(), Some("claude -p \"a b\""));
+        assert_eq!(c.context_timeout, Some(30));
+        assert!(parse("[context]\ntimeout = x\n").is_err());
     }
 
     #[test]

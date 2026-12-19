@@ -59,3 +59,13 @@ context does not, the stamp stops matching and the context is stale.
 5. `shakeits check --require-context FILE` must exit 0.
 
 Never edit the stamp by hand and never stamp just to silence a warning.
+
+## Letting the CLI call a model
+
+If `shakeits.toml` has `[context] command = "..."` (or `SHAKEITS_CONTEXT_CMD`
+is set), `shakeits context --fill [--dry-run] FILE` runs that command once per
+missing or stale function (prompt on stdin, text on stdout), writes the block
+in the right place and stamps it. Fresh contexts are never touched. As an
+agent you usually do not need it: you are the model, so use steps 1 to 5 above.
+Use `--fill` for bulk refreshes, then review the diff it prints before
+committing. `shakeits build --fill-context FILE.sts` does the same before building.
