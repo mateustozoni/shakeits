@@ -32,6 +32,8 @@ pub struct FunctionReport {
     /// (line, description, verdict)
     pub obligations: Vec<(u64, String, Verdict)>,
     pub context: Option<&'static str>,
+    /// Indices into `obligations` that Z3 could not decide but a checked Lean proof closed.
+    pub by_lean: Vec<usize>,
 }
 
 impl FileReport {
@@ -55,6 +57,7 @@ impl FunctionReport {
             skipped: None,
             obligations: vec![],
             context: None,
+            by_lean: vec![],
         }
     }
 }
@@ -96,7 +99,13 @@ fn function(f: &FunctionReport) -> Value {
         "line": f.line,
         "status": if f.ok { "ok" } else { "failed" },
         "context": f.context,
-        "obligations": f.obligations.iter().map(|(l, w, v)| obligation(*l, w, v)).collect::<Vec<_>>(),
+        "obligations": f.obligations.iter().enumerate().map(|(i, (l, w, v))| {
+            let mut o = obligation(*l, w, v);
+            if f.by_lean.contains(&i) {
+                o["proved_by"] = json!("lean");
+            }
+            o
+        }).collect::<Vec<_>>(),
     })
 }
 

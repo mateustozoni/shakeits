@@ -149,17 +149,25 @@ lets recursion through, at the price of proving partial correctness only.
   field. Objects with `number[]` fields work in code and contracts, but
   `===` on the arrays is not supported and a called function cannot return
   an array field.
-- **A19. The Lean translation is trusted; Lean proofs are not checked back.**
+- **A19. The Lean translation is trusted; Lean proofs are checked back.**
   `--emit-lean` turns the SMT-LIB script of an obligation into a Lean 4
   theorem (`Real` to `ℝ`, `Int` to `ℤ`, `(Array Int Real)` to `ℤ → ℝ`,
   `to_real` to a cast, `to_int` to `Int.floor`, `is_int` to `∃ k : ℤ`, asserts
   to hypotheses, the negated final assert to the goal). If that translation
-  were wrong, a Lean proof could prove something other than the obligation.
-  ShakeITS also does not run Lean or look for `sorry`: a finished proof counts
-  only as far as the person or agent who ran `lake build` is trusted. Closing
-  this gap (running Lean, rejecting `sorry` and axioms, re-checking the
-  statement against the obligation) is future work. Obligations that mention
-  strings (A16) are not translated yet: `--emit-lean` warns and skips them.
+  were wrong, a Lean proof could prove something other than the obligation;
+  that part stays trusted. `shakeits lean check DIR FILE...` and
+  `shakeits check --lean-proofs DIR` close the rest: the theorem is
+  regenerated and the proof file must state exactly it (text from `theorem
+  NAME` to `:=`, whitespace and comments aside); `sorry`, `admit`, `axiom`,
+  `unsafe`, `native_decide`, `implemented_by` and a few notation/macro
+  commands are rejected by a textual scan (comments ignored, so it guards
+  against mistakes, not adversaries); and, if `lake` is on PATH, Lean runs on
+  the file and `#print axioms` may list only `propext`, `Classical.choice` and
+  `Quot.sound`, which is the actual guarantee. Without `lake`, nothing counts as
+  proved. Obligations that mention strings (A16) are not translated: SMT
+  strings are UTF-16 code units and Lean's `String` is Unicode scalar values,
+  so `length` and indices differ for non-BMP text; `--emit-lean` warns and
+  skips them.
 
 - **A20. Opt-in IEEE 754 mode (`--float`, `[check] float`, MCP `float`).** It
   is one switch per run, not a per-function tag, so a file is never half in one
@@ -190,7 +198,7 @@ lets recursion through, at the price of proving partial correctness only.
 ## Open questions
 
 - Lean 4, Z3, or both in layers? Current answer: Z3 first, and obligations it
-  cannot close are exported to Lean 4 (A19); proofs are not yet checked back.
+  cannot close are exported to Lean 4 and the finished proofs are checked back (A19).
 - Compete or collaborate with [LemmaScript](https://github.com/midspiral/LemmaScript)?
 - Fork tsc-rs or tsrs for the front end?
 - Integers: a branded `int` type, or always `Number.isInteger` in contracts?

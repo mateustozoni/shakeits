@@ -176,6 +176,9 @@ fn sort_of(s: &Sexp) -> Result<Sort, String> {
         {
             Ok(Sort::Array)
         }
+        Sexp::Atom(a) if a == "String" => Err(
+            "strings are not translated to Lean: SMT-LIB strings are UTF-16 code units, Lean's `String` is Unicode scalar values, so lengths and indices would not match".into(),
+        ),
         other => Err(format!("unsupported sort {other:?}")),
     }
 }
