@@ -14,6 +14,6 @@
     "shakeits": "bin/shakeits.js",
     "shakeits-mcp": "bin/shakeits-mcp.js"
   },
-  "files": ["bin", "lib", "README.md"],
+  "files": ["bin", "lib", "README.md", "SHA256SUMS"],
   "engines": { "node": ">=16" }
 }

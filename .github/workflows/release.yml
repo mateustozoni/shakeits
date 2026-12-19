@@ -32,23 +32,28 @@ jobs:
         include:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
-            z3: x64-glibc
+            z3: x64-glibc-2.43
+            z3_sha256: fad139a681b8cbf5bb3a26e910238235b4a7a6e4dff592e76dc15321f128740e
             smoke: true
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
-            z3: arm64-glibc
+            z3: arm64-glibc-2.38
+            z3_sha256: ea6cab8160d549d7e558f82f3ab0465ce2abb5d3acb53b2b846c44c02f1b9461
             smoke: true
           - target: x86_64-apple-darwin
             os: macos-latest # Apple silicon runner, cross-compiling
-            z3: x64-osx
+            z3: x64-osx-13.3
+            z3_sha256: 20039fc7c6d9298da5deca1bee8d2f38a5ab820080fbaa9b3df02875f2c286f1
             smoke: false
           - target: aarch64-apple-darwin
             os: macos-latest
-            z3: arm64-osx
+            z3: arm64-osx-13.3
+            z3_sha256: ee0afc8a316653cf3b81a6aeb715d69fe910b761465d2e9f0d8d42de2e6bc44b
             smoke: true
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             z3: x64-win
+            z3_sha256: 973a2821a7df4e4f2df78ca689f8380cad98a7a119f4449f80aa141d6001ee5a
             smoke: true
     defaults:
       run:
@@ -71,23 +76,23 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }} -p shakeits_cli -p shakeits_mcp
+        run: cargo build --locked --release --target ${{ matrix.target }} -p shakeits_cli -p shakeits_mcp
       - name: Download the official Z3 release
         env:
-          GH_TOKEN: ${{ github.token }}
           Z3_FLAVOR: ${{ matrix.z3 }}
-          # Set Z3_TAG (for example z3-4.15.3) to pin a version; default is the latest.
-          Z3_TAG: ""
+          Z3_SHA256: ${{ matrix.z3_sha256 }}
+          Z3_TAG: z3-5.5.0
         run: |
-          if [ -n "$Z3_TAG" ]; then api="repos/Z3Prover/z3/releases/tags/$Z3_TAG"; else api="repos/Z3Prover/z3/releases/latest"; fi
-          url=$(gh api "$api" --jq "[.assets[] | select(.name | test(\"^z3-[0-9.]+-${Z3_FLAVOR}[-.0-9]*\\\\.zip$\"))][0].browser_download_url")
-          if [ -z "$url" ] || [ "$url" = "null" ]; then echo "no Z3 asset for $Z3_FLAVOR"; exit 1; fi
-          echo "Z3: $url"
+          url="https://github.com/Z3Prover/z3/releases/download/$Z3_TAG/$Z3_TAG-$Z3_FLAVOR.zip"
           mkdir -p z3dl
-          curl -fsSL -o z3dl/z3.zip "$url"
+          curl -fsSL --retry 3 -o z3dl/z3.zip "$url"
           python3 - <<'PY'
-          import zipfile
-          zipfile.ZipFile("z3dl/z3.zip").extractall("z3dl/x")
+          import hashlib, os, zipfile
+          with open("z3dl/z3.zip", "rb") as f:
+              if hashlib.sha256(f.read()).hexdigest() != os.environ["Z3_SHA256"]:
+                  raise SystemExit("Z3 archive checksum mismatch")
+          with zipfile.ZipFile("z3dl/z3.zip") as archive:
+              archive.extractall("z3dl/x")
           PY
       - name: Assemble the archive
         id: pack
@@ -104,7 +109,7 @@ jobs:
           cp "$z3root"/libz3.* "$out/" 2>/dev/null || cp "$z3root"/*.dll "$out/" 2>/dev/null || true
           z3lic=$(find z3dl/x -maxdepth 2 -iname 'LICENSE*' | head -1)
           if [ -n "$z3lic" ]; then cp "$z3lic" "$out/LICENSE-z3.txt"; else
-            curl -fsSL -o "$out/LICENSE-z3.txt" https://raw.githubusercontent.com/Z3Prover/z3/master/LICENSE.txt; fi
+            curl -fsSL -o "$out/LICENSE-z3.txt" https://raw.githubusercontent.com/Z3Prover/z3/z3-5.5.0/LICENSE.txt; fi
           cp LICENSE "$out/LICENSE"
           cp README.md "$out/README.md"
           chmod +x "$out/shakeits$ext" "$out/shakeits-mcp$ext" "$out/z3$ext"
@@ -156,9 +161,19 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: shakeits-[ax]*
           merge-multiple: true
       - name: Combine checksums
-        run: cd dist && cat *.sha256 > SHA256SUMS && ls -l
+        run: |
+          cd dist
+          cat *.sha256 > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-checksums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -207,7 +222,7 @@ jobs:
           workspaces: crates/shakeits_tscheck
           key: tsc-${{ matrix.target }}
       - name: Build (release profile with lto and strip)
-        run: cargo build --release --target ${{ matrix.target }} --manifest-path crates/shakeits_tscheck/Cargo.toml
+        run: cargo build --locked --release --target ${{ matrix.target }} --manifest-path crates/shakeits_tscheck/Cargo.toml
       - name: Pack
         id: pack
         run: |
@@ -218,6 +233,13 @@ jobs:
           mkdir -p "dist/$name"
           cp "$bin" "dist/$name/"
           cp third_party/tsc-rs/LICENSE "dist/$name/LICENSE-tsc-rs.txt"
+          {
+            cat third_party/tsc-rs/NOTICE.md
+            for license in third_party/tsc-rs/licenses/*.txt; do
+              printf '\n\n--- %s ---\n\n' "${license##*/}"
+              cat "$license"
+            done
+          } > "dist/$name/NOTICE-tsc-rs.txt"
           cp LICENSE "dist/$name/LICENSE"
           ls -l "dist/$name"
           cd dist
@@ -248,10 +270,12 @@ jobs:
           dir="dist/shakeits-tsc-${{ matrix.target }}"
           f="$RUNNER_TEMP/tsc-smoke.ts"
           printf 'const x: number = "a";\n' > "$f"
-          # A type error must be reported (exit code 2 = diagnostics, not a crash).
-          set +e; "$dir/shakeits-tsc$ext" --noEmit "$f"; code=$?; set -e
-          echo "exit code $code"
-          [ "$code" -lt 70 ]
+          code=0
+          out=$("$dir/shakeits-tsc$ext" --noEmit "$f") || code=$?
+          printf '%s\n' "$out"
+          [[ "$code" == 1 || "$code" == 2 ]]
+          grep -q 'TS2322' <<< "$out"
+          grep -q 'TypeScript-NOTICE.txt' "$dir/NOTICE-tsc-rs.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.pack.outputs.asset }}
@@ -303,14 +327,35 @@ jobs:
           registry-url: https://registry.npmjs.org
       - name: Update npm (Trusted Publishing needs npm 11.15 or newer)
         run: npm install -g npm@latest
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-checksums
+          path: npm/shakeits
+      - name: Validate the packaged launcher against the published Linux archive
+        working-directory: npm/shakeits
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          test "$(node -p "require('./package.json').version")" = "$version"
+          node --test test/*.test.js
+          package=$(npm pack --silent)
+          echo "PACKAGE_FILE=$package" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/launcher"
+          tar -xzf "$package" -C "$RUNNER_TEMP/launcher"
+          cd "$RUNNER_TEMP/launcher/package"
+          node - <<'JS'
+          const { platforms, filename, digestFor } = require('./lib/install');
+          const sums = require('fs').readFileSync('SHA256SUMS', 'utf8');
+          for (const t of Object.values(platforms)) digestFor(sums, filename(t));
+          JS
+          test "$(node bin/shakeits.js --version)" = "shakeits $version"
+          node bin/shakeits.js doctor
       - name: Publish to npm
         working-directory: npm/shakeits
         run: |
           version="${GITHUB_REF_NAME#v}"
-          npm version "$version" --no-git-tag-version --allow-same-version
           name=$(node -p "require('./package.json').name")
           if npm view "$name@$version" version >/dev/null 2>&1; then
             echo "$name@$version is already on npm: nothing to publish"
             exit 0
           fi
-          npm publish --access public
+          npm publish "./$PACKAGE_FILE" --access public
