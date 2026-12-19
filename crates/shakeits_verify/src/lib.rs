@@ -83,7 +83,7 @@ enum Val {
     Bool(String),
     /// An array parameter: `(Array Int Real)` plus its length (sort Int).
     Arr { arr: String, len: String },
-    /// An SMT term of sort String: a sequence of UTF-16 code units (DESIGN A15).
+    /// An SMT term of sort String: a sequence of UTF-16 code units (DESIGN A16).
     Str(String),
     /// An immutable object, flattened: one value per field. There is no SMT
     /// term for the object as a whole.

@@ -121,12 +121,23 @@ bound. The fix is in the code (restore `d > hi ? hi : d`), not in the
 | `number` | a mathematical real (floating point rounding, `NaN` and `Infinity` are ignored) |
 | `boolean` | a boolean |
 | `number[]`, `readonly number[]` | an array; `xs.length`, `xs[i]` |
+| `string` | an SMT string of UTF-16 code units; `s.length`, `s[i]`, `s.charAt(i)`, `startsWith`, `endsWith`, `includes`, `indexOf`, `slice(a, b)`, `+`, `===`, `<` |
+| object type (literal, or `type`/`interface` in the file) | one value per field; `p.x`, `{ x: 1, y: 2 }`, `result.x` |
 | the return value | `result` (only in `@ensures`) |
 | a parameter | its value on entry |
 | `Number.isInteger(x)` | true when `x` is a whole number |
 
 Points that surprise people:
 
+- Strings: `s[i]`/`charAt` need a proven in-bounds integer index; `slice`
+  arguments must be provably integers `>= 0` (negative ones are never
+  modelled); `"a" + 1` and `${n}` for a number are errors. Astral characters
+  count as 2, as in JS.
+- Objects: `===` on objects is rejected (JS compares references); compare
+  fields. Fields cannot be assigned: build a new object. Number fields are
+  reals, so add `Number.isInteger(p.x)` when you need whole numbers. Fields
+  may be `number`, `boolean`, `string`, `number[]` or nested objects, not
+  optional or methods. In `.js` write `@param {{x: number}} p`.
 - `@ensures` mentions parameters by the values the caller passed, even if the
   body reassigns them.
 - `@requires` cannot mention `result`.
@@ -196,16 +207,17 @@ function is meant for whole numbers.
 
 ## TypeScript habits that fail
 
-- Types other than `number`, `boolean`, `number[]`, `readonly number[]`,
-  `void`: strings, objects, classes, generics and unions make the function
-  skipped for now.
+- Types other than `number`, `boolean`, `string`, `number[]`,
+  `readonly number[]`, `void` and immutable objects of those: classes,
+  generics, unions, optional fields and arrays of strings/objects make the
+  function skipped for now.
 - Destructuring, spread, optional chaining calls, `??`, loose `==`.
 - Shadowing a variable (a `let` with the name of a parameter or earlier local).
 - `xs[i]` without a proven integer in-bounds index; `/` without a non-zero
   divisor.
 - Functions that return arrays cannot be called from verified code yet.
 - Methods other than the ones above and calls to functions not in the same file.
-- Mutating arrays.
+- Mutating arrays or object fields; `split`, `replace`, `trim` and other string methods.
 
 ## What to copy
 

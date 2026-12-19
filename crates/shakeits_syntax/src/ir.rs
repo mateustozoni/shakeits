@@ -15,7 +15,7 @@ pub enum Ty {
     /// TS `number[]`, read-only in v0.
     NumberArray,
     /// TS `string`: an SMT string whose characters are UTF-16 code units
-    /// (docs/DESIGN.md A15).
+    /// (docs/DESIGN.md A16).
     String,
     /// An immutable object: its fields in declaration order. Fields are
     /// `number`, `boolean`, `string`, `number[]` or nested objects.
