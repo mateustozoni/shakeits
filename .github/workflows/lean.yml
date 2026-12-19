@@ -25,12 +25,19 @@ jobs:
           "$RUNNER_TEMP/z3/bin/pip" install --quiet z3-solver==5.5.0.0
           cargo build --locked -p shakeits_cli
           target/debug/shakeits check --z3 "$RUNNER_TEMP/z3/bin/z3" --emit-lean proofs --lean-all examples/lean.sts
-      - uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1
-        with:
-          lake-package-directory: proofs
-          auto-config: false
-          use-mathlib-cache: true
-          use-github-cache: false
+      - name: Set up the exported Lake project
+        working-directory: proofs
+        run: |
+          # A fresh export has no lake-manifest.json. Resolve the pinned
+          # dependency here, just as a user would after running --emit-lean.
+          curl -fsSL --retry 3 -o elan.tar.gz https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+          echo '797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  elan.tar.gz' | sha256sum -c -
+          tar -xzf elan.tar.gz
+          ./elan-init -y --default-toolchain none --no-modify-path
+          export PATH="$HOME/.elan/bin:$PATH"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          MATHLIB_NO_CACHE_ON_UPDATE=1 lake update
+          lake exe cache get
       - name: Generate proofs and check them independently
         run: |
           set -eo pipefail
