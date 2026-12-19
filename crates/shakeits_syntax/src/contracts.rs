@@ -27,11 +27,16 @@ use std::collections::HashMap;
 
 use oxc_ast::Comment;
 
+mod native;
+pub use native::strip_native;
+
 /// Contract clauses with the line each starts on.
 pub type Clauses = Vec<(String, u32)>;
 
 #[derive(Clone, Debug, Default)]
 pub struct ContractText {
+    /// First native annotation, including a bare `@verify`, if any.
+    pub native_line: Option<u32>,
     pub requires: Vec<(String, u32)>,
     pub ensures: Vec<(String, u32)>,
     /// `@invariant` clauses, for the loop that follows.
@@ -140,14 +145,17 @@ pub fn parse_tags(comment: &str, first_line: u32) -> ContractText {
     let mut out = ContractText::default();
     // Which tag the current (possibly multi-line) text belongs to.
     let mut current: Option<Open> = None;
+    let mut previous = first_line;
     for (i, raw) in body.lines().enumerate() {
         let line_no = first_line + i as u32;
-        let line = raw.trim().trim_start_matches('*').trim();
+        let trimmed = raw.trim();
+        let line = trimmed.strip_prefix('*').unwrap_or(trimmed).trim();
         if CONTEXT_END.contains(&line) {
             current = None;
             continue;
         }
         if let Some(rest) = line.strip_prefix('@') {
+            previous = line_no;
             let (tag, expr) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             current = match tag {
                 "requires" | "pre" => {
@@ -196,7 +204,9 @@ pub fn parse_tags(comment: &str, first_line: u32) -> ContractText {
                 .and_then(|o| out.clause_list(o))
                 .and_then(|l| l.last_mut());
             if let Some((text, _)) = target {
-                text.push(' ');
+                // Joining lines with spaces changes both `//` and template literals.
+                text.extend(std::iter::repeat_n('\n', (line_no - previous) as usize));
+                previous = line_no;
                 text.push_str(line);
             }
         }
@@ -281,237 +291,13 @@ pub struct Stripped {
     pub built: String,
     /// Contracts keyed by the byte offset of the declaration they precede.
     pub contracts: HashMap<u32, ContractText>,
-}
-
-const TAGS: [&str; 8] = [
-    "requires",
-    "ensures",
-    "pre",
-    "post",
-    "verify",
-    "context",
-    "invariant",
-    "decreases",
-];
-
-/// Find ShakeITS-syntax contract lines (outside comments), blank them out and
-/// attach each block to the next non-blank line.
-///
-/// A clause continues onto the following lines while its brackets are
-/// unbalanced or it ends with a binary operator (`&&`, `||`, `+`, ...).
-///
-/// ASSUMPTION (v0): this is a line-based pre-pass, not a real grammar. A line
-/// inside a multi-line template string that starts with `@requires` would be
-/// taken as a contract. The plan is to move this into the parser (a fork of
-/// tsc-rs or oxc) so contracts become real syntax nodes.
-pub fn strip_native(src: &str) -> Stripped {
-    let mut out = src.as_bytes().to_vec();
-    let mut built = String::with_capacity(src.len());
-    let mut contracts = HashMap::new();
-    let mut in_context = false;
-    let mut pending = ContractText::default();
-    let mut has_pending = false;
-    let mut in_block_comment = false;
-    // Which list a continuing clause belongs to, while it continues.
-    let mut continuing: Option<Open> = None;
-
-    let mut offset = 0usize;
-    for (i, line) in src.split_inclusive('\n').enumerate() {
-        let line_no = i as u32 + 1;
-        let start = offset;
-        offset += line.len();
-        let trimmed = line.trim();
-        let indent = &line[..line.len() - line.trim_start().len()];
-        let newline = &line[line.trim_end_matches(['\n', '\r']).len()..];
-
-        if in_block_comment {
-            if trimmed.contains("*/") {
-                in_block_comment = false;
-            }
-            built.push_str(line);
-            continue;
-        }
-
-        if in_context {
-            blank(&mut out, start, line.len());
-            if CONTEXT_END.contains(&trimmed) {
-                in_context = false;
-                built.push_str(&format!("{indent} */{newline}"));
-            } else {
-                if let Some(c) = pending.context.as_mut() {
-                    c.push_line(trimmed);
-                }
-                built.push_str(&format!("{indent} * {}{newline}", comment_safe(trimmed)));
-            }
-            continue;
-        }
-
-        // A clause never continues into a declaration or another contract tag:
-        // an unbalanced clause is reported instead of swallowing the function.
-        if continuing.is_some()
-            && ([
-                "function ",
-                "class ",
-                "static ",
-                "export ",
-                "async ",
-                "type ",
-                "interface ",
-                "const ",
-                "let ",
-            ]
-            .iter()
-            .any(|k| trimmed.starts_with(k))
-                || trimmed
-                    .strip_prefix('@')
-                    .is_some_and(|r| TAGS.iter().any(|t| r.starts_with(t))))
-        {
-            continuing = None;
-        }
-        if let Some(open) = continuing {
-            let list = pending.clause_list(open).expect("only clauses continue");
-            let (text, _) = list.last_mut().expect("continuing clause exists");
-            text.push(' ');
-            text.push_str(trimmed);
-            if !clause_continues(text) {
-                continuing = None;
-            }
-            blank(&mut out, start, line.len());
-            built.push_str(newline);
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix('@') {
-            let (tag, expr) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-            if TAGS.contains(&tag) {
-                let expr = expr.trim().to_string();
-                match tag {
-                    "verify" => pending.verify = true,
-                    "context" => {
-                        let c = ContextText::start(&expr, line_no);
-                        built.push_str(&format!(
-                            "{indent}/** @context{}{}{newline}",
-                            c.stamp
-                                .as_ref()
-                                .map(|s| format!(" #{s}"))
-                                .unwrap_or_default(),
-                            if c.text.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" {}", comment_safe(&c.text))
-                            },
-                        ));
-                        pending.context = Some(c);
-                        in_context = true;
-                        has_pending = true;
-                        blank(&mut out, start, line.len());
-                        continue;
-                    }
-                    "requires" | "pre" => {
-                        continuing = clause_continues(&expr).then_some(Open::Requires);
-                        pending.requires.push((expr, line_no));
-                    }
-                    "invariant" => {
-                        continuing = clause_continues(&expr).then_some(Open::Invariant);
-                        pending.invariants.push((expr, line_no));
-                    }
-                    "decreases" => {
-                        continuing = clause_continues(&expr).then_some(Open::Decreases);
-                        pending.decreases.push((expr, line_no));
-                    }
-                    _ => {
-                        continuing = clause_continues(&expr).then_some(Open::Ensures);
-                        pending.ensures.push((expr, line_no));
-                    }
-                }
-                has_pending = true;
-                blank(&mut out, start, line.len());
-                built.push_str(newline);
-                continue;
-            }
-        }
-
-        built.push_str(line);
-        if trimmed.is_empty() {
-            continue;
-        }
-        if has_pending {
-            let lead = line.len() - line.trim_start().len();
-            let mut c = std::mem::take(&mut pending);
-            // A context-only block documents; it does not opt in to proofs.
-            c.verify |= !c.requires.is_empty() || !c.ensures.is_empty();
-            contracts.insert((start + lead) as u32, c);
-            has_pending = false;
-        }
-        // Track `/* ... */` that stays open past this line.
-        if let Some(pos) = trimmed.rfind("/*")
-            && !trimmed[pos..].contains("*/")
-        {
-            in_block_comment = true;
-        }
-    }
-
-    // Contracts at the end of the file with nothing after them: keep them so
-    // the parser reports them instead of dropping them.
-    if has_pending {
-        contracts.insert(src.len() as u32, pending);
-    }
-    let source = String::from_utf8(out).expect("only ASCII bytes were replaced");
-    Stripped {
-        source,
-        built,
-        contracts,
-    }
-}
-
-/// Keep `*/` inside context text from closing the generated comment.
-fn comment_safe(text: &str) -> String {
-    text.replace("*/", "*\\/")
-}
-
-/// Replace a line's bytes with spaces, keeping the newline.
-fn blank(out: &mut [u8], start: usize, len: usize) {
-    for b in &mut out[start..start + len] {
-        if *b != b'\n' && *b != b'\r' {
-            *b = b' ';
-        }
-    }
-}
-
-fn clause_continues(text: &str) -> bool {
-    let mut depth = 0i32;
-    // Brackets inside string literals do not count.
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for ch in text.chars() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' | '`' => quote = Some(ch),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth -= 1,
-            _ => {}
-        }
-    }
-    let t = text.trim_end();
-    depth > 0
-        || [
-            "&&", "||", "+", "-", "*", "/", "<", ">", "=", "?", ":", ",", "!",
-        ]
-        .iter()
-        .any(|op| t.ends_with(op))
+    /// Syntax or placement errors in native annotations. Never emit a partial file.
+    pub errors: Vec<crate::ir::LowerError>,
 }
 
 impl ContractText {
     pub fn merge(&mut self, other: ContractText) {
+        self.native_line = self.native_line.or(other.native_line);
         self.requires.extend(other.requires);
         self.ensures.extend(other.ensures);
         self.invariants.extend(other.invariants);
@@ -542,7 +328,7 @@ mod tests {
         let c = &s.contracts[&at];
         assert_eq!(
             c.requires,
-            vec![("index >= 0 && index < xs.length".to_string(), 3)]
+            vec![("index >= 0 &&\n  index < xs.length".to_string(), 3)]
         );
         assert_eq!(c.ensures, vec![("result === xs[index]".to_string(), 5)]);
     }
@@ -567,7 +353,11 @@ mod tests {
         let s = strip_native(src);
         assert_eq!(s.source.lines().count(), src.lines().count());
         assert_eq!(s.built.lines().count(), src.lines().count());
-        assert!(s.built.starts_with("/** @context #abcd1234 Why this exists.\n * Second line, with a *\\/ inside.\n */\n\nfunction f"), "{}", s.built);
+        assert!(s.built.starts_with("/** @context #abcd1234 Why this exists.\n * Second line, with a *\\/ inside.\n */\n"), "{}", s.built);
+        assert_eq!(
+            s.built.lines().nth(3).unwrap(),
+            " ".repeat("@requires x > 0".len())
+        );
         let c = s.contracts.values().next().unwrap();
         assert_eq!(
             c.context,
@@ -599,7 +389,7 @@ mod tests {
         let at = src.find("while").unwrap() as u32;
         assert_eq!(
             s.contracts[&at].invariants,
-            vec![("i <= n && i >= 0".to_string(), 3)]
+            vec![("i <= n &&\n    i >= 0".to_string(), 3)]
         );
         assert!(!s.contracts[&at].verify);
     }
@@ -644,7 +434,7 @@ mod tests {
             "/**\n * Doc text.\n * @requires a > 0 &&\n *   b > 0\n * @ensures result > a\n * @returns ignored\n */",
             10,
         );
-        assert_eq!(c.requires, vec![("a > 0 && b > 0".to_string(), 12)]);
+        assert_eq!(c.requires, vec![("a > 0 &&\nb > 0".to_string(), 12)]);
         assert_eq!(c.ensures, vec![("result > a".to_string(), 14)]);
         assert!(c.verify);
     }

@@ -301,6 +301,8 @@ pub struct Module {
 pub struct FunctionDoc {
     pub name: String,
     pub line: Line,
+    /// First annotation or declaration line, before which to insert context.
+    pub context_insert_line: Line,
     /// The `@context` block, if any.
     pub context: Option<crate::contracts::ContextText>,
     /// Fingerprint of the function's code and contracts (8 hex digits). A

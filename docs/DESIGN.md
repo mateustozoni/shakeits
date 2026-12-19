@@ -13,11 +13,11 @@ runs on V8, Bun or Deno, so the JavaScript engine is trusted.
 
 ## Pipeline
 
-1. **Contracts out.** For `.sts` files, a pre-pass finds `@requires`,
-   `@ensures` and `@verify` lines above declarations, blanks them out (same
-   offsets and line numbers) and remembers which declaration each block
-   belongs to. For `.ts` and `.js`, the same tags are read from the `/** */`
-   comment right above the function.
+1. **Contracts out.** In `.sts`, oxc tokens and expression spans identify
+   annotations and their target functions or loops (A6). The front end
+   blanks only the annotation spans, preserving byte offsets and line
+   numbers. In `.ts` and `.js`, tags come from the `/** */` comment right
+   above the function or from comments immediately above a loop.
 2. **Parse.** The blanked source is parsed with oxc (TS for `.sts`/`.ts`,
    ES module for `.js`). Each contract clause is parsed with oxc's expression
    parser.
@@ -59,9 +59,24 @@ lets recursion through, at the price of proving partial correctness only.
   the front end behind the IR so it can be swapped.
 - **A5. `.sts` is the dialect's file extension**, and `shakeits build`
   emits `.ts` by blanking contract lines (no source maps needed).
-- **A6. The `.sts` pre-pass is line based.** A line that starts with
-  `@requires` inside a multi-line template literal would be misread. This
-  goes away with A4's real parser.
+- **A6. Native annotations use oxc's TypeScript grammar.** A tag begins
+  a line after optional indentation. In a temporary copy we substitute
+  an assignment prefix for the tag, padded to the same byte length. oxc
+  determines whether that offset starts a code token and how far its
+  expression statement extends. This keeps template text, quoted strings,
+  comments and regular expressions intact. The original expression goes to
+  the expression parser with its internal line breaks. The next token must
+  start another annotation or a compatible function, method, class,
+  `while` or `for`. In a class body the temporary assignment parses as
+  a field initializer. Its span identifies the clause before a method or
+  constructor (A29). A bare `@verify` there opts the method in.
+  Free-form `@context` prose requires a complete top-level prefix and an
+  explicit `@end`. The build emits it as a doc comment, preserving line
+  numbers but potentially changing byte offsets in the emitted file.
+  This remains a pre-pass. Spell decorator calls without a space
+  before `(` when their names overlap with contract tags. The CLI and
+  MCP build commands reject syntax and attachment errors before emitting
+  TypeScript. They do not require that the function be in the proof subset.
 - **A7. Types are trusted from annotations** (or JSDoc in `.js`). ShakeITS
   does not run a type checker yet; run `tsc` alongside it.
 - **A8. Z3 as an external process** over SMT-LIB text, not linked as a

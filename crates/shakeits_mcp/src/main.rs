@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 use shakeits_syntax::ir::{ContextStatus, FunctionDoc};
 use shakeits_syntax::prompts::context_prompt;
-use shakeits_syntax::{Lang, build, parse_module_as, stamp_contexts};
+use shakeits_syntax::{Lang, parse_for_context, parse_module_as, stamp_contexts, try_build};
 use shakeits_verify::{ProofChecker, Verdict, check, plan, plan_with, theorem_name, to_lean};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -189,14 +189,15 @@ fn call_tool(name: &str, args: &Value) -> ToolResult {
             if i.lang != Lang::ShakeTs {
                 return Err("shakeits_build takes .sts source (use lang \"sts\")".into());
             }
-            let ts = build(&i.src);
+            let ts = try_build(&i.src).map_err(|e| format!("{}:{e}", i.label))?;
             Ok((ts.clone(), Some(json!({"typescript": ts}))))
         }
         "shakeits_lean_check" => tool_lean_check(args),
         "shakeits_context_status" => tool_context_status(args),
         "shakeits_context_prompt" => {
             let i = load(args)?;
-            let module = parse_module_as(&i.src, i.lang);
+            let module =
+                parse_for_context(&i.src, i.lang).map_err(|e| format!("{}: {e}", i.label))?;
             let text: String = module
                 .docs
                 .iter()
@@ -215,7 +216,8 @@ fn call_tool(name: &str, args: &Value) -> ToolResult {
                 return Err("shakeits_stamp needs `path`".into());
             };
             let i = load(&json!({"path": path}))?;
-            let module = parse_module_as(&i.src, i.lang);
+            let module =
+                parse_for_context(&i.src, i.lang).map_err(|e| format!("{}: {e}", i.label))?;
             let (new_src, stamped) = stamp_contexts(&i.src, &module);
             if !stamped.is_empty() {
                 std::fs::write(path, new_src).map_err(|e| format!("{path}: {e}"))?;
@@ -312,7 +314,7 @@ fn status_json(d: &FunctionDoc) -> Value {
 
 fn tool_context_status(args: &Value) -> ToolResult {
     let i = load(args)?;
-    let module = parse_module_as(&i.src, i.lang);
+    let module = parse_for_context(&i.src, i.lang).map_err(|e| format!("{}: {e}", i.label))?;
     let mut text = i.label.clone();
     let mut fns = Vec::new();
     for d in &module.docs {
@@ -753,5 +755,26 @@ mod tests {
             .unwrap();
         assert!(!ts.contains("@requires"));
         assert_eq!(ts.lines().count(), 2);
+    }
+
+    #[test]
+    fn malformed_annotations_are_tool_errors() {
+        for name in [
+            "shakeits_build",
+            "shakeits_context_status",
+            "shakeits_context_prompt",
+        ] {
+            let r = rpc(
+                "tools/call",
+                json!({"name": name, "arguments": {"source": "@verify\n"}}),
+            );
+            assert_eq!(r["result"]["isError"], true, "{name}: {r}");
+            assert!(
+                r["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not followed by")
+            );
+        }
     }
 }

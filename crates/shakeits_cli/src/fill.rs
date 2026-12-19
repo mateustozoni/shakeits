@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use shakeits_syntax::ir::ContextStatus;
 use shakeits_syntax::prompts::context_fill_prompt;
-use shakeits_syntax::{Lang, clean_context_text, parse_module_as, write_contexts};
+use shakeits_syntax::{Lang, clean_context_text, parse_for_context, write_contexts};
 
 use crate::config::Config;
 
@@ -185,7 +185,7 @@ pub fn fill_file(
     say: &mut dyn FnMut(&str),
 ) -> Result<(String, Report), String> {
     let lang = Lang::from_path(file);
-    let module = parse_module_as(src, lang);
+    let module = parse_for_context(src, lang).map_err(|e| format!("{file}: {e}"))?;
     let mut report = Report::default();
     let mut texts: Vec<(u32, String)> = Vec::new();
     for doc in &module.docs {
@@ -233,6 +233,7 @@ pub fn fill_file(
     }
     report.filled = texts.len() - failed.len();
     if !opts.dry_run && report.filled > 0 {
+        parse_for_context(&new_src, lang).map_err(|e| format!("{file}: {e}"))?;
         std::fs::write(file, &new_src).map_err(|e| format!("{file}: {e}"))?;
     }
     Ok((new_src, report))
