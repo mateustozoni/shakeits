@@ -20,6 +20,7 @@
 pub mod contracts;
 pub mod ir;
 mod lower;
+pub mod prompts;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Declaration, Statement};

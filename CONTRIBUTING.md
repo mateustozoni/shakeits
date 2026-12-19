@@ -21,6 +21,9 @@ When you add a construct to the verifiable subset:
 3. Add an example under `examples/` that proves and one that fails.
 4. If it relies on a new assumption, add it to `docs/DESIGN.md`.
 
+The MCP server (`crates/shakeits_mcp`) wraps the same library calls as the CLI;
+when you add a CLI feature, expose it as a tool there too.
+
 ## License
 
 By contributing you agree that your work is licensed under Apache-2.0, as

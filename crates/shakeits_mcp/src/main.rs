@@ -1,0 +1,524 @@
+//! `shakeits-mcp`: ShakeITS as a Model Context Protocol server.
+//!
+//! Speaks newline-delimited JSON-RPC 2.0 over stdio (protocol version
+//! 2025-06-18). Synchronous: one request is handled at a time.
+
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+use shakeits_syntax::ir::{ContextStatus, FunctionDoc};
+use shakeits_syntax::prompts::context_prompt;
+use shakeits_syntax::{Lang, build, parse_module_as, stamp_contexts};
+use shakeits_verify::{Verdict, check, plan};
+
+const PROTOCOL_VERSION: &str = "2025-06-18";
+
+fn main() {
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(req) => handle(&req),
+            Err(e) => Some(error(Value::Null, -32700, &format!("parse error: {e}"))),
+        };
+        if let Some(r) = reply
+            && writeln!(out, "{r}").and_then(|_| out.flush()).is_err()
+        {
+            break;
+        }
+    }
+}
+
+fn error(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+/// Handle one JSON-RPC message; `None` means no reply (notifications).
+fn handle(req: &Value) -> Option<Value> {
+    let method = req.get("method").and_then(Value::as_str);
+    let Some(id) = req.get("id").cloned() else {
+        return None; // notification (or garbage): never answered
+    };
+    let Some(method) = method else {
+        return Some(error(id, -32600, "invalid request"));
+    };
+    let result = match method {
+        "initialize" => json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "shakeits-mcp", "version": env!("CARGO_PKG_VERSION")},
+            "instructions": "Prove TypeScript/JavaScript functions meet their @requires/@ensures contracts, and keep each function's @context up to date."
+        }),
+        "ping" => json!({}),
+        "tools/list" => json!({"tools": tool_list()}),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or(Value::Null);
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match call_tool(name, &args) {
+                Ok((text, structured)) => {
+                    let mut r =
+                        json!({"content": [{"type": "text", "text": text}], "isError": false});
+                    if let Some(s) = structured {
+                        r["structuredContent"] = s;
+                    }
+                    r
+                }
+                Err(msg) => json!({"content": [{"type": "text", "text": msg}], "isError": true}),
+            }
+        }
+        _ => return Some(error(id, -32601, &format!("method not found: {method}"))),
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+fn tool_list() -> Value {
+    let input = |extra: Value, with_source: bool| {
+        let mut props = json!({
+            "path": {"type": "string", "description": "Path to a .sts, .ts or .js file. The language is picked from the extension."}
+        });
+        if with_source {
+            props["source"] = json!({"type": "string", "description": "Inline source text, used instead of `path`."});
+            props["lang"] = json!({"type": "string", "enum": ["sts", "ts", "js"], "description": "Language of `source` (default: sts)."});
+        }
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            props[k] = v.clone();
+        }
+        json!({"type": "object", "properties": props})
+    };
+    let solver = json!({
+        "z3": {"type": "string", "description": "Path to the z3 binary (default: $SHAKEITS_Z3 or `z3` on PATH)."},
+        "timeout": {"type": "integer", "minimum": 1, "description": "Per-obligation solver timeout in seconds (default 10)."}
+    });
+    json!([
+        {
+            "name": "shakeits_check",
+            "description": "Prove each function with a contract meets its @requires/@ensures (plus bounds, division and assert checks) using Z3. Returns each obligation's verdict, line, description and counterexample, plus @context staleness.",
+            "inputSchema": input(solver, true)
+        },
+        {
+            "name": "shakeits_build",
+            "description": "Turn .sts source into plain TypeScript (contract lines blanked out, line numbers kept).",
+            "inputSchema": input(json!({}), true)
+        },
+        {
+            "name": "shakeits_context_status",
+            "description": "List each function's @context status (missing, unstamped, fresh, stale) and code fingerprint.",
+            "inputSchema": input(json!({}), true)
+        },
+        {
+            "name": "shakeits_context_prompt",
+            "description": "Return a prompt asking an LLM to write or update the @context of every function whose context is missing or stale.",
+            "inputSchema": input(json!({}), true)
+        },
+        {
+            "name": "shakeits_stamp",
+            "description": "Stamp every reviewed @context in the file with the current code fingerprint (rewrites the file). Returns the stamped function names.",
+            "inputSchema": input(json!({}), false)
+        }
+    ])
+}
+
+struct Input {
+    label: String,
+    src: String,
+    lang: Lang,
+}
+
+fn load(args: &Value) -> Result<Input, String> {
+    if let Some(path) = args.get("path").and_then(Value::as_str) {
+        let src = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        return Ok(Input {
+            label: path.to_string(),
+            src,
+            lang: Lang::from_path(path),
+        });
+    }
+    let Some(src) = args.get("source").and_then(Value::as_str) else {
+        return Err("give either `path` or `source` (with `lang`)".into());
+    };
+    let lang = match args.get("lang").and_then(Value::as_str).unwrap_or("sts") {
+        "sts" => Lang::ShakeTs,
+        "ts" => Lang::TypeScript,
+        "js" => Lang::JavaScript,
+        other => return Err(format!("unknown lang `{other}` (use sts, ts or js)")),
+    };
+    let label = match lang {
+        Lang::ShakeTs => "<source>.sts",
+        Lang::TypeScript => "<source>.ts",
+        Lang::JavaScript => "<source>.js",
+    };
+    Ok(Input {
+        label: label.into(),
+        src: src.to_string(),
+        lang,
+    })
+}
+
+type ToolResult = Result<(String, Option<Value>), String>;
+
+fn call_tool(name: &str, args: &Value) -> ToolResult {
+    match name {
+        "shakeits_check" => tool_check(args),
+        "shakeits_build" => {
+            let i = load(args)?;
+            if i.lang != Lang::ShakeTs {
+                return Err("shakeits_build takes .sts source (use lang \"sts\")".into());
+            }
+            let ts = build(&i.src);
+            Ok((ts.clone(), Some(json!({"typescript": ts}))))
+        }
+        "shakeits_context_status" => tool_context_status(args),
+        "shakeits_context_prompt" => {
+            let i = load(args)?;
+            let module = parse_module_as(&i.src, i.lang);
+            let text: String = module
+                .docs
+                .iter()
+                .filter(|d| needs_context(d))
+                .map(|d| context_prompt(&i.label, i.lang, d))
+                .collect();
+            let text = if text.is_empty() {
+                "Every @context is present and not stale: nothing to write.".to_string()
+            } else {
+                text
+            };
+            Ok((text.clone(), Some(json!({"prompt": text}))))
+        }
+        "shakeits_stamp" => {
+            let Some(path) = args.get("path").and_then(Value::as_str) else {
+                return Err("shakeits_stamp needs `path`".into());
+            };
+            let i = load(&json!({"path": path}))?;
+            let module = parse_module_as(&i.src, i.lang);
+            let (new_src, stamped) = stamp_contexts(&i.src, &module);
+            if !stamped.is_empty() {
+                std::fs::write(path, new_src).map_err(|e| format!("{path}: {e}"))?;
+            }
+            let text = if stamped.is_empty() {
+                format!("{path}: nothing to stamp")
+            } else {
+                format!("{path}: stamped {}", stamped.join(", "))
+            };
+            Ok((text, Some(json!({"path": path, "stamped": stamped}))))
+        }
+        other => Err(format!("unknown tool `{other}`")),
+    }
+}
+
+fn needs_context(d: &FunctionDoc) -> bool {
+    matches!(
+        d.context_status(),
+        ContextStatus::Missing | ContextStatus::Stale { .. }
+    )
+}
+
+fn status_json(d: &FunctionDoc) -> Value {
+    let (status, stamp) = match d.context_status() {
+        ContextStatus::Missing => ("missing", None),
+        ContextStatus::Unstamped => ("unstamped", None),
+        ContextStatus::Fresh => ("fresh", None),
+        ContextStatus::Stale { stamp } => ("stale", Some(stamp)),
+    };
+    json!({
+        "name": d.name, "line": d.line, "status": status,
+        "fingerprint": d.fingerprint, "stamp": stamp
+    })
+}
+
+fn tool_context_status(args: &Value) -> ToolResult {
+    let i = load(args)?;
+    let module = parse_module_as(&i.src, i.lang);
+    let mut text = i.label.clone();
+    let mut fns = Vec::new();
+    for d in &module.docs {
+        let j = status_json(d);
+        text.push_str(&format!(
+            "\n  {}:{} {}: {} (#{})",
+            i.label,
+            d.line,
+            d.name,
+            j["status"].as_str().unwrap_or(""),
+            d.fingerprint
+        ));
+        fns.push(j);
+    }
+    Ok((text, Some(json!({"file": i.label, "functions": fns}))))
+}
+
+fn tool_check(args: &Value) -> ToolResult {
+    let i = load(args)?;
+    let z3 = PathBuf::from(
+        args.get("z3")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| std::env::var("SHAKEITS_Z3").ok())
+            .unwrap_or_else(|| "z3".into()),
+    );
+    let timeout = args.get("timeout").and_then(Value::as_u64).unwrap_or(10) as u32;
+    let module = parse_module_as(&i.src, i.lang);
+    let file = &i.label;
+    let (mut proved, mut failed, mut unknown, mut skipped) = (0u32, 0u32, 0u32, 0u32);
+    let mut text = file.clone();
+    let mut errors = Vec::new();
+    for e in &module.errors {
+        text.push_str(&format!("\n  ! {file}:{}: {}", e.line, e.message));
+        errors.push(json!({"line": e.line, "message": e.message}));
+        failed += 1;
+    }
+    let mut functions = Vec::new();
+    for f in plan(&module) {
+        let context = module
+            .docs
+            .iter()
+            .find(|d| d.name == f.name)
+            .map(status_json);
+        let obligations = match f.obligations {
+            Err(e) => {
+                skipped += 1;
+                text.push_str(&format!(
+                    "\n  - {} skipped: {file}:{}: {}",
+                    f.name, e.line, e.message
+                ));
+                functions.push(json!({
+                    "name": f.name, "line": f.line, "status": "skipped",
+                    "reason": e.message, "reason_line": e.line,
+                    "obligations": [], "context": context
+                }));
+                continue;
+            }
+            Ok(o) => o,
+        };
+        let mut ok = true;
+        let mut details = String::new();
+        let mut obs = Vec::new();
+        for ob in &obligations {
+            let (verdict, cex, reason) = match check(ob, &z3, timeout) {
+                Verdict::Proved => {
+                    proved += 1;
+                    ("proved", Value::Null, Value::Null)
+                }
+                Verdict::Refuted(model) => {
+                    ok = false;
+                    failed += 1;
+                    let m: serde_json::Map<String, Value> =
+                        model.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+                    let s: Vec<String> = model.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+                    details.push_str(&format!(
+                        "\n      ✗ {file}:{}: {} — counterexample: {}",
+                        ob.line,
+                        ob.what,
+                        s.join(", ")
+                    ));
+                    ("refuted", Value::Object(m), Value::Null)
+                }
+                Verdict::Unknown(why) => {
+                    ok = false;
+                    unknown += 1;
+                    details.push_str(&format!(
+                        "\n      ? {file}:{}: {} — {why}",
+                        ob.line, ob.what
+                    ));
+                    ("unknown", Value::Null, json!(why))
+                }
+            };
+            obs.push(json!({
+                "line": ob.line, "description": ob.what, "verdict": verdict,
+                "counterexample": cex, "reason": reason
+            }));
+        }
+        text.push_str(&format!(
+            "\n  {} {} ({} obligations){details}",
+            if ok { "✓" } else { "✗" },
+            f.name,
+            obligations.len()
+        ));
+        functions.push(json!({
+            "name": f.name, "line": f.line,
+            "status": if ok { "proved" } else { "failed" },
+            "obligations": obs, "context": context
+        }));
+    }
+    let mut stale = Vec::new();
+    for d in module.docs.iter().filter(|d| needs_context(d)) {
+        let j = status_json(d);
+        if j["status"] == "stale" {
+            text.push_str(&format!(
+                "\n  ⚠ {} {file}:{}: @context is stale (stamped #{}, code is now #{})",
+                d.name,
+                d.line,
+                j["stamp"].as_str().unwrap_or(""),
+                d.fingerprint
+            ));
+        }
+        stale.push(j);
+    }
+    text.push_str(&format!(
+        "\n\n{proved} proved, {failed} failed, {unknown} unknown, {skipped} functions skipped"
+    ));
+    let structured = json!({
+        "file": file,
+        "ok": failed == 0 && unknown == 0,
+        "summary": {"proved": proved, "failed": failed, "unknown": unknown, "skipped": skipped},
+        "errors": errors,
+        "functions": functions,
+        "contexts_needing_work": stale
+    });
+    Ok((text, Some(structured)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rpc(method: &str, params: Value) -> Value {
+        handle(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})).unwrap()
+    }
+
+    fn z3_available() -> bool {
+        std::process::Command::new("z3")
+            .arg("--version")
+            .output()
+            .is_ok()
+    }
+
+    fn check_source(src: &str) -> Value {
+        rpc(
+            "tools/call",
+            json!({"name": "shakeits_check", "arguments": {"source": src, "lang": "sts"}}),
+        )["result"]
+            .clone()
+    }
+
+    #[test]
+    fn initialize_reports_version_and_tools_capability() {
+        let r = rpc("initialize", json!({}));
+        assert_eq!(r["result"]["protocolVersion"], PROTOCOL_VERSION);
+        assert!(r["result"]["capabilities"]["tools"].is_object());
+    }
+
+    #[test]
+    fn notifications_get_no_reply() {
+        assert!(
+            handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none()
+        );
+    }
+
+    #[test]
+    fn ping_and_unknown_method() {
+        assert_eq!(rpc("ping", json!({}))["result"], json!({}));
+        assert_eq!(rpc("nope", json!({}))["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn tools_list_names() {
+        let r = rpc("tools/list", json!({}));
+        let names: Vec<&str> = r["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "shakeits_check",
+                "shakeits_build",
+                "shakeits_context_status",
+                "shakeits_context_prompt",
+                "shakeits_stamp"
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_errors_are_results() {
+        let r = rpc(
+            "tools/call",
+            json!({"name": "shakeits_check", "arguments": {}}),
+        );
+        assert_eq!(r["result"]["isError"], true);
+        let r = rpc("tools/call", json!({"name": "nope", "arguments": {}}));
+        assert_eq!(r["result"]["isError"], true);
+    }
+
+    #[test]
+    fn check_proves_good_source() {
+        if !z3_available() {
+            eprintln!("z3 not found: skipping");
+            return;
+        }
+        let r = check_source(
+            "@requires 0 <= x\n@ensures result >= x\nfunction f(x: number): number {\n  return x + 1;\n}\n",
+        );
+        assert_eq!(r["isError"], false);
+        assert_eq!(r["structuredContent"]["ok"], true);
+        assert_eq!(r["structuredContent"]["functions"][0]["status"], "proved");
+    }
+
+    #[test]
+    fn check_refutes_bad_source() {
+        if !z3_available() {
+            eprintln!("z3 not found: skipping");
+            return;
+        }
+        let r =
+            check_source("@ensures result > x\nfunction f(x: number): number {\n  return x;\n}\n");
+        assert_eq!(r["isError"], false);
+        let s = &r["structuredContent"];
+        assert_eq!(s["ok"], false);
+        assert_eq!(s["functions"][0]["status"], "failed");
+        assert_eq!(s["functions"][0]["obligations"][0]["verdict"], "refuted");
+        assert!(s["functions"][0]["obligations"][0]["counterexample"].is_object());
+        assert!(
+            r["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("counterexample")
+        );
+    }
+
+    #[test]
+    fn context_status_and_prompt() {
+        let src = "function f(x: number): number {\n  return x;\n}\n";
+        let r = rpc(
+            "tools/call",
+            json!({"name": "shakeits_context_status", "arguments": {"source": src}}),
+        );
+        assert_eq!(
+            r["result"]["structuredContent"]["functions"][0]["status"],
+            "missing"
+        );
+        let r = rpc(
+            "tools/call",
+            json!({"name": "shakeits_context_prompt", "arguments": {"source": src}}),
+        );
+        assert!(
+            r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("`f`")
+        );
+    }
+
+    #[test]
+    fn build_blanks_contracts() {
+        let r = rpc(
+            "tools/call",
+            json!({"name": "shakeits_build", "arguments": {"source": "@requires x > 0\nfunction f(x: number): number { return x; }\n"}}),
+        );
+        let ts = r["result"]["structuredContent"]["typescript"]
+            .as_str()
+            .unwrap();
+        assert!(!ts.contains("@requires"));
+        assert_eq!(ts.lines().count(), 2);
+    }
+}

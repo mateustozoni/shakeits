@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/shakeits_syntax", "crates/shakeits_verify", "crates/shakeits_cli"]
+members = ["crates/shakeits_syntax", "crates/shakeits_verify", "crates/shakeits_cli", "crates/shakeits_mcp"]
 
 [workspace.package]
 version = "0.0.1"
@@ -12,6 +12,8 @@ rust-version = "1.88"
 [workspace.dependencies]
 shakeits_syntax = { path = "crates/shakeits_syntax" }
 shakeits_verify = { path = "crates/shakeits_verify" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 oxc_allocator = "=0.158.0"
 oxc_ast = "=0.158.0"
 oxc_parser = "=0.158.0"

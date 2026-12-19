@@ -131,6 +131,33 @@ numbers in the `.ts` output match the `.sts` source and no source map is needed.
 Options for `check`: `--z3 <path>` (or `SHAKEITS_Z3`), `--timeout <seconds>`,
 and `--emit-smt <dir>` to keep each proof obligation as an SMT-LIB file.
 
+## Use with Claude Code / MCP clients
+
+`shakeits-mcp` is a Model Context Protocol server (stdio) that lets an agent
+check, build and maintain `@context` without shelling out:
+
+```console
+$ cargo install --path crates/shakeits_mcp
+$ claude mcp add shakeits -- shakeits-mcp
+```
+
+Other MCP clients take the same command in their JSON config:
+
+```json
+{
+  "mcpServers": {
+    "shakeits": { "command": "shakeits-mcp" }
+  }
+}
+```
+
+Tools (each takes `path`, or `source` plus `lang` of `sts`, `ts` or `js`):
+`shakeits_check` (verdict, line, description and counterexample per
+obligation, plus `@context` staleness; optional `z3` and `timeout`),
+`shakeits_build`, `shakeits_context_status`, `shakeits_context_prompt`, and
+`shakeits_stamp` (`path` only; rewrites the file). Z3 must be on `PATH` (or
+set `SHAKEITS_Z3`).
+
 ## How it works
 
 ```
@@ -144,6 +171,7 @@ and `--emit-smt <dir>` to keep each proof obligation as an SMT-LIB file.
 | [`shakeits_syntax`](crates/shakeits_syntax) | Reads contracts (native syntax and doc comments), parses TS/JS with [oxc](https://oxc.rs), lowers the supported subset to the IR |
 | [`shakeits_verify`](crates/shakeits_verify) | Symbolic execution of the IR into proof obligations, and the Z3 runner |
 | [`shakeits_cli`](crates/shakeits_cli) | The `shakeits` command |
+| [`shakeits_mcp`](crates/shakeits_mcp) | The `shakeits-mcp` server: the same checks as [MCP](https://modelcontextprotocol.io) tools |
 
 ## Limits
 
