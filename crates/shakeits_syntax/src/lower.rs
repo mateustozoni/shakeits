@@ -2,12 +2,17 @@
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    self, AssignmentOperator, AssignmentTarget, BindingPattern, Expression, Statement, TSType,
-    TSTypeOperatorOperator,
+    self, AssignmentOperator, AssignmentTarget, BindingPattern, Expression, ForStatementInit,
+    SimpleAssignmentTarget, Statement, TSType, TSTypeOperatorOperator,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
-use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
+use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator, UpdateOperator};
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use oxc_ast::Comment;
 
 use crate::LineIndex;
 use crate::contracts::ContractText;
@@ -26,6 +31,7 @@ pub(crate) fn lower_function(
     f: &ast::Function<'_>,
     contract: &ContractText,
     lines: &LineIndex,
+    loops: &LoopCtx<'_>,
 ) -> R<Function> {
     let line = lines.line(f.span.start);
     let name = match &f.id {
@@ -101,6 +107,7 @@ pub(crate) fn lower_function(
         Some(b) => Lower {
             lines,
             in_ensures: false,
+            loops: Some(loops),
         }
         .stmts(&b.statements),
         None => err(line, "function has no body"),
@@ -173,6 +180,7 @@ fn lower_contract_expr(text: &str, line: Line, in_ensures: bool) -> R<Expr> {
     let mut e = Lower {
         lines: &lines,
         in_ensures,
+        loops: None,
     }
     .expr(&expr)?;
     set_line(&mut e, line);
@@ -194,15 +202,29 @@ fn set_line(e: &mut Expr, line: Line) {
             set_line(c, line);
         }
         ExprKind::Call(_, args) => args.iter_mut().for_each(|a| set_line(a, line)),
+        ExprKind::Quant { lo, hi, body, .. } => {
+            set_line(lo, line);
+            set_line(hi, line);
+            set_line(body, line);
+        }
     }
 }
 
-struct Lower<'l> {
+struct Lower<'l, 'c> {
     lines: &'l LineIndex,
     in_ensures: bool,
+    loops: Option<&'l LoopCtx<'c>>,
 }
 
-impl Lower<'_> {
+/// What the lowering of loop statements needs to find their `@invariant`s.
+pub(crate) struct LoopCtx<'l> {
+    /// `.sts` contract blocks by the offset of the statement they precede.
+    pub native: RefCell<&'l mut HashMap<u32, ContractText>>,
+    pub comments: &'l [Comment],
+    pub source: &'l str,
+}
+
+impl Lower<'_, '_> {
     fn line(&self, node: &impl GetSpan) -> Line {
         self.lines.line(node.span().start)
     }
@@ -227,25 +249,7 @@ impl Lower<'_> {
         match s {
             Statement::BlockStatement(b) => out.extend(self.stmts(&b.body)?),
             Statement::EmptyStatement(_) => {}
-            Statement::VariableDeclaration(v) => {
-                for d in &v.declarations {
-                    let name = match &d.id {
-                        BindingPattern::BindingIdentifier(b) => b.name.to_string(),
-                        _ => return err(line, "destructuring is not supported yet"),
-                    };
-                    let Some(init) = &d.init else {
-                        return err(
-                            line,
-                            format!("`{name}` must be initialised where it is declared"),
-                        );
-                    };
-                    out.push(Stmt::Let {
-                        name,
-                        init: self.expr(init)?,
-                        line,
-                    });
-                }
-            }
+            Statement::VariableDeclaration(v) => self.var_decl(v, line, out)?,
             Statement::ReturnStatement(r) => {
                 let value = r.argument.as_ref().map(|e| self.expr(e)).transpose()?;
                 out.push(Stmt::Return { value, line });
@@ -259,52 +263,217 @@ impl Lower<'_> {
                 },
                 line,
             }),
-            Statement::ExpressionStatement(e) => match &e.expression {
-                Expression::AssignmentExpression(a) if a.operator == AssignmentOperator::Assign => {
-                    let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left else {
-                        return err(
-                            line,
-                            "only assignment to local variables is supported (no mutation of arrays or objects yet)",
-                        );
-                    };
-                    out.push(Stmt::Assign {
-                        name: id.name.to_string(),
-                        value: self.expr(&a.right)?,
-                        line,
-                    });
+            Statement::ExpressionStatement(e) => self.expr_stmt(&e.expression, line, out)?,
+            Statement::WhileStatement(w) => {
+                let invariants = self.invariants(w.span.start, line)?;
+                out.push(Stmt::While {
+                    cond: self.expr(&w.test)?,
+                    invariants,
+                    body: self.block(&w.body)?,
+                    line,
+                });
+            }
+            Statement::ForStatement(f) => {
+                let invariants = self.invariants(f.span.start, line)?;
+                match &f.init {
+                    None => {}
+                    Some(ForStatementInit::VariableDeclaration(v)) => {
+                        self.var_decl(v, line, out)?
+                    }
+                    Some(init) => match init.as_expression() {
+                        Some(e) => self.expr_stmt(e, line, out)?,
+                        None => return err(line, "unsupported for-loop initialiser"),
+                    },
                 }
-                Expression::CallExpression(c) if is_member(&c.callee, "console", "assert") => {
-                    let [arg] = c.arguments.as_slice() else {
-                        return err(line, "console.assert takes exactly one argument here");
-                    };
-                    let Some(arg) = arg.as_expression() else {
-                        return err(line, "spread arguments are not supported");
-                    };
-                    out.push(Stmt::Assert {
-                        cond: self.expr(arg)?,
-                        line,
-                    });
+                let Some(test) = &f.test else {
+                    return err(line, "a for loop needs a condition");
+                };
+                let mut body = self.block(&f.body)?;
+                if let Some(u) = &f.update {
+                    self.expr_stmt(u, line, &mut body)?;
                 }
-                _ => {
-                    return err(
-                        line,
-                        "only assignments and console.assert(...) are supported as expression statements",
-                    );
-                }
-            },
-            Statement::WhileStatement(_)
-            | Statement::ForStatement(_)
-            | Statement::DoWhileStatement(_)
+                out.push(Stmt::While {
+                    cond: self.expr(test)?,
+                    invariants,
+                    body,
+                    line,
+                });
+            }
+            Statement::DoWhileStatement(_)
             | Statement::ForOfStatement(_)
             | Statement::ForInStatement(_) => {
                 return err(
                     line,
-                    "loops are not supported yet (they need `@invariant`, see the roadmap)",
+                    "only `while` and `for (init; cond; update)` loops are supported",
                 );
+            }
+            Statement::BreakStatement(_) | Statement::ContinueStatement(_) => {
+                return err(line, "`break` and `continue` are not supported yet");
             }
             _ => return err(line, "statement not supported in v0"),
         }
         Ok(())
+    }
+
+    fn var_decl(&self, v: &ast::VariableDeclaration<'_>, line: Line, out: &mut Vec<Stmt>) -> R<()> {
+        for d in &v.declarations {
+            let name = match &d.id {
+                BindingPattern::BindingIdentifier(b) => b.name.to_string(),
+                _ => return err(line, "destructuring is not supported yet"),
+            };
+            let Some(init) = &d.init else {
+                return err(
+                    line,
+                    format!("`{name}` must be initialised where it is declared"),
+                );
+            };
+            out.push(Stmt::Let {
+                name,
+                init: self.expr(init)?,
+                line,
+            });
+        }
+        Ok(())
+    }
+
+    /// `x = e`, `x += e`, `x++`, `console.assert(e)`.
+    fn expr_stmt(&self, e: &Expression<'_>, line: Line, out: &mut Vec<Stmt>) -> R<()> {
+        let var = |name: &str| Expr {
+            kind: ExprKind::Var(name.to_string()),
+            line,
+        };
+        match e {
+            Expression::AssignmentExpression(a) => {
+                let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left else {
+                    return err(
+                        line,
+                        "only assignment to local variables is supported (no mutation of arrays or objects yet)",
+                    );
+                };
+                let name = id.name.to_string();
+                let rhs = self.expr(&a.right)?;
+                let op = match a.operator {
+                    AssignmentOperator::Assign => None,
+                    AssignmentOperator::Addition => Some(BinOp::Add),
+                    AssignmentOperator::Subtraction => Some(BinOp::Sub),
+                    AssignmentOperator::Multiplication => Some(BinOp::Mul),
+                    AssignmentOperator::Division => Some(BinOp::Div),
+                    _ => return err(line, "this compound assignment is not supported"),
+                };
+                let value = match op {
+                    None => rhs,
+                    Some(op) => Expr {
+                        kind: ExprKind::Binary(op, Box::new(var(&name)), Box::new(rhs)),
+                        line,
+                    },
+                };
+                out.push(Stmt::Assign { name, value, line });
+            }
+            Expression::UpdateExpression(u) => {
+                let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument else {
+                    return err(line, "`++`/`--` only on local variables");
+                };
+                let name = id.name.to_string();
+                let op = match u.operator {
+                    UpdateOperator::Increment => BinOp::Add,
+                    UpdateOperator::Decrement => BinOp::Sub,
+                };
+                let one = Expr {
+                    kind: ExprKind::Num(1.0),
+                    line,
+                };
+                out.push(Stmt::Assign {
+                    value: Expr {
+                        kind: ExprKind::Binary(op, Box::new(var(&name)), Box::new(one)),
+                        line,
+                    },
+                    name,
+                    line,
+                });
+            }
+            Expression::CallExpression(c) if is_member(&c.callee, "console", "assert") => {
+                let [arg] = c.arguments.as_slice() else {
+                    return err(line, "console.assert takes exactly one argument here");
+                };
+                let Some(arg) = arg.as_expression() else {
+                    return err(line, "spread arguments are not supported");
+                };
+                out.push(Stmt::Assert {
+                    cond: self.expr(arg)?,
+                    line,
+                });
+            }
+            _ => {
+                return err(
+                    line,
+                    "only assignments, `++`/`--` and console.assert(...) are supported as expression statements",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The `@invariant` clauses written above the loop starting at `start`.
+    fn invariants(&self, start: u32, line: Line) -> R<Vec<Expr>> {
+        let Some(ctx) = self.loops else {
+            return err(line, "loops are not allowed here");
+        };
+        let mut clauses = ctx
+            .native
+            .borrow_mut()
+            .remove(&start)
+            .map(|c| c.invariants)
+            .unwrap_or_default();
+        clauses.extend(crate::contracts::invariants_before(
+            ctx.source,
+            ctx.comments,
+            start,
+            |o| self.lines.line(o),
+        ));
+        clauses
+            .iter()
+            .map(|(text, l)| lower_contract_expr(text, *l, false))
+            .collect()
+    }
+
+    /// `forall(lo, hi, k => body)` and `exists(lo, hi, k => body)`.
+    fn quantifier(&self, forall: bool, args: &[ast::Argument<'_>], line: Line) -> R<Expr> {
+        let name = if forall { "forall" } else { "exists" };
+        let usage = format!("{name}(lo, hi, k => condition)");
+        let [lo, hi, f] = args else {
+            return err(line, format!("{name} takes three arguments: {usage}"));
+        };
+        let (Some(lo), Some(hi), Some(Expression::ArrowFunctionExpression(f))) =
+            (lo.as_expression(), hi.as_expression(), f.as_expression())
+        else {
+            return err(line, format!("expected {usage}"));
+        };
+        let var = match f.params.items.as_slice() {
+            [p] => match &p.pattern {
+                BindingPattern::BindingIdentifier(b) => b.name.to_string(),
+                _ => return err(line, format!("expected {usage}")),
+            },
+            _ => return err(line, format!("the function in {name} takes one parameter")),
+        };
+        let body = match f.body.as_expression() {
+            Some(e) => self.expr(e)?,
+            None => {
+                return err(
+                    line,
+                    format!("the function in {name} must be `k => expression`"),
+                );
+            }
+        };
+        Ok(Expr {
+            kind: ExprKind::Quant {
+                forall,
+                var,
+                lo: Box::new(self.expr(lo)?),
+                hi: Box::new(self.expr(hi)?),
+                body: Box::new(body),
+            },
+            line,
+        })
     }
 
     fn expr(&self, e: &Expression<'_>) -> R<Expr> {
@@ -392,6 +561,12 @@ impl Lower<'_> {
                 if c.optional {
                     return err(line, "optional calls are not supported");
                 }
+                if let Expression::Identifier(id) = &c.callee
+                    && (id.name == "forall" || id.name == "exists")
+                {
+                    return self.quantifier(id.name == "forall", &c.arguments, line);
+                }
+
                 let mut args = Vec::new();
                 for a in &c.arguments {
                     match a.as_expression() {
@@ -405,6 +580,14 @@ impl Lower<'_> {
                         line,
                     })?;
                     ExprKind::IsInteger(b(a))
+                } else if let Expression::Identifier(id) = &c.callee
+                    && id.name == "implies"
+                {
+                    let [a, b] = <[Expr; 2]>::try_from(args).map_err(|_| LowerError {
+                        message: "implies takes two arguments".into(),
+                        line,
+                    })?;
+                    ExprKind::Binary(BinOp::Implies, Box::new(a), Box::new(b))
                 } else if let Expression::Identifier(id) = &c.callee {
                     ExprKind::Call(id.name.to_string(), args)
                 } else {

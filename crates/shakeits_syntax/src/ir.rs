@@ -37,6 +37,8 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    /// `implies(a, b)`
+    Implies,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +67,15 @@ pub enum ExprKind {
     /// Call to another function in the same module, checked modularly
     /// through the callee's contract.
     Call(String, Vec<Expr>),
+    /// `forall(lo, hi, k => body)` / `exists(lo, hi, k => body)`: `k` ranges
+    /// over the integers with `lo <= k < hi`.
+    Quant {
+        forall: bool,
+        var: String,
+        lo: Box<Expr>,
+        hi: Box<Expr>,
+        body: Box<Expr>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +105,20 @@ pub enum Stmt {
     /// `console.assert(e)`: a proof obligation, not a runtime check.
     Assert {
         cond: Expr,
+        line: Line,
+    },
+    /// `while (cond) body` (a `for` loop is lowered to this too), with the
+    /// `@invariant` clauses written above it.
+    While {
+        cond: Expr,
+        invariants: Vec<Expr>,
+        body: Vec<Stmt>,
+        line: Line,
+    },
+    /// Internal to the verifier: end of one loop iteration, where the
+    /// invariants must hold again. Never produced by the front end.
+    InvariantCheck {
+        invariants: Vec<Expr>,
         line: Line,
     },
 }

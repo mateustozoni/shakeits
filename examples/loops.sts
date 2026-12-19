@@ -1,0 +1,45 @@
+// Loops need an @invariant: what stays true at the top of every iteration.
+// forall(lo, hi, k => ...) and exists(lo, hi, k => ...) range over the
+// integers lo <= k < hi.
+
+@requires xs.length > 0
+@ensures forall(0, xs.length, k => xs[k] <= result)
+@ensures exists(0, xs.length, k => xs[k] === result)
+export function max(xs: readonly number[]): number {
+  let m = xs[0];
+  let i = 1;
+  @invariant Number.isInteger(i) && 1 <= i && i <= xs.length
+  @invariant forall(0, i, k => xs[k] <= m)
+  @invariant exists(0, i, k => xs[k] === m)
+  while (i < xs.length) {
+    if (xs[i] > m) {
+      m = xs[i];
+    }
+    i = i + 1;
+  }
+  return m;
+}
+
+@requires Number.isInteger(n) && n >= 0
+@ensures result === n * (n + 1) / 2
+export function sumTo(n: number): number {
+  let total = 0;
+  @invariant Number.isInteger(i) && 0 <= i && i <= n + 1
+  @invariant total === (i - 1) * i / 2
+  for (let i = 0; i <= n; i++) {
+    total += i;
+  }
+  return total;
+}
+
+@ensures implies(result, forall(0, xs.length, k => xs[k] >= 0))
+export function allNonNegative(xs: readonly number[]): boolean {
+  @invariant Number.isInteger(i) && 0 <= i && i <= xs.length
+  @invariant forall(0, i, k => xs[k] >= 0)
+  for (let i = 0; i < xs.length; i++) {
+    if (xs[i] < 0) {
+      return false;
+    }
+  }
+  return true;
+}
