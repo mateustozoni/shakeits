@@ -237,8 +237,22 @@ pub fn invariants_before(
 /// `{number} x - doc` → ("number", "x - doc")
 fn jsdoc_type(text: &str) -> Option<(String, String)> {
     let rest = text.trim().strip_prefix('{')?;
-    let (ty, after) = rest.split_once('}')?;
-    Some((ty.trim().to_string(), after.trim().to_string()))
+    // The type may itself contain braces: `{{x: number}}`.
+    let mut depth = 0usize;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' if depth == 0 => {
+                return Some((
+                    rest[..i].trim().to_string(),
+                    rest[i + 1..].trim().to_string(),
+                ));
+            }
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Result of [`strip_native`].

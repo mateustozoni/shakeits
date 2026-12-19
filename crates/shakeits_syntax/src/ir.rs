@@ -14,6 +14,12 @@ pub enum Ty {
     Boolean,
     /// TS `number[]`, read-only in v0.
     NumberArray,
+    /// TS `string`: an SMT string whose characters are UTF-16 code units
+    /// (docs/DESIGN.md A15).
+    String,
+    /// An immutable object: its fields in declaration order. Fields are
+    /// `number`, `boolean`, `string`, `number[]` or nested objects.
+    Object(Vec<(String, Ty)>),
     Void,
 }
 
@@ -51,11 +57,20 @@ pub struct Expr {
 pub enum ExprKind {
     Num(f64),
     Bool(bool),
+    /// A string literal as UTF-16 code units (escapes resolved), which is
+    /// how JavaScript sees it.
+    Str(Vec<u16>),
     Var(String),
     /// `result` inside an `@ensures` clause.
     Result,
     /// `xs.length`
     Length(Box<Expr>),
+    /// `p.x` on an object
+    Field(Box<Expr>, String),
+    /// `{ x: e, y: f }`
+    Object(Vec<(String, Expr)>),
+    /// `s.startsWith(t)`, `s.slice(a, b)`, ... : a method call on a string.
+    Method(Box<Expr>, String, Vec<Expr>),
     /// `xs[i]`
     Index(Box<Expr>, Box<Expr>),
     /// `Number.isInteger(e)`
