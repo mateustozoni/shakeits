@@ -22,7 +22,8 @@ numbers in your head: `xs` stands for your array, `f` for your function.
 ## Skips and syntax (the function is not checked)
 
 A skipped function prints `- name skipped: file:line: reason`. A skip proves
-nothing, so rewrite the code into the supported subset or report it.
+nothing and makes the check exit with status 1 (`ok: false`, `summary.skipped`
+in JSON and MCP). Rewrite the code into the supported subset or report it.
 
 | Seen | Cause | Write |
 | --- | --- | --- |

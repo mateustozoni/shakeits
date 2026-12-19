@@ -40,8 +40,9 @@ export function width(r: Range): number {
 @ensures result.name === p.name
 @ensures result.age === p.age + 1
 @ensures result.tags.length === p.tags.length
+@ensures forall(0, p.tags.length, i => result.tags[i] === p.tags[i])
 export function birthday(p: Person): Person {
-  return { name: p.name, age: p.age + 1, tags: p.tags };
+  return { name: p.name, age: p.age + 1, tags: p.tags.slice() };
 }
 
 @ensures result.from.x === s.to.x && result.to.x === s.from.x

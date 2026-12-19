@@ -495,7 +495,7 @@ fn tool_check(args: &Value) -> ToolResult {
     text.push_str(&lean_text);
     let mut structured = json!({
         "file": file,
-        "ok": failed == 0 && unknown == 0,
+        "ok": failed == 0 && unknown == 0 && skipped == 0,
         "summary": {"proved": proved, "failed": failed, "unknown": unknown, "skipped": skipped},
         "errors": errors,
         "strict": strict_findings,
@@ -529,6 +529,17 @@ mod tests {
             json!({"name": "shakeits_check", "arguments": {"source": src, "lang": "sts"}}),
         )["result"]
             .clone()
+    }
+
+    #[test]
+    fn skipped_contract_is_not_a_success() {
+        let src = "@verify\nfunction f(): number { throw 1; }";
+        let r = check_source(src);
+        let report = &r["structuredContent"];
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["functions"][0]["status"], "skipped");
+        assert_eq!(report["summary"]["skipped"], 1);
+        assert_eq!(report["summary"]["failed"], 0);
     }
 
     #[test]

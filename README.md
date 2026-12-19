@@ -35,7 +35,13 @@ get.sts
 3 proved, 0 failed, 0 unknown, 0 functions skipped
 ```
 
-When a proof fails you get a concrete counterexample:
+If ShakeITS cannot verify an opted-in function, it reports `skipped` with
+the reason, continues checking the other functions and exits with status 1.
+The CLI JSON and MCP reports both set `ok` to `false`. A skipped function
+has its own count in `summary.skipped`. Functions without contracts or
+`@verify` remain outside the check.
+
+When Z3 refutes an obligation you get a concrete counterexample:
 
 ```console
 $ shakeits check examples/bugs.sts

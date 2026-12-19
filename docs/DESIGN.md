@@ -24,7 +24,8 @@ runs on V8, Bun or Deno, so the JavaScript engine is trusted.
 3. **Lower.** Supported constructs become the ShakeITS IR
    (`shakeits_syntax::ir`): owned, lifetime-free, about a dozen node kinds.
    An unsupported construct makes that one function "skipped", with a reason;
-   the rest of the file is still checked.
+   the rest of the file is still checked. A skipped opted-in function makes
+   the overall result unsuccessful, even when all generated obligations pass.
 4. **Obligations.** `shakeits_verify` symbolically executes each function:
    `if` forks the path, `const`/`let`/assignment update the environment, every
    `return` must establish every `@ensures`. Side conditions (array bounds,

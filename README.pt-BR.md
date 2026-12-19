@@ -36,7 +36,13 @@ get.sts
 3 proved, 0 failed, 0 unknown, 0 functions skipped
 ```
 
-Quando uma prova falha, você recebe um contraexemplo concreto:
+Se o ShakeITS não conseguir verificar uma função com contrato ou `@verify`,
+ele informa o motivo em `skipped`, continua com as demais funções e retorna
+código de saída 1. Tanto o JSON da CLI quanto o MCP retornam `ok: false`.
+O campo `summary.skipped` conta as funções que ficaram sem verificação.
+As funções sem contrato ou `@verify` continuam fora da análise.
+
+Quando o Z3 refuta uma obrigação, você recebe um contraexemplo concreto:
 
 ```console
 $ shakeits check examples/bugs.sts
