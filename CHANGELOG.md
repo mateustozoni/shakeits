@@ -2,6 +2,20 @@
 
 ShakeITS is a research preview: expect breaking changes between minor versions.
 
+## 0.3.0
+
+- `shakeits lsp`: Language Server with diagnostics, counterexamples,
+  `@context` stamping and "N proved" code lenses; editor snippets and a
+  VS Code client skeleton in `editors/vscode/`.
+- Arrays of `boolean`, `string` and objects; mutation of locally created
+  arrays (`xs[i] = v`, `push`, `pop`) with aliasing rejected (DESIGN A22).
+- `break` / `continue`, `%`, `Math.abs/min/max/floor/ceil/trunc` (DESIGN A23).
+- Termination: `@decreases` on loops, `--require-termination` (DESIGN A24).
+- `shakeits context --fill` and `build --fill-context`: fill stale `@context`
+  blocks with any model command (`[context] command = "claude -p"`).
+- `shakeits-tsc` helper shipped as an optional release asset;
+  `shakeits update --with-tsc`, `SHAKEITS_WITH_TSC=1` in the installers.
+
 ## 0.2.0
 
 - `--float`: opt-in IEEE 754 double mode (`NaN`, `Infinity`, `-0`, rounding),
