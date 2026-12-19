@@ -21,7 +21,9 @@ pub mod contracts;
 pub mod ir;
 mod lower;
 pub mod prompts;
+pub mod sites;
 pub mod strict;
+pub mod typecheck;
 
 use std::cell::RefCell;
 

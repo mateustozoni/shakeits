@@ -1,0 +1,24 @@
+[package]
+name = "shakeits_tscheck"
+description = "Experimental helper: tsc-rs in a small binary, used by `shakeits check --typecheck-contracts`."
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/mateustozoni/shakeits"
+publish = false
+
+# Not a member of the main workspace: it needs the `third_party/tsc-rs`
+# submodule (`git submodule update --init`). It is a workspace of its own so
+# that `cargo build` at the repository root never touches the submodule.
+# See docs/tsc-rs.md.
+[workspace]
+
+[[bin]]
+name = "shakeits-tsc"
+path = "src/main.rs"
+
+[dependencies]
+ts_goport = { path = "../../third_party/tsc-rs/crates/ts_goport", default-features = false }
+
+[profile.release]
+opt-level = 3
