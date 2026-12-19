@@ -1,0 +1,16 @@
+[package]
+name = "shakeits_mcp"
+description = "The `shakeits-mcp` server: ShakeITS as Model Context Protocol tools over stdio."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "shakeits-mcp"
+path = "src/main.rs"
+
+[dependencies]
+shakeits_syntax.workspace = true
+shakeits_verify.workspace = true
+serde_json.workspace = true
