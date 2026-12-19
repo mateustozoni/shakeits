@@ -509,9 +509,14 @@ SMT para Lean em si continua confiada.
 
 A v0 é um esqueleto funcional, não um verificador sólido para código real ainda:
 
-- **`number` é modelado como um real matemático.** Arredondamento de ponto
-  flutuante, `NaN`, `Infinity` e `-0` são ignorados, então uma prova sobre
-  `0.1 + 0.2` pode estar errada. A modelagem IEEE 754 está no roteiro.
+- **Por padrão, `number` é um real matemático.** Use `shakeits check --float`
+  para considerar o arredondamento IEEE 754, `NaN`, `Infinity` e `-0`.
+  Nesse modo, `1 / (0 * -1)` dá `-Infinity` e somar 1 a 2^53 não altera
+  o valor. Para usar inteiros exatos em índices e contadores, o verificador
+  exige que somas e diferenças simbólicas fiquem entre −2^53 e 2^53 e que
+  as atribuições preservem essa representação, inclusive o sinal do zero.
+  Essas condições podem rejeitar programas corretos. A medida de término
+  precisa ser um inteiro finito e diminuir após o arredondamento.
 - Só `number`, `boolean`, `string`, `number[]` / `readonly number[]`, `void` e
   objetos imutáveis desses tipos. Classes só as simples (veja acima), sem herança, genéricos, uniões, campos
   opcionais, arrays de strings ou de objetos, nem igualdade de objetos.
@@ -537,8 +542,8 @@ A v0 é um esqueleto funcional, não um verificador sólido para código real ai
    expressão, com um LSP.
 2. ~~Modo estrito que rejeita `any`, casts e outros buracos nos tipos do TypeScript.~~
    Feito: veja [Modo estrito](#modo-estrito).
-3. ~~Strings, objetos e registros imutáveis.~~ Feito: veja
-   [Strings e objetos](#strings-e-objetos). Em aberto: números IEEE 754.
+3. ~~Strings, objetos, registros imutáveis e números IEEE 754.~~ Veja
+   [Strings e objetos](#strings-e-objetos) e a opção `--float` em [Limites](#limites).
 4. ~~Back end em Lean 4 para obrigações que o Z3 não resolve.~~ A
    [CLI e o MCP](#obrigações-difíceis-lean-4) exportam e conferem provas e
    tentam táticas aritméticas. Casos mais difíceis ainda exigem provas manuais.

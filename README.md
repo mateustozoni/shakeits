@@ -466,13 +466,21 @@ contracts can use `Number.isNaN(x)`, `Number.isFinite(x)`, `NaN`, `Infinity`.
 Counterexamples print as JavaScript would (`NaN`, `-Infinity`, `-0`,
 `1.0000000000000002`). Division by zero is no longer an obligation (it gives
 `Infinity` or `NaN`, which are now in the model). An array index that is a
-float must be proved to be an integer in range, as before; `.length` and
-integer literals stay exact integers. The same file that proves over reals
-often fails here (see `examples/floats.sts`): the usual fix is a contract like
+float must be proved to be an integer in range. A proof over reals often
+fails here (see `examples/floats.sts`). The usual fix is a contract like
 `Number.isFinite(x) && -1e6 <= x && x <= 1e6`. Floating-point solving is
 slower: multiplication-heavy goals can time out (raise `--timeout`). See
 [DESIGN.md, A20](docs/DESIGN.md) for exactly what is and is not modelled.
 `--emit-lean` does not translate float obligations.
+
+In `--float`, `1 / (0 * -1)` is `-Infinity` and
+`(9007199254740992 + 1) - 9007199254740992` is `0`. An increment can
+leave a loop counter unchanged. To keep bounded loops fast, ShakeITS
+uses exact integers for lengths and some counters. In this representation
+it checks that symbolic sums and differences stay within ±2^53 and that
+assignments preserve the representation, including the sign of zero.
+These checks can reject a correct program. Floating-point termination
+measures must be finite integers and decrease after rounding.
 
 ## What gets checked
 
@@ -784,8 +792,8 @@ v0 is a working skeleton, not a sound verifier for real code yet:
   In the default mode floating-point rounding, `NaN`, `Infinity` and `-0` are
   ignored, so a proof about `0.1 + 0.2` can be wrong. Float mode
   ([above](#floating-point-ieee-754)) is slower, models only `Math.abs/min/max/
-  floor/ceil/trunc` and `%` on integer-valued operands, not `**`, `toFixed` or integer-valued overflow past 2^53, and has no Lean
-  export.
+  floor/ceil/trunc` and `%` on exact-integer operands, omits `**` and `toFixed`,
+  and has no Lean export.
 - Only `number`, `boolean`, `string`, arrays of those or of immutable
   objects, `void`, immutable objects, `T | undefined` / `T | null` (and
   optional fields), string/integer literal unions and discriminated unions of
