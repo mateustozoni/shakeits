@@ -143,7 +143,8 @@ pub const STARTER: &str = "\
 
 [z3]
 # Solver binary. Default: $SHAKEITS_Z3, a z3 next to shakeits, then `z3` on PATH.
-path = \"z3\"
+# Setting it skips the z3 bundled next to shakeits.
+# path = \"z3\"
 # Seconds the solver may spend on one obligation.
 timeout = 10
 
@@ -161,7 +162,8 @@ mod tests {
     #[test]
     fn parses_starter_file() {
         let c = parse(STARTER).unwrap();
-        assert_eq!(c.z3_path.as_deref(), Some("z3"));
+        // Left unset so the z3 bundled with the release archives is used.
+        assert_eq!(c.z3_path, None);
         assert_eq!(c.timeout, Some(10));
         assert_eq!(c.require_context, Some(false));
         assert_eq!(c.strict, Some(false));
