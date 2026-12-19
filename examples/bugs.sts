@@ -53,3 +53,16 @@ export function badStore(xs: readonly number[]): number[] {
   ys[ys.length] = 0; // off by one
   return ys;
 }
+
+// Termination: the measure `i` grows, it does not decrease (the invariant is fine).
+@requires Number.isInteger(n) && n >= 0
+@ensures result === n
+export function badDecreases(n: number): number {
+  let i = 0;
+  @invariant Number.isInteger(i) && 0 <= i && i <= n
+  @decreases i
+  while (i < n) {
+    i = i + 1;
+  }
+  return i;
+}

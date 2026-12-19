@@ -1,0 +1,62 @@
+// `%` and Math.abs / min / max / floor / ceil / trunc.
+// `%` follows JavaScript: the sign of the result is the sign of the dividend.
+// In the default mode `%` is only modelled on integers (state
+// Number.isInteger for both operands) and the divisor must be non-zero.
+
+@requires lo <= hi
+@ensures lo <= result && result <= hi
+export function clamp(x: number, lo: number, hi: number): number {
+  return Math.min(Math.max(x, lo), hi);
+}
+
+@ensures result >= 0
+@ensures result === x || result === -x
+export function magnitude(x: number): number {
+  return Math.abs(x);
+}
+
+@requires Number.isInteger(n)
+@ensures result === 0 || result === 1 || result === -1
+export function parity(n: number): number {
+  return n % 2;
+}
+
+@requires Number.isInteger(n) && Number.isInteger(m) && m !== 0
+@ensures Math.abs(result) < Math.abs(m)
+@ensures implies(n >= 0, result >= 0)
+@ensures implies(n < 0, result <= 0)
+export function remainder(n: number, m: number): number {
+  return n % m;
+}
+
+// floor, ceil and trunc return integers (and round toward -inf, +inf, 0).
+@ensures Number.isInteger(result) && result <= x && x < result + 1
+export function down(x: number): number {
+  return Math.floor(x);
+}
+
+@ensures Number.isInteger(result) && x <= result && result < x + 1
+export function up(x: number): number {
+  return Math.ceil(x);
+}
+
+@ensures Number.isInteger(result) && Math.abs(result) <= Math.abs(x)
+export function toward0(x: number): number {
+  return Math.trunc(x);
+}
+
+// Loop with a remainder and a termination measure (Euclid's algorithm).
+@requires Number.isInteger(a) && Number.isInteger(b) && a >= 0 && b >= 0
+@ensures result >= 0
+export function gcd(a: number, b: number): number {
+  let x = a;
+  let y = b;
+  @invariant Number.isInteger(x) && Number.isInteger(y) && x >= 0 && y >= 0
+  @decreases y
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}

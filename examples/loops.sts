@@ -1,6 +1,10 @@
 // Loops need an @invariant: what stays true at the top of every iteration.
 // forall(lo, hi, k => ...) and exists(lo, hi, k => ...) range over the
 // integers lo <= k < hi.
+// An optional @decreases measure proves the loop terminates: it must be an
+// integer, >= 0 while the loop runs, and strictly smaller after every iteration
+// (also after `continue`). `break` leaves with whatever state it had.
+// Loops without @decreases (like `max`) are partial correctness only.
 
 @requires xs.length > 0
 @ensures forall(0, xs.length, k => xs[k] <= result)
@@ -26,6 +30,7 @@ export function sumTo(n: number): number {
   let total = 0;
   @invariant Number.isInteger(i) && 0 <= i && i <= n + 1
   @invariant total === (i - 1) * i / 2
+  @decreases n + 1 - i
   for (let i = 0; i <= n; i++) {
     total += i;
   }
@@ -36,10 +41,46 @@ export function sumTo(n: number): number {
 export function allNonNegative(xs: readonly number[]): boolean {
   @invariant Number.isInteger(i) && 0 <= i && i <= xs.length
   @invariant forall(0, i, k => xs[k] >= 0)
+  @decreases xs.length - i
   for (let i = 0; i < xs.length; i++) {
     if (xs[i] < 0) {
       return false;
     }
   }
   return true;
+}
+
+// `break` exits with the current state, so only `i <= xs.length` is known there,
+// plus the invariant that nothing before `i` is negative.
+@ensures result === -1 || (Number.isInteger(result) && 0 <= result && result < xs.length && xs[result] < 0)
+@ensures implies(result === -1, forall(0, xs.length, k => xs[k] >= 0))
+export function firstNegative(xs: readonly number[]): number {
+  let found = -1;
+  @invariant Number.isInteger(i) && 0 <= i && i <= xs.length
+  @invariant found === -1 || (Number.isInteger(found) && 0 <= found && found < xs.length && xs[found] < 0)
+  @invariant implies(found === -1, forall(0, i, k => xs[k] >= 0))
+  @decreases xs.length - i
+  for (let i = 0; i < xs.length; i++) {
+    if (xs[i] < 0) {
+      found = i;
+      break;
+    }
+  }
+  return found;
+}
+
+// `continue` in a `for` still runs `i++`, and must keep the invariants.
+@requires Number.isInteger(n) && n >= 0
+@ensures result >= 0
+export function sumOfOdds(n: number): number {
+  let total = 0;
+  @invariant Number.isInteger(i) && 0 <= i && i <= n && total >= 0
+  @decreases n - i
+  for (let i = 0; i < n; i++) {
+    if (i % 2 === 0) {
+      continue;
+    }
+    total += i;
+  }
+  return total;
 }

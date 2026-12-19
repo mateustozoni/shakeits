@@ -289,6 +289,13 @@ impl Tr {
                     ("-", 1) => Ok(format!("(-{})", self.term(&args[0])?)),
                     ("-", n) if n >= 2 => Ok(format!("({})", self.terms(args)?.join(" - "))),
                     ("/", n) if n >= 2 => Ok(format!("({} : ℝ)", self.terms(args)?.join(" / "))),
+                    // SMT-LIB `mod` and Lean's `Int.emod` (`%` on ℤ) agree: the
+                    // result is in [0, |b|) for every b ≠ 0.
+                    ("mod", 2) => Ok(format!(
+                        "({} % {})",
+                        self.term(&args[0])?,
+                        self.term(&args[1])?
+                    )),
                     ("to_real", 1) => Ok(format!("(({} : ℤ) : ℝ)", self.term(&args[0])?)),
                     ("to_int", 1) => Ok(format!("⌊{}⌋", self.term(&args[0])?)),
                     ("is_int", 1) => Ok(format!("(∃ k : ℤ, {} = (k : ℝ))", self.term(&args[0])?)),

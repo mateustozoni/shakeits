@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 cargo build --quiet -p shakeits_cli
 bin=target/debug/shakeits
 
-$bin check examples/safe_index.sts examples/abs_clamp.sts examples/safe_index.js examples/loops.sts examples/loops.js examples/strings.sts examples/objects.sts examples/objects.js examples/arrays.sts examples/arrays.js
+$bin check examples/safe_index.sts examples/abs_clamp.sts examples/safe_index.js examples/loops.sts examples/loops.js examples/strings.sts examples/objects.sts examples/objects.js examples/arrays.sts examples/arrays.js examples/math.sts
 
 # Strict mode: every rule must fire on strict.ts, and the file must fail.
 out=$($bin check --strict examples/strict.ts || true)
@@ -19,7 +19,26 @@ $bin check --strict examples/safe_index.sts
 
 out=$($bin check examples/bugs.sts || true)
 echo "$out"
-echo "$out" | grep -q " 7 failed" || { echo "bugs.sts: expected 7 failures"; exit 1; }
+echo "$out" | grep -q " 8 failed" || { echo "bugs.sts: expected 8 failures"; exit 1; }
+
+# Termination: every loop in these has a @decreases; one without fails --require-termination.
+$bin check --require-termination examples/loops.js examples/math.sts
+out=$($bin check examples/loops.sts)
+echo "$out" | grep -q "✓ allNonNegative .*terminates" || { echo "loops.sts: allNonNegative should be reported as terminating"; exit 1; }
+tmp=$(mktemp -d)
+cat > "$tmp/nodec.sts" <<'EOS'
+@requires Number.isInteger(n) && n >= 0
+@ensures result === n
+export function count(n: number): number {
+  let i = 0;
+  @invariant Number.isInteger(i) && 0 <= i && i <= n
+  while (i < n) { i = i + 1; }
+  return i;
+}
+EOS
+$bin check "$tmp/nodec.sts"
+if $bin check --require-termination "$tmp/nodec.sts" > /dev/null; then echo "--require-termination should fail without @decreases"; exit 1; fi
+rm -rf "$tmp"
 
 # Floats: every property holds over reals; in --float mode the first two fail
 # (rounding) and the bounded ones are still proved.

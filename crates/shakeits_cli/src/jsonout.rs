@@ -34,6 +34,8 @@ pub struct FunctionReport {
     pub context: Option<&'static str>,
     /// Indices into `obligations` that Z3 could not decide but a checked Lean proof closed.
     pub by_lean: Vec<usize>,
+    /// Every loop has a proved `@decreases` (and nothing else can diverge).
+    pub terminates: bool,
 }
 
 impl FileReport {
@@ -58,6 +60,7 @@ impl FunctionReport {
             obligations: vec![],
             context: None,
             by_lean: vec![],
+            terminates: false,
         }
     }
 }
@@ -99,6 +102,7 @@ fn function(f: &FunctionReport) -> Value {
         "line": f.line,
         "status": if f.ok { "ok" } else { "failed" },
         "context": f.context,
+        "terminates": f.terminates,
         "obligations": f.obligations.iter().enumerate().map(|(i, (l, w, v))| {
             let mut o = obligation(*l, w, v);
             if f.by_lean.contains(&i) {

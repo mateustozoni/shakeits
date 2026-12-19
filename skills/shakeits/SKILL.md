@@ -163,14 +163,22 @@ stays true after each iteration, and, together with the loop condition being
 false, implies what you need afterwards. In `.sts` write `@invariant ...`
 lines directly above the `while` / `for`; in `.ts` and `.js` use
 `// @invariant ...` comments there. Only `while` and
-`for (init; cond; update)` loops, without `break`/`continue`, are supported.
+`for (init; cond; update)` loops are supported; `break` and `continue` are too
+(`continue` must keep the invariants; after a `break` the loop condition is not
+known to be false).
 Start from the postcondition: if the result is "the sum of the first `i`
 items", the invariant is `s === sum of the first i items` plus the range of
 `i` (`0 <= i && i <= xs.length`). Without the range of the counter, index
 reads inside the loop will fail. Always state `Number.isInteger(i)` for
 counters: integer facts let Z3 treat `i` as an integer, without them many
-obligations time out. Termination is not proved, only that the result is
-right if the function returns.
+obligations time out. Without `@decreases`, only that the result is
+right if the function returns. To prove it also stops, add `@decreases EXPR`
+above the loop (`// @decreases ...` in `.ts`/`.js`): an integer that is `>= 0`
+while the loop runs and strictly smaller every iteration, e.g. `n - i`. The
+output then says `terminates`; `shakeits check --require-termination` demands
+it. Failures say "loop measure ... is non-negative" or "strictly decreases".
+`%` needs `Number.isInteger` on both operands and a non-zero divisor; `Math.abs`,
+`min`, `max`, `floor`, `ceil`, `trunc` are supported.
 
 ```ts
 @requires xs.length > 0

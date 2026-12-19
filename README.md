@@ -231,6 +231,49 @@ one more iteration keeps it true; after the loop it knows only the invariants
 and that the condition is false. Say `Number.isInteger(i)` for counters: it
 lets the solver reason about them as integers, which is much faster.
 
+`break` and `continue` work in `while` and `for`. `continue` (in a `for`, after
+the update runs) must re-establish the invariants, like the end of the body.
+`break` leaves with the state it has: only the invariants of the iteration
+that *started* are known, not that the condition is false, so a `break` can
+make an after-loop claim fail that held without it.
+
+### Termination: `@decreases`
+
+A loop may also state why it stops, a `@decreases` measure (in `.sts` beside the
+`@invariant` lines; `// @decreases ...` in `.ts`/`.js`):
+
+```ts
+@requires Number.isInteger(n) && n >= 0
+export function count(n: number): number {
+  let i = 0;
+  @invariant Number.isInteger(i) && 0 <= i && i <= n
+  @decreases n - i
+  while (i < n) { i = i + 1; }
+  return i;
+}
+```
+
+The measure must be an integer expression. ShakeITS proves it is `>= 0` while
+the loop runs and strictly smaller after every iteration (including after
+`continue`), and then prints `terminates` next to the function. Loops without
+`@decreases` are still partial correctness only. `shakeits check
+--require-termination` (or `require_termination = true` under `[check]`) fails
+functions with a loop that has no measure, that recurse, or that call a
+function that may not terminate. Recursion has no measure yet. See
+`examples/loops.sts` and DESIGN.md A24.
+
+## `%` and `Math`
+
+`%` has JavaScript semantics (the sign follows the dividend: `-7 % 3 === -1`).
+It is only modelled on integers: both operands must be provably integers
+(`Number.isInteger(x)` in `@requires`, or an invariant), and the divisor must be
+non-zero; both are proof obligations. `Math.abs`, `Math.min`, `Math.max` (two
+or more arguments), `Math.floor`, `Math.ceil` and `Math.trunc` are supported;
+the last three return an integer. In `--float` mode `min`/`max` follow
+JavaScript (`NaN` wins, `-0 < 0`) and `floor`/`ceil`/`trunc` round as doubles;
+`%` there needs exact-integer operands (literals, lengths, counters). Other
+`Math.*` functions are rejected. See `examples/math.sts` and DESIGN.md A23.
+
 In `@ensures`, a parameter always means the value the caller passed, even if
 the body reassigns it.
 
@@ -305,8 +348,11 @@ For every function with a contract (or tagged `@verify`), ShakeITS proves:
 - each `@ensures` holds on every `return`, assuming the `@requires`;
 - every array read `xs[i]` uses an integer index within bounds (in JS an
   out-of-bounds read silently gives `undefined`);
-- no division by zero (in JS it silently gives `Infinity` or `NaN`); not in
-  [float mode](#floating-point-ieee-754), where those values are modelled;
+- no division by zero, also for `%` (in JS it silently gives `Infinity` or
+  `NaN`); not in [float mode](#floating-point-ieee-754), where `/` yields those
+  values;
+- every loop with a `@decreases` terminates (the measure is `>= 0` and goes
+  down every iteration);
 - every `console.assert(...)` holds (as a proof, not a runtime check);
 - every call to another function satisfies that function's `@requires`, and
   then only that function's `@ensures` is assumed about the result. Bodies are
@@ -361,6 +407,7 @@ timeout = 10
 
 [check]
 require_context = false
+require_termination = false
 strict = false
 ```
 
@@ -567,20 +614,24 @@ v0 is a working skeleton, not a sound verifier for real code yet:
 - **`number` is modelled as a mathematical real** unless you pass `--float`.
   In the default mode floating-point rounding, `NaN`, `Infinity` and `-0` are
   ignored, so a proof about `0.1 + 0.2` can be wrong. Float mode
-  ([above](#floating-point-ieee-754)) is slower, does not model `Math.*`,
-  `%`, `**`, `toFixed` or integer-valued overflow past 2^53, and has no Lean
+  ([above](#floating-point-ieee-754)) is slower, models only `Math.abs/min/max/
+  floor/ceil/trunc` and `%` on integer-valued operands, not `**`, `toFixed` or integer-valued overflow past 2^53, and has no Lean
   export.
 - Only `number`, `boolean`, `string`, arrays of those or of immutable
   objects, `void` and immutable objects. No classes, generics, unions,
   optional fields, arrays of arrays, or object/array equality.
 - Strings: no `split`, `replace`, `trim`, `toUpperCase`, regular expressions,
   negative `slice` indices, or number-to-string conversion.
-- Loops: `while` and `for (init; cond; update)` only, no `break`/`continue`,
-  no termination proof. Only arrays you created locally can be mutated (`xs[i] = v` in bounds, `push`, `pop`); no mutation of parameters or object fields.
+- Loops: `while` and `for (init; cond; update)` only (`break`/`continue` work,
+  labels do not). Termination is proved only for loops with a `@decreases`
+  (never for recursion). `%` is only modelled on integers and `Math` on
+  `abs/min/max/floor/ceil/trunc`. Only arrays you created locally can be
+  mutated (`xs[i] = v` in bounds, `push`, `pop`); no mutation of parameters or
+  object fields.
 - The `.sts` contract lines are found by a line-based pre-pass, not by a real
   parser.
 - Types are not checked by ShakeITS itself: run `tsc` (or `tsc-rs`) too.
-- Termination is not proved (partial correctness only).
+- Without `@decreases`, only partial correctness is proved: the postcondition holds *if* the function returns.
 
 ## Roadmap
 

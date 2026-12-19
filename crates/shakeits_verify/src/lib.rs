@@ -45,6 +45,15 @@ pub struct FunctionPlan {
     pub line: Line,
     /// `Err(reason)` when the function is skipped.
     pub obligations: Result<Vec<Obligation>, LowerError>,
+    /// Number of loops in the function.
+    pub loops: usize,
+    /// True when, given that the obligations are proved, every execution
+    /// terminates: each loop has a `@decreases`, and no callee can loop
+    /// forever or recurse (docs/DESIGN.md A24). Only meaningful when
+    /// `loops > 0` for display; `--require-termination` checks it always.
+    pub terminates: bool,
+    /// Why `terminates` is false: (line, reason).
+    pub termination_gap: Option<(Line, String)>,
 }
 
 /// How to model things. The default is the original, Real-based model.
@@ -71,15 +80,178 @@ pub fn plan_with(module: &Module, opts: Options) -> Vec<FunctionPlan> {
         .functions
         .iter()
         .filter(|f| f.verify)
-        .map(|f| FunctionPlan {
-            name: f.name.clone(),
-            line: f.line,
-            obligations: match &f.body {
-                Err(e) => Err(e.clone()),
-                Ok(body) => Gen::new(&funcs, f, opts.float).run(f, body),
-            },
+        .map(|f| {
+            let gap = termination_gap(f, &funcs);
+            FunctionPlan {
+                name: f.name.clone(),
+                line: f.line,
+                obligations: match &f.body {
+                    Err(e) => Err(e.clone()),
+                    Ok(body) => Gen::new(&funcs, f, opts.float).run(f, body),
+                },
+                loops: f.body.as_ref().map_or(0, |b| count_loops(b)),
+                terminates: gap.is_none(),
+                termination_gap: gap,
+            }
         })
         .collect()
+}
+
+fn count_loops(stmts: &[Stmt]) -> usize {
+    stmts
+        .iter()
+        .map(|s| match s {
+            Stmt::While { body, .. } => 1 + count_loops(body),
+            Stmt::If { then, els, .. } => count_loops(then) + count_loops(els),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The first reason `f` may not terminate, if any: a loop without
+/// `@decreases`, recursion, or a callee with one of those (docs/DESIGN.md A24).
+fn termination_gap(f: &Function, funcs: &HashMap<&str, &Function>) -> Option<(Line, String)> {
+    fn own_gap(f: &Function) -> Option<(Line, String)> {
+        let Ok(body) = &f.body else {
+            return Some((f.line, format!("`{}` could not be lowered", f.name)));
+        };
+        fn walk(stmts: &[Stmt], f: &Function) -> Option<(Line, String)> {
+            for s in stmts {
+                match s {
+                    Stmt::While {
+                        decreases: None,
+                        line,
+                        ..
+                    } => {
+                        return Some((
+                            *line,
+                            format!("the loop in `{}` has no @decreases", f.name),
+                        ));
+                    }
+                    Stmt::While { body, .. } => {
+                        if let Some(g) = walk(body, f) {
+                            return Some(g);
+                        }
+                    }
+                    Stmt::If { then, els, .. } => {
+                        if let Some(g) = walk(then, f).or_else(|| walk(els, f)) {
+                            return Some(g);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        walk(body, f)
+    }
+    fn calls(stmts: &[Stmt], out: &mut Vec<String>) {
+        fn expr(e: &Expr, out: &mut Vec<String>) {
+            match &e.kind {
+                ExprKind::Call(n, args) => {
+                    out.push(n.clone());
+                    args.iter().for_each(|a| expr(a, out));
+                }
+                ExprKind::Length(a)
+                | ExprKind::IsInteger(a)
+                | ExprKind::IsNaN(a)
+                | ExprKind::IsFinite(a)
+                | ExprKind::Unary(_, a)
+                | ExprKind::Field(a, _) => expr(a, out),
+                ExprKind::Object(fs) => fs.iter().for_each(|(_, a)| expr(a, out)),
+                ExprKind::Method(a, _, args) => {
+                    expr(a, out);
+                    args.iter().for_each(|a| expr(a, out));
+                }
+                ExprKind::Math(_, args) => args.iter().for_each(|a| expr(a, out)),
+                ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+                    expr(a, out);
+                    expr(b, out);
+                }
+                ExprKind::Cond(a, b, c) => {
+                    expr(a, out);
+                    expr(b, out);
+                    expr(c, out);
+                }
+                ExprKind::Quant { lo, hi, body, .. } => {
+                    expr(lo, out);
+                    expr(hi, out);
+                    expr(body, out);
+                }
+                _ => {}
+            }
+        }
+        for s in stmts {
+            match s {
+                Stmt::Let { init: e, .. }
+                | Stmt::Assign { value: e, .. }
+                | Stmt::Assert { cond: e, .. }
+                | Stmt::Return { value: Some(e), .. } => expr(e, out),
+                Stmt::Store { index, value, .. } => {
+                    expr(index, out);
+                    expr(value, out);
+                }
+                Stmt::Push { value, .. } => expr(value, out),
+                Stmt::If {
+                    cond, then, els, ..
+                } => {
+                    expr(cond, out);
+                    calls(then, out);
+                    calls(els, out);
+                }
+                Stmt::While {
+                    cond, body, step, ..
+                } => {
+                    expr(cond, out);
+                    calls(body, out);
+                    calls(step, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    // Depth-first over the call graph; a callee on the current path is recursion.
+    fn visit<'a>(
+        f: &'a Function,
+        funcs: &HashMap<&'a str, &'a Function>,
+        stack: &mut Vec<&'a str>,
+        root: bool,
+    ) -> Option<(Line, String)> {
+        if !root {
+            // Only a verified function has its `@decreases` checked.
+            let has_loops = f.body.as_ref().is_ok_and(|b| count_loops(b) > 0);
+            if has_loops && !f.verify {
+                return Some((
+                    f.line,
+                    format!("`{}` has loops but is not verified (add @verify)", f.name),
+                ));
+            }
+        }
+        if let Some(g) = own_gap(f) {
+            return Some(g);
+        }
+        stack.push(&f.name);
+        let mut names = Vec::new();
+        if let Ok(b) = &f.body {
+            calls(b, &mut names);
+        }
+        for n in names {
+            if stack.contains(&n.as_str()) {
+                return Some((f.line, format!("`{n}` is recursive")));
+            }
+            if let Some(g) = funcs.get(n.as_str()).copied()
+                && let Some(gap) = visit(g, funcs, stack, false)
+            {
+                return Some((
+                    f.line,
+                    format!("it calls `{n}`, which may not terminate ({})", gap.1),
+                ));
+            }
+        }
+        stack.pop();
+        None
+    }
+    visit(f, funcs, &mut Vec::new(), true)
 }
 
 type R<T> = Result<T, LowerError>;
@@ -280,6 +452,20 @@ struct Gen<'m> {
     assume_mode: bool,
     /// IEEE 754 mode: `number` is `Float64` instead of `Real`.
     float: bool,
+    /// The loops being executed, innermost last, for `break` / `continue`.
+    loops: Vec<LoopFrame>,
+}
+
+/// What `break` and `continue` need to know about the enclosing loop.
+struct LoopFrame {
+    invariants: Vec<Expr>,
+    /// The `@decreases` measure and its value at the start of the iteration.
+    decreases: Option<(Expr, String)>,
+    /// The `for` update, run on every `continue`.
+    step: Vec<Stmt>,
+    line: Line,
+    /// States at each `break`, to continue after the loop from.
+    breaks: Vec<State>,
 }
 
 impl<'m> Gen<'m> {
@@ -293,6 +479,7 @@ impl<'m> Gen<'m> {
             obligations: Vec::new(),
             fresh: 0,
             assume_mode: false,
+            loops: Vec::new(),
         }
     }
 
@@ -783,7 +970,9 @@ impl<'m> Gen<'m> {
             Stmt::While {
                 cond,
                 invariants,
+                decreases,
                 body,
+                step,
                 line,
             } => {
                 // 1. The invariants hold when the loop is reached.
@@ -800,7 +989,7 @@ impl<'m> Gen<'m> {
                 // 2. An arbitrary iteration: forget what the body changes,
                 //    keep only the invariants.
                 let mut head = st.clone();
-                for name in assigned(body) {
+                for name in assigned(body).into_iter().chain(assigned(step)) {
                     let Some(old) = head.env.get(&name).cloned() else {
                         continue;
                     };
@@ -828,18 +1017,67 @@ impl<'m> Gen<'m> {
                 }
                 self.assume_mode = saved;
                 let c = self.eval_bool(cond, &mut head)?;
-                // 3. The body preserves the invariants.
+                // 3. The body preserves the invariants; every way of reaching
+                //    the next iteration (falling off the body, `continue`)
+                //    runs the `for` update first.
                 let mut iter = head.clone();
                 iter.path.push(c.clone());
-                let mut body_then_check = body.clone();
-                body_then_check.push(Stmt::InvariantCheck {
+                let measure = match decreases {
+                    None => None,
+                    Some(d) => {
+                        let m = self.measure(d, &mut iter)?;
+                        self.oblige(
+                            &iter,
+                            format!("(>= {m} 0)"),
+                            format!(
+                                "loop measure on line {} is non-negative while the loop runs",
+                                d.line
+                            ),
+                            *line,
+                        );
+                        Some((d.clone(), m))
+                    }
+                };
+                self.loops.push(LoopFrame {
                     invariants: invariants.clone(),
+                    decreases: measure,
+                    step: step.clone(),
                     line: *line,
+                    breaks: Vec::new(),
                 });
-                self.exec(&body_then_check, iter, f)?;
-                // 4. After the loop: invariants and the negated condition.
+                let mut body_then_continue = body.clone();
+                body_then_continue.push(Stmt::Continue { line: *line });
+                self.exec(&body_then_continue, iter, f)?;
+                let frame = self.loops.pop().expect("loop frame pushed above");
+                // 4. After the loop: invariants and the negated condition, or
+                //    whatever state a `break` left behind.
+                let outer: Vec<String> = head.env.keys().cloned().collect();
                 head.path.push(format!("(not {c})"));
-                self.exec(rest, head, f)
+                self.exec(rest, head, f)?;
+                for mut b in frame.breaks {
+                    // Variables declared inside the loop go out of scope.
+                    b.env.retain(|k, _| outer.contains(k));
+                    self.exec(rest, b, f)?;
+                }
+                Ok(())
+            }
+            Stmt::Break { line } => {
+                let Some(frame) = self.loops.last_mut() else {
+                    return err(*line, "`break` outside a loop");
+                };
+                frame.breaks.push(st);
+                Ok(())
+            }
+            Stmt::Continue { line } => {
+                let Some(frame) = self.loops.last() else {
+                    return err(*line, "`continue` outside a loop");
+                };
+                let mut seq = frame.step.clone();
+                seq.push(Stmt::InvariantCheck {
+                    invariants: frame.invariants.clone(),
+                    line: frame.line,
+                });
+                self.exec(&seq, st, f)
             }
             Stmt::InvariantCheck { invariants, line } => {
                 for inv in invariants {
@@ -852,8 +1090,29 @@ impl<'m> Gen<'m> {
                         *line,
                     );
                 }
+                if let Some((d, before)) = self.loops.last().and_then(|fr| fr.decreases.clone()) {
+                    let mut probe = st.clone();
+                    let after = self.measure(&d, &mut probe)?;
+                    self.oblige(
+                        &st,
+                        format!("(< {after} {before})"),
+                        format!("loop measure on line {} strictly decreases", d.line),
+                        *line,
+                    );
+                }
                 Ok(())
             }
+        }
+    }
+
+    /// The value of a `@decreases` measure: it must be an integer.
+    fn measure(&mut self, d: &Expr, st: &mut State) -> R<String> {
+        match self.eval_numeric(d, st)? {
+            Val::Int(t) => Ok(t),
+            _ => err(
+                d.line,
+                "the @decreases measure must be an integer: state `Number.isInteger(x)` (in @requires or an @invariant) for the variables it uses",
+            ),
         }
     }
 
@@ -1060,6 +1319,18 @@ impl<'m> Gen<'m> {
                 };
                 Val::Bool(format!("({smt_op} {l} {r})"))
             }
+            ExprKind::Binary(BinOp::Rem, l, r) => {
+                let lv = self.eval_numeric(l, st)?;
+                let rv = self.eval_numeric(r, st)?;
+                self.rem(lv, rv, st, line)?
+            }
+            ExprKind::Math(f, args) => {
+                let mut vals = Vec::new();
+                for a in args {
+                    vals.push(self.eval_numeric(a, st)?);
+                }
+                self.math(*f, vals, st)?
+            }
             ExprKind::Binary(op, l, r) => {
                 let lv = self.eval(l, st)?;
                 let rv = self.eval(r, st)?;
@@ -1187,6 +1458,141 @@ impl<'m> Gen<'m> {
                 hi,
                 body,
             } => self.quantifier(*forall, var, lo, hi, body, st, line)?,
+        })
+    }
+
+    /// A fresh constant equal to `term`, so that nested min/max folds do not
+    /// repeat their operands exponentially.
+    fn bind(&mut self, sort: &str, term: String, st: &mut State) -> String {
+        self.fresh += 1;
+        let name = format!("m{}", self.fresh);
+        self.decls.push(format!("(declare-const {name} {sort})"));
+        st.path.push(format!("(= {name} {term})"));
+        name
+    }
+
+    /// JavaScript `a % b` (docs/DESIGN.md A23). The result has the sign of
+    /// the dividend: `mod` on the absolute values, negated for a negative `a`.
+    fn rem(&mut self, a: Val, b: Val, st: &mut State, line: Line) -> R<Val> {
+        if self.float {
+            let (Val::Int(a), Val::Int(b)) = (&a, &b) else {
+                return err(
+                    line,
+                    "`%` in --float mode is only supported on integer-valued operands (literals, lengths, loop counters); a double remainder is not modelled",
+                );
+            };
+            let r = format!("(ite (>= {a} 0) (mod {a} {b}) (- (mod (- {a}) {b})))");
+            // `x % 0` is NaN, and a zero remainder of a negative dividend is -0.
+            let rf = numt(true, &Val::Int(r));
+            return Ok(Val::Num(format!(
+                "(ite (= {b} 0) (_ NaN 11 53) (ite (and (< {a} 0) (= {rf} {zero})) {neg0} {rf}))",
+                zero = fp_literal(0.0),
+                neg0 = fp_literal(-0.0),
+            )));
+        }
+        let mut ints = Vec::new();
+        for (v, which) in [(a, "left"), (b, "right")] {
+            ints.push(match v {
+                Val::Int(t) => t,
+                Val::Num(t) => {
+                    self.oblige(
+                        st,
+                        format!("(is_int {t})"),
+                        format!(
+                            "{which} operand of `%` is an integer (`%` is only modelled on integers: state Number.isInteger)"
+                        ),
+                        line,
+                    );
+                    format!("(to_int {t})")
+                }
+                _ => unreachable!("eval_numeric returns numbers"),
+            });
+        }
+        let (a, b) = (&ints[0], &ints[1]);
+        self.oblige(
+            st,
+            format!("(not (= {b} 0))"),
+            "no division by zero (`%`)".into(),
+            line,
+        );
+        Ok(Val::Int(format!(
+            "(ite (>= {a} 0) (mod {a} {b}) (- (mod (- {a}) {b})))"
+        )))
+    }
+
+    /// `Math.abs`, `min`, `max`, `floor`, `ceil`, `trunc` (docs/DESIGN.md A23).
+    fn math(&mut self, f: MathFn, args: Vec<Val>, st: &mut State) -> R<Val> {
+        let all_int = args.iter().all(|v| matches!(v, Val::Int(_)));
+        let float = self.float;
+        Ok(match f {
+            MathFn::Abs => match &args[0] {
+                Val::Int(t) => Val::Int(format!("(ite (>= {t} 0) {t} (- {t}))")),
+                Val::Num(t) if float => Val::Num(format!("(fp.abs {t})")),
+                Val::Num(t) => Val::Num(format!("(ite (>= {t} 0.0) {t} (- {t}))")),
+                _ => unreachable!(),
+            },
+            MathFn::Min | MathFn::Max => {
+                let min = f == MathFn::Min;
+                let mut it = args.into_iter();
+                let mut acc = it.next().expect("min/max have two or more arguments");
+                for (i, next) in it.enumerate() {
+                    // Name the accumulator between steps so terms stay small.
+                    if i > 0 {
+                        acc = match acc {
+                            Val::Int(t) => Val::Int(self.bind("Int", t, st)),
+                            Val::Num(t) => {
+                                let sort = if float { FLOAT64 } else { "Real" };
+                                Val::Num(self.bind(sort, t, st))
+                            }
+                            other => other,
+                        };
+                    }
+                    acc = if all_int {
+                        let (Val::Int(a), Val::Int(b)) = (&acc, &next) else {
+                            unreachable!()
+                        };
+                        let cmp = if min { "<=" } else { ">=" };
+                        Val::Int(format!("(ite ({cmp} {a} {b}) {a} {b})"))
+                    } else if float {
+                        let (a, b) = (numt(true, &acc), numt(true, &next));
+                        // JS: NaN wins; -0 is smaller than +0.
+                        let (cmp, tie) = if min {
+                            ("fp.lt", format!("(ite (fp.isNegative {a}) {a} {b})"))
+                        } else {
+                            ("fp.gt", format!("(ite (fp.isNegative {a}) {b} {a})"))
+                        };
+                        Val::Num(format!(
+                            "(ite (fp.isNaN {a}) {a} (ite (fp.isNaN {b}) {b} (ite ({cmp} {a} {b}) {a} (ite ({cmp} {b} {a}) {b} {tie}))))"
+                        ))
+                    } else {
+                        let (a, b) = (numt(false, &acc), numt(false, &next));
+                        let cmp = if min { "<=" } else { ">=" };
+                        Val::Num(format!("(ite ({cmp} {a} {b}) {a} {b})"))
+                    };
+                }
+                acc
+            }
+            MathFn::Floor | MathFn::Ceil | MathFn::Trunc => match &args[0] {
+                Val::Int(_) => args[0].clone(),
+                Val::Num(t) if float => {
+                    let mode = match f {
+                        MathFn::Floor => "RTN",
+                        MathFn::Ceil => "RTP",
+                        _ => "RTZ",
+                    };
+                    Val::Num(format!("(fp.roundToIntegral {mode} {t})"))
+                }
+                Val::Num(t) => {
+                    let floor = format!("(to_int {t})");
+                    let ceil = format!("(- (to_int (- {t})))");
+                    Val::Int(match f {
+                        MathFn::Floor => floor,
+                        MathFn::Ceil => ceil,
+                        _ => format!("(ite (>= {t} 0.0) {floor} {ceil})"),
+                    })
+                }
+                _ => unreachable!(),
+            },
         })
     }
 
@@ -1482,8 +1888,8 @@ fn assigned(stmts: &[Stmt]) -> Vec<String> {
                     }
                 }
             }
-            Stmt::While { body, .. } => {
-                for n in assigned(body) {
+            Stmt::While { body, step, .. } => {
+                for n in assigned(body).into_iter().chain(assigned(step)) {
                     if !out.contains(&n) {
                         out.push(n);
                     }
@@ -1995,6 +2401,339 @@ mod array_tests {
             for (n, ob) in p.obligations.unwrap().iter().enumerate() {
                 let _ = to_lean(ob, &theorem_name(&p.name, n), "");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod control_math_tests {
+    use super::*;
+
+    fn plan_of(src: &str, float: bool) -> Result<Vec<Obligation>, LowerError> {
+        let m = shakeits_syntax::parse_module(src);
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        plan_with(&m, Options { float }).remove(0).obligations
+    }
+
+    /// Run z3 if it is installed: `Some(true)` when every obligation proves.
+    fn proves(src: &str, float: bool) -> Option<bool> {
+        let obs = plan_of(src, float).expect("not skipped");
+        let mut all = true;
+        for o in &obs {
+            match check(o, std::path::Path::new("z3"), 30) {
+                Verdict::Proved => {}
+                Verdict::Refuted(_) => all = false,
+                Verdict::Unknown(m) if m.contains("could not run") => return None,
+                Verdict::Unknown(m) => panic!("{m}"),
+            }
+        }
+        Some(all)
+    }
+
+    fn check_cases(cases: &[(&str, bool)], float: bool) {
+        for (ens, expected) in cases {
+            let src = format!("@ensures {ens}\nfunction f(): number {{ return 0; }}");
+            if let Some(got) = proves(&src, float) {
+                assert_eq!(got, *expected, "{ens} (float: {float})");
+            }
+        }
+    }
+
+    #[test]
+    fn remainder_follows_the_dividend() {
+        check_cases(
+            &[
+                ("-7 % 3 === -1", true),
+                ("7 % -3 === 1", true),
+                ("-7 % -3 === -1", true),
+                ("6 % 3 === 0", true),
+                ("-7 % 3 === 2", false),
+                ("7 % -3 === -1", false),
+            ],
+            false,
+        );
+        // The same literals in --float mode (integer-valued operands).
+        check_cases(
+            &[
+                ("-7 % 3 === -1", true),
+                ("7 % -3 === 1", true),
+                ("-7 % 3 === 2", false),
+                ("Number.isNaN(5 % 0)", true),
+                ("1 / (-4 % 2) === -Infinity", true),
+                ("1 / (4 % 2) === Infinity", true),
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    fn remainder_needs_integers_and_a_non_zero_divisor() {
+        let obs = plan_of(
+            "@verify\nfunction f(x: number, y: number): number { return x % y; }",
+            false,
+        )
+        .unwrap();
+        let whats: Vec<&str> = obs.iter().map(|o| o.what.as_str()).collect();
+        assert!(
+            whats
+                .iter()
+                .any(|w| w.contains("left operand of `%` is an integer"))
+        );
+        assert!(whats.iter().any(|w| w.contains("right operand")));
+        assert!(whats.iter().any(|w| w.contains("division by zero")));
+        // With integers and a non-zero divisor it is fully proved.
+        assert!(
+            proves(
+                "@requires Number.isInteger(x) && Number.isInteger(y) && y !== 0\n@ensures Number.isInteger(result) && Math.abs(result) < Math.abs(y)\nfunction f(x: number, y: number): number { return x % y; }",
+                false
+            )
+            .unwrap_or(true)
+        );
+        // Non-integer operands are rejected in float mode.
+        let e = plan_of(
+            "@verify\nfunction f(x: number, y: number): number { return x % y; }",
+            true,
+        )
+        .unwrap_err();
+        assert!(e.message.contains("--float"), "{}", e.message);
+    }
+
+    #[test]
+    fn math_functions_over_reals() {
+        check_cases(
+            &[
+                ("Math.abs(-3) === 3", true),
+                ("Math.abs(-2.5) === 2.5", true),
+                ("Math.min(3, 1, 2) === 1", true),
+                ("Math.max(1, 5, 2) === 5", true),
+                ("Math.max(1, 5, 2, 9, 4) === 9", true),
+                ("Math.min(1.5, 2) === 1.5", true),
+                ("Math.floor(-2.5) === -3", true),
+                ("Math.ceil(-2.5) === -2", true),
+                ("Math.trunc(-2.5) === -2", true),
+                ("Math.trunc(2.5) === 2", true),
+                ("Math.floor(2.5) === 2 && Math.ceil(2.5) === 3", true),
+                ("Number.isInteger(Math.floor(2.5))", true),
+                ("Math.floor(-2.5) === -2", false),
+                ("Math.min(3, 1, 2) === 2", false),
+            ],
+            false,
+        );
+    }
+
+    #[test]
+    fn math_functions_in_float_mode_follow_javascript() {
+        check_cases(
+            &[
+                ("Math.abs(-3.5) === 3.5", true),
+                ("1 / Math.abs(-0) === Infinity", true),
+                ("Number.isNaN(Math.min(NaN, 1))", true),
+                ("Number.isNaN(Math.max(1, NaN))", true),
+                ("Number.isNaN(Math.min(1, 2, NaN))", true),
+                ("1 / Math.min(-0, 0) === -Infinity", true),
+                ("1 / Math.min(0, -0) === -Infinity", true),
+                ("1 / Math.max(-0, 0) === Infinity", true),
+                ("1 / Math.max(0, -0) === Infinity", true),
+                ("Math.min(1.5, 2) === 1.5", true),
+                ("Math.max(1.5, 2) === 2", true),
+                ("Math.floor(-0.5) === -1", true),
+                ("1 / Math.ceil(-0.5) === -Infinity", true),
+                ("Math.trunc(-2.5) === -2", true),
+                ("Math.ceil(2.5) === 3", true),
+                ("Math.floor(Infinity) === Infinity", true),
+                ("Math.min(1.5, 2) === 2", false),
+                ("Math.floor(2.5) === 3", false),
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    fn min_max_clamp_proves() {
+        assert!(
+            proves(
+                "@requires lo <= hi\n@ensures lo <= result && result <= hi\nfunction clamp(x: number, lo: number, hi: number): number { return Math.min(Math.max(x, lo), hi); }",
+                false
+            )
+            .unwrap_or(true)
+        );
+    }
+
+    const COUNT: &str = "@requires Number.isInteger(n) && n >= 0\n@ensures RESULT\nfunction f(n: number): number {\n  let i = 0;\n  @invariant Number.isInteger(i) && 0 <= i && i <= n\n  while (i < n) {\n    BODY\n    i = i + 1;\n  }\n  return i;\n}\n";
+
+    fn count(result: &str, body: &str) -> String {
+        COUNT.replace("RESULT", result).replace("BODY", body)
+    }
+
+    #[test]
+    fn break_exits_with_the_current_state() {
+        // Normal exit: i === n. With a break, only i <= n is known.
+        let early = count("result === n", "if (i === 5) { break; }");
+        if let Some(got) = proves(&early, false) {
+            assert!(!got, "break must not assume the negated condition");
+        }
+        let ok = count("result >= Math.min(n, 5)", "if (i === 5) { break; }");
+        if let Some(got) = proves(&ok, false) {
+            assert!(got);
+        }
+        let ok2 = count("result <= n", "if (i === 5) { break; }");
+        if let Some(got) = proves(&ok2, false) {
+            assert!(got);
+        }
+    }
+
+    #[test]
+    fn break_in_a_nested_loop_leaves_only_the_inner_loop() {
+        let src = "@requires Number.isInteger(n) && n >= 0\n@ensures result === n\nfunction f(n: number): number {\n  let i = 0;\n  @invariant Number.isInteger(i) && 0 <= i && i <= n\n  while (i < n) {\n    let j = 0;\n    @invariant Number.isInteger(j) && 0 <= j && j <= 3\n    while (j < 3) {\n      if (j === 1) { break; }\n      j = j + 1;\n    }\n    i = i + 1;\n  }\n  return i;\n}\n";
+        if let Some(got) = proves(src, false) {
+            assert!(got);
+        }
+    }
+
+    #[test]
+    fn continue_must_reestablish_the_invariants() {
+        let bad = "@requires Number.isInteger(n) && n >= 0\n@ensures result === n\nfunction f(n: number): number {\n  let i = 0;\n  let s = 0;\n  @invariant Number.isInteger(i) && 0 <= i && i <= n && s === i\n  while (i < n) {\n    i = i + 1;\n    if (i === 3) { continue; }\n    s = s + 1;\n  }\n  return s;\n}\n";
+        let obs = plan_of(bad, false).unwrap();
+        let mut refuted = 0;
+        for o in &obs {
+            match check(o, std::path::Path::new("z3"), 30) {
+                Verdict::Refuted(_) => refuted += 1,
+                Verdict::Unknown(m) if m.contains("could not run") => return,
+                _ => {}
+            }
+        }
+        assert!(refuted >= 1, "the continue path breaks the invariant");
+        let good = "@requires Number.isInteger(n) && n >= 0\n@ensures result === n\nfunction f(n: number): number {\n  let i = 0;\n  let s = 0;\n  @invariant Number.isInteger(i) && 0 <= i && i <= n && s === i\n  while (i < n) {\n    if (i === 3) { s = s + 1; i = i + 1; continue; }\n    s = s + 1;\n    i = i + 1;\n  }\n  return s;\n}\n";
+        if let Some(got) = proves(good, false) {
+            assert!(got);
+        }
+    }
+
+    #[test]
+    fn continue_in_a_for_loop_runs_the_update() {
+        // Without the update on `continue`, the measure would not decrease.
+        let src = "@requires Number.isInteger(n) && n >= 0\n@ensures result === 0\nfunction f(n: number): number {\n  let s = 0;\n  @invariant Number.isInteger(i) && 0 <= i && i <= n + 1 && s === 0\n  @decreases n + 1 - i\n  for (let i = 0; i < n; i++) {\n    if (i % 2 === 0) { continue; }\n    s = s + 0;\n  }\n  return s;\n}\n";
+        if let Some(got) = proves(src, false) {
+            assert!(got);
+        }
+    }
+
+    #[test]
+    fn break_and_continue_need_a_loop() {
+        let e = plan_of(
+            "@verify\nfunction f(n: number): number {\n  break;\n  return n;\n}",
+            false,
+        )
+        .unwrap_err();
+        assert!(e.message.contains("outside a loop"));
+    }
+
+    const TERM: &str = "@requires Number.isInteger(n) && n >= 0\n@ensures result === n\nfunction f(n: number): number {\n  let i = 0;\n  @invariant Number.isInteger(i) && 0 <= i && i <= n\n  DEC\n  while (i < n) {\n    BODY\n    i = i + 1;\n  }\n  return i;\n}\n";
+
+    fn term(dec: &str, body: &str) -> String {
+        TERM.replace("DEC", dec).replace("BODY", body)
+    }
+
+    #[test]
+    fn decreases_adds_measure_obligations() {
+        let o = plan_of(&term("@decreases n - i", ""), false).unwrap();
+        let whats: Vec<&str> = o.iter().map(|o| o.what.as_str()).collect();
+        assert!(
+            whats.iter().any(|w| w.contains("is non-negative")),
+            "{whats:?}"
+        );
+        assert!(
+            whats.iter().any(|w| w.contains("strictly decreases")),
+            "{whats:?}"
+        );
+        let none = plan_of(&term("", ""), false).unwrap();
+        assert!(!none.iter().any(|o| o.what.contains("measure")));
+    }
+
+    #[test]
+    fn decreases_is_checked() {
+        let cases = [
+            (term("@decreases n - i", ""), true),
+            // `i` goes up, `i` does not go down.
+            (term("@decreases i", ""), false),
+            // Not bounded below by 0 while the loop runs? n - i - 1 can be -1
+            // only if i = n, but then the loop is not running: fine.
+            (term("@decreases n - i - 1", ""), true),
+            // Does not decrease on the `continue` path (the step is skipped).
+            (
+                "@requires Number.isInteger(n) && n >= 0\n@ensures result === n\nfunction f(n: number): number {\n  let i = 0;\n  @invariant Number.isInteger(i) && 0 <= i && i <= n\n  @decreases n - i\n  while (i < n) {\n    if (i === 2) { continue; }\n    i = i + 1;\n  }\n  return i;\n}\n"
+                    .to_string(),
+                false,
+            ),
+            // Negative measure: n - i + 0 stays fine, but `n - i - 2` is -1 at i = n - 1.
+            (term("@decreases n - i - 2", ""), false),
+        ];
+        for (src, expected) in cases {
+            if let Some(got) = proves(&src, false) {
+                assert_eq!(got, expected, "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn decreases_measure_must_be_an_integer() {
+        let src = "@requires n >= 0\n@ensures result >= 0\nfunction f(n: number): number {\n  let i = 0;\n  @invariant Number.isInteger(i) && 0 <= i\n  @decreases n - i\n  while (i < n) { i = i + 1; }\n  return i;\n}\n";
+        let e = plan_of(src, false).unwrap_err();
+        assert!(e.message.contains("must be an integer"), "{}", e.message);
+    }
+
+    #[test]
+    fn termination_flag() {
+        let term_of = |src: &str| {
+            let m = shakeits_syntax::parse_module(src);
+            assert!(m.errors.is_empty(), "{:?}", m.errors);
+            let p = plan(&m).remove(0);
+            (p.loops, p.terminates, p.termination_gap)
+        };
+        let (loops, ok, _) = term_of(&term("@decreases n - i", ""));
+        assert_eq!((loops, ok), (1, true));
+        let (loops, ok, gap) = term_of(&term("", ""));
+        assert_eq!((loops, ok), (1, false));
+        assert!(gap.unwrap().1.contains("no @decreases"));
+        let (_, ok, gap) = term_of("@verify\nfunction f(n: number): number { return f(n); }");
+        assert!(!ok);
+        assert!(gap.unwrap().1.contains("recursive"));
+        // A loop-free caller of a looping helper without @decreases is not total either.
+        let (_, ok, gap) = term_of(&format!(
+            "{}@verify\nfunction g(n: number): number {{ return f(n); }}",
+            term("", "")
+        ));
+        // The first function in the file is `f`, which has the gap itself.
+        assert!(!ok && gap.is_some());
+        let (loops, ok, _) = term_of("@verify\nfunction f(n: number): number { return n; }");
+        assert_eq!((loops, ok), (0, true));
+    }
+
+    #[test]
+    fn new_smt_ops_export_or_fail_cleanly_in_lean() {
+        let obs = plan_of(
+            "@requires Number.isInteger(x) && Number.isInteger(y) && y !== 0\n@ensures Math.abs(result) < Math.abs(y) && Math.floor(x / 2) <= Math.max(x, 0)\nfunction f(x: number, y: number): number { return x % y; }",
+            false,
+        )
+        .unwrap();
+        for (i, o) in obs.iter().enumerate() {
+            let r = to_lean(o, &theorem_name("f", i + 1), "");
+            if let Ok(t) = r {
+                assert!(t.contains("theorem"));
+            }
+        }
+        assert!(
+            obs.iter()
+                .any(|o| to_lean(o, "t", "").is_ok_and(|t| t.contains(" % "))),
+            "mod is translated"
+        );
+        let fobs = plan_of(
+            "@requires x >= 0\n@ensures result === Math.abs(x)\nfunction f(x: number): number { return Math.abs(x); }",
+            true,
+        )
+        .unwrap();
+        for o in &fobs {
+            let _ = to_lean(o, "t", "");
         }
     }
 }

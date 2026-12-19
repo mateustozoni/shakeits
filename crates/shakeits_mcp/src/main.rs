@@ -461,16 +461,18 @@ fn tool_check(args: &Value) -> ToolResult {
                 "counterexample": cex, "reason": reason
             }));
         }
+        let terminates = ok && f.loops > 0 && f.terminates;
         text.push_str(&format!(
-            "\n  {} {} ({} obligations){details}",
+            "\n  {} {} ({} obligations{}){details}",
             if ok { "✓" } else { "✗" },
             f.name,
-            obligations.len()
+            obligations.len(),
+            if terminates { ", terminates" } else { "" }
         ));
         functions.push(json!({
             "name": f.name, "line": f.line,
             "status": if ok { "proved" } else { "failed" },
-            "obligations": obs, "context": context
+            "obligations": obs, "context": context, "terminates": terminates
         }));
     }
     let mut stale = Vec::new();

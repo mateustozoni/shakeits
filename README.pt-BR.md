@@ -441,8 +441,10 @@ A v0 é um esqueleto funcional, não um verificador sólido para código real ai
   opcionais, arrays de strings ou de objetos, nem igualdade de objetos.
 - Strings: sem `split`, `replace`, `trim`, `toUpperCase`, expressões regulares,
   índices negativos em `slice`, nem conversão de número para string.
-- Laços: só `while` e `for (init; cond; update)`, sem `break`/`continue`, sem
-  prova de terminação. Sem mutação de arrays nem de campos de objetos.
+- Laços: só `while` e `for (init; cond; update)` (`break`/`continue`
+  funcionam, rótulos não). A terminação só é provada em laços com `@decreases`
+  (nunca em recursão). `%` só em inteiros; `Math.abs/min/max/floor/ceil/trunc`.
+  Sem mutação de arrays nem de campos de objetos.
 - As linhas de contrato `.sts` são encontradas por uma pré-passagem baseada em
   linhas, não por um parser de verdade.
 - Os tipos não são checados pelo próprio ShakeITS: rode também o `tsc` (ou o
