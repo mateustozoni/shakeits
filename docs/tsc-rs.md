@@ -32,7 +32,8 @@ Linux x86-64, 4 cores, rust 1.97, `cargo build --release`, no jemalloc
 | --- | --- |
 | Cold build of `ts_goport` + all its bins | 2 min 38 s wall, 8.6 min CPU |
 | Cold build of only our `shakeits-tsc` helper | the same (the helper links the whole crate) |
-| `shakeits-tsc` binary, release, unstripped | 42 MB (the `goport` bin is 59 MB; lib `.d.ts` files are embedded) |
+| `shakeits-tsc` binary, release, stripped (`strip`, `lto`, `codegen-units = 1`, the profile in `crates/shakeits_tscheck/Cargo.toml`) | 29.8 MB (28.4 MiB), 10.4 MB as `.tar.gz`; cold build with LTO 5 min 4 s |
+| `shakeits-tsc` binary, release, unstripped, no LTO | 42 MB (the `goport` bin is 59 MB; lib `.d.ts` files are embedded) |
 | `target/` after building | 849 MB |
 | Type-checking one small file | about 0.08 s, including the TypeScript lib `.d.ts` files |
 | Default ShakeITS build (oxc) for comparison | about 15 s cold for the parser crate (debug) |
@@ -145,9 +146,14 @@ checking.** Concretely:
 
 ## Next steps
 
-1. Make the helper easy to get: ship `shakeits-tsc` as an optional release
-   asset (`shakeits update --with-tsc`), built in CI from the submodule on a
-   schedule, stripped (`strip = true`, `lto`) to see how far 42 MB goes down.
+1. ~~Make the helper easy to get.~~ Done: the release workflow builds
+   `shakeits-tsc` in separate, best-effort jobs (Linux x64/arm64 musl, macOS
+   arm64/x64, Windows x64) and uploads `shakeits-tsc-<target>.tar.gz` (`.zip` on
+   Windows) plus `.sha256` to the release; a failure there does not block the
+   release. `shakeits update --with-tsc` (or `SHAKEITS_WITH_TSC=1` for
+   `install.sh` / `install.ps1`) puts it next to `shakeits`, and `shakeits doctor`
+   reports whether it is found. Stripped and with LTO it is 29.8 MB (was 42 MB).
+   Open: build it on a schedule against upstream to notice breakage early.
 2. Find methods, arrow functions and class members in `sites.rs`; support
    JavaScript with `checkJs` and the JSDoc types.
 3. Require clauses to be boolean (or `boolean`-coercible with a clear

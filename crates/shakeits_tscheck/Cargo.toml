@@ -22,3 +22,6 @@ ts_goport = { path = "../../third_party/tsc-rs/crates/ts_goport", default-featur
 
 [profile.release]
 opt-level = 3
+strip = true
+lto = true
+codegen-units = 1

@@ -38,7 +38,9 @@ USAGE:
     shakeits init [--skill] [DIR]       start a project: shakeits.toml, hello.sts, AGENTS.md
                                         (--skill also installs the agent skill in .claude/skills)
     shakeits doctor                     show version, z3 and config, and what is missing
-    shakeits update [--version vX.Y.Z]  replace this binary with a GitHub release
+    shakeits update [--version vX.Y.Z] [--with-tsc]
+                                        replace this binary with a GitHub release
+                                        (--with-tsc also installs the shakeits-tsc helper)
 
 OPTIONS (check):
     --z3 <PATH>          solver binary (default: $SHAKEITS_Z3 or `z3` on PATH)

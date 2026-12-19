@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
-use crate::{config, update};
+use crate::{config, typecheck, update};
 
 /// First line of `z3 --version`, or the reason it could not run.
 pub fn z3_version(z3: &Path) -> Result<String, String> {
@@ -61,6 +61,12 @@ pub fn run(_args: &[String]) -> ExitCode {
             );
             ok = false;
         }
+    }
+    match typecheck::checker() {
+        Some(p) => println!("  tsc:     {} (for --typecheck-contracts)", p.display()),
+        None => println!(
+            "  tsc:     shakeits-tsc not found (optional; `shakeits update --with-tsc` installs it)"
+        ),
     }
     if ok {
         println!("\nAll good.");

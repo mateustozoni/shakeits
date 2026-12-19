@@ -294,7 +294,13 @@ $ shakeits init my-project   # shakeits.toml, hello.sts, AGENTS.md, CLAUDE.md
 $ cd my-project && shakeits check hello.sts
 $ shakeits update            # later: replace the binary with the latest release
 $ shakeits update --version v0.1.0
+$ shakeits update --with-tsc # instala também o auxiliar opcional shakeits-tsc (cerca de 10 MB)
 ```
+
+O `shakeits-tsc` só é necessário para o `check --typecheck-contracts`
+experimental ([docs/tsc-rs.md](docs/tsc-rs.md)). Os instaladores aceitam
+`SHAKEITS_WITH_TSC=1` para o mesmo. Ele é compilado no CI em regime de melhor
+esforço, então uma release pode não tê-lo.
 
 `shakeits build` apaga as linhas de contrato substituindo-as por espaços em
 branco, em vez de removê-las, então os números de linha da saída `.ts` batem

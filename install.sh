@@ -3,6 +3,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/mateustozoni/shakeits/main/install.sh | sh
 # Environment:
 #   SHAKEITS_VERSION  release tag to install (default: latest), e.g. v0.1.0
+#   SHAKEITS_WITH_TSC=1  also install the optional shakeits-tsc helper
+#                     (for `shakeits check --typecheck-contracts`)
 #   SHAKEITS_HOME     install root (default: ~/.shakeits); binaries go in $SHAKEITS_HOME/bin
 set -eu
 
@@ -76,6 +78,25 @@ for f in "$src"*; do
   cp "$f" "$BIN_DIR/.$(basename "$f").new"
   mv -f "$BIN_DIR/.$(basename "$f").new" "$BIN_DIR/$(basename "$f")"
 done
+
+if [ "${SHAKEITS_WITH_TSC:-}" = "1" ]; then
+  tsc_asset="shakeits-tsc-$target.tar.gz"
+  tsc_url="${url%/*}/$tsc_asset"
+  say "Downloading $tsc_asset ..."
+  if curl -fsSL -o "$tmp/$tsc_asset" "$tsc_url"; then
+    mkdir -p "$tmp/tsc"
+    if tar -xzf "$tmp/$tsc_asset" -C "$tmp/tsc" && tsc_bin=$(echo "$tmp"/tsc/shakeits-tsc-*/shakeits-tsc) && [ -f "$tsc_bin" ]; then
+      cp "$tsc_bin" "$BIN_DIR/.shakeits-tsc.new"
+      chmod +x "$BIN_DIR/.shakeits-tsc.new"
+      mv -f "$BIN_DIR/.shakeits-tsc.new" "$BIN_DIR/shakeits-tsc"
+      say "Installed the shakeits-tsc helper."
+    else
+      say "warning: could not unpack $tsc_asset; continuing without shakeits-tsc"
+    fi
+  else
+    say "warning: no shakeits-tsc build at $tsc_url (it is optional and built best effort); continuing"
+  fi
+fi
 
 say ""
 "$BIN_DIR/shakeits" --version

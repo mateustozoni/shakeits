@@ -11,7 +11,7 @@ use std::process::Command;
 use shakeits_syntax::Lang;
 use shakeits_syntax::typecheck::{ContractDiagnostic, map_diagnostics, synthesize};
 
-fn checker() -> Option<PathBuf> {
+pub fn checker() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("SHAKEITS_TSC") {
         return Some(PathBuf::from(p));
     }

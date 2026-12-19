@@ -2,6 +2,7 @@
 #   irm https://raw.githubusercontent.com/mateustozoni/shakeits/main/install.ps1 | iex
 # Environment:
 #   SHAKEITS_VERSION  release tag to install (default: latest), e.g. v0.1.0
+#   SHAKEITS_WITH_TSC=1  also install the optional shakeits-tsc helper
 #   SHAKEITS_HOME     install root (default: $HOME\.shakeits); binaries go in bin\
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -45,6 +46,25 @@ try {
         $dest = Join-Path $bin $f.Name
         if (Test-Path $dest) { Move-Item $dest "$dest.old" -Force -ErrorAction SilentlyContinue }
         Copy-Item $f.FullName $dest -Force
+    }
+
+    if ($env:SHAKEITS_WITH_TSC -eq '1') {
+        $tscAsset = 'shakeits-tsc-x86_64-pc-windows-msvc.zip'
+        $tscUrl = $url.Substring(0, $url.LastIndexOf('/') + 1) + $tscAsset
+        try {
+            $tscZip = Join-Path $tmp $tscAsset
+            Invoke-WebRequest -Uri $tscUrl -OutFile $tscZip
+            $tscDir = Join-Path $tmp 'tsc'
+            Expand-Archive -Path $tscZip -DestinationPath $tscDir -Force
+            $exe = Get-ChildItem -Path $tscDir -Recurse -Filter 'shakeits-tsc.exe' | Select-Object -First 1
+            if (-not $exe) { throw 'no shakeits-tsc.exe in the archive' }
+            $dest = Join-Path $bin 'shakeits-tsc.exe'
+            if (Test-Path $dest) { Move-Item $dest "$dest.old" -Force -ErrorAction SilentlyContinue }
+            Copy-Item $exe.FullName $dest -Force
+            Write-Host 'Installed the shakeits-tsc helper.'
+        } catch {
+            Write-Warning "Could not install shakeits-tsc ($($_.Exception.Message)); it is optional, continuing."
+        }
     }
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
