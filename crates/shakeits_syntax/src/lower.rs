@@ -1198,8 +1198,8 @@ impl<'t> Lower<'_, '_, 't> {
         })
     }
 
-    /// `` `a${x}b` `` is `"a" + x + "b"`: the verifier then insists that `x`
-    /// is a string, so no implicit number-to-string conversion sneaks in.
+    /// `` `a${x}b` `` is `"a" + String(x) + "b"`: a string part is itself, an
+    /// integer is converted exactly (DESIGN A27), anything else is an error.
     fn template(&self, t: &ast::TemplateLiteral<'t>, line: Line) -> R<Expr> {
         let lit = |s: Vec<u16>| Expr {
             kind: ExprKind::Str(s),
@@ -1223,7 +1223,16 @@ impl<'t> Lower<'_, '_, 't> {
                 push(&mut acc, lit(cooked.encode_utf16().collect()));
             }
             if let Some(e) = t.expressions.get(i) {
-                push(&mut acc, self.expr(e)?);
+                // A string part is itself; an integer is converted (A27).
+                let part = self.expr(e)?;
+                let part_line = part.line;
+                push(
+                    &mut acc,
+                    Expr {
+                        kind: ExprKind::Method(Box::new(part), "$toString".into(), Vec::new()),
+                        line: part_line,
+                    },
+                );
             }
         }
         Ok(acc.unwrap_or_else(|| lit(Vec::new())))
@@ -1534,15 +1543,25 @@ impl<'t> Lower<'_, '_, 't> {
                 {
                     let name = m.property.name.as_str();
                     let ok = match name {
-                        "charAt" | "startsWith" | "endsWith" | "includes" | "indexOf" => {
-                            args.len() == 1
-                        }
+                        "charAt" | "startsWith" | "endsWith" | "includes" | "indexOf"
+                        | "lastIndexOf" | "at" | "repeat" => args.len() == 1,
                         "slice" => matches!(args.len(), 0..=2),
+                        "substring" | "padStart" | "padEnd" => matches!(args.len(), 1..=2),
+                        "replace" | "replaceAll" => args.len() == 2,
+                        "trim" | "trimStart" | "trimEnd" | "toUpperCase" | "toLowerCase" => {
+                            args.is_empty()
+                        }
+                        "split" => {
+                            return err(
+                                line,
+                                "`.split(...)` is not supported: the result array has no bounded, sound SMT encoding (DESIGN A27); use indexOf/slice to take the pieces you need",
+                            );
+                        }
                         _ => {
                             return err(
                                 line,
                                 format!(
-                                    "method `.{name}(...)` is not supported (strings: charAt, startsWith, endsWith, includes, indexOf, slice)"
+                                    "method `.{name}(...)` is not supported (strings: charAt, at, startsWith, endsWith, includes, indexOf, lastIndexOf, slice, substring, repeat, padStart, padEnd, trim, trimStart, trimEnd, toUpperCase, toLowerCase, replace, replaceAll)"
                                 ),
                             );
                         }
@@ -1551,6 +1570,19 @@ impl<'t> Lower<'_, '_, 't> {
                         return err(line, format!("wrong number of arguments to `.{name}`"));
                     }
                     ExprKind::Method(b(self.expr(&m.object)?), name.to_string(), args)
+                } else if let Expression::Identifier(id) = &c.callee
+                    && matches!(id.name.as_str(), "String" | "isAscii")
+                    && args.len() == 1
+                {
+                    // `String(n)` converts integers (DESIGN A27); `isAscii(s)` is
+                    // a contract predicate.
+                    let name = if id.name == "String" {
+                        "$toString"
+                    } else {
+                        "$isAscii"
+                    };
+                    let a = args.into_iter().next().expect("one argument");
+                    ExprKind::Method(b(a), name.to_string(), Vec::new())
                 } else if let Expression::Identifier(id) = &c.callee
                     && id.name == "implies"
                 {

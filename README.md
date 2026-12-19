@@ -165,15 +165,33 @@ export function firstChar(s: string): string {
 }
 ```
 
-Strings: literals, template literals (only with string parts), `===`/`!==`,
-`+`, `< <= > >=`, `.length`, `s[i]` and `s.charAt(i)` (the index must be
-provably in bounds, like arrays; the result is a one-character string),
-`startsWith`, `endsWith`, `includes`, `indexOf` (one argument, `-1` when
-absent) and `slice(a)` / `slice(a, b)`. `slice` arguments must be provably
-non-negative integers: JS counts negative ones from the end and ShakeITS does
-not model that silently. There is no implicit number-to-string conversion:
-`"a" + 1` and `` `${n}` `` with a number are errors. Strings are sequences of
-UTF-16 code units, as in JavaScript (see DESIGN A16).
+Strings: literals, template literals, `===`/`!==`, `+`, `< <= > >=`, `.length`,
+`s[i]` and `s.charAt(i)` (the index must be provably in bounds, like arrays;
+the result is a one-character string), `startsWith`, `endsWith`, `includes`,
+`indexOf`, and, with JavaScript semantics (DESIGN A17, A27):
+
+- `slice(a, b?)` and `substring(a, b?)`: negative `slice` indices count from the
+  end, `substring` clamps and swaps its arguments. Arguments must be integers.
+- `at(i)`: negative `i` counts from the end; out of range is `undefined` in JS,
+  so it is an obligation that the index is in range.
+- `lastIndexOf(t)` (`-1` when absent, `s.length` for `""`), `repeat(n)` (integer
+  literal `n` up to 256), `padStart(n, pad?)` / `padEnd` (literal non-empty `pad`).
+- `trim`, `trimStart`, `trimEnd` with the exact ECMAScript white space and line
+  terminator set (U+0009-000D, U+0020, U+00A0, U+1680, U+2000-200A, U+2028,
+  U+2029, U+202F, U+205F, U+3000, U+FEFF).
+- `toUpperCase`, `toLowerCase` for **ASCII only**: the string must be provably
+  ASCII (`@requires isAscii(s)`), otherwise there is an obligation that fails.
+- `replace(a, b)` (first match, string pattern) and `replaceAll(a, b)` (the
+  pattern must be provably non-empty). `$` patterns in `b` are not modelled: a
+  literal `b` with `$` is rejected and any other `b` needs `!b.includes("$")`.
+- `String(n)` and `` `${n}` ``: strings are themselves, booleans are `"true"` /
+  `"false"`, integers print their decimal digits (`|n| <= 2^53`, an obligation
+  that `n` is such an integer). Fractions, `"a" + 1` and implicit conversions are
+  errors; `split` and regular expressions are rejected.
+
+Strings are sequences of UTF-16 code units, as in JavaScript (see DESIGN A16).
+Z3 handles ground and length/inclusion reasoning well; deep equational facts
+about `trim`, `replaceAll` or case conversion of symbolic strings can time out.
 
 Objects are not SMT values: each one is flattened into one solver constant per
 field, so `p.x`, `result.x`, object literals (also nested) and `c ? p : q`
@@ -694,8 +712,9 @@ v0 is a working skeleton, not a sound verifier for real code yet:
   arrays or of optional/union elements, or object/array equality. `null` and
   `undefined` are not told apart, optional chaining works on fields only
   (no `f?.()` or `xs?.[i]`), and `switch` cases cannot fall through.
-- Strings: no `split`, `replace`, `trim`, `toUpperCase`, regular expressions,
-  negative `slice` indices, or number-to-string conversion.
+- Strings: no `split`, regular expressions, `localeCompare`, non-ASCII case
+  conversion, `$` replacement patterns, a symbolic `repeat` count, a
+  non-literal `padStart` pad, or non-integer number-to-string conversion.
 - Loops: `while` and `for (init; cond; update)` only (`break`/`continue` work,
   labels do not). Termination is proved only for loops with a `@decreases` and
   for recursion where every function of the cycle has a function-level

@@ -37,6 +37,12 @@ export function badTail(s: string): string {
   return s.slice(1);
 }
 
+// Strings: trim removes white space, so the length changes.
+@ensures result.length === s.length
+export function badTrim(s: string): string {
+  return s.trim();
+}
+
 // Objects: the fields are swapped.
 type Pt = { x: number; y: number };
 

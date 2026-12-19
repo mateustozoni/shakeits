@@ -167,16 +167,18 @@ export function firstChar(s: string): string {
 }
 ```
 
-Strings: literais, template literals (só com partes de string), `===`/`!==`,
-`+`, `< <= > >=`, `.length`, `s[i]` e `s.charAt(i)` (o índice precisa estar
-provadamente dentro dos limites, como em arrays; o resultado é uma string de um
-caractere), `startsWith`, `endsWith`, `includes`, `indexOf` (um argumento, `-1`
-quando ausente) e `slice(a)` / `slice(a, b)`. Os argumentos de `slice` precisam
-ser inteiros não negativos comprovadamente: o JS conta índices negativos a
-partir do fim, e o ShakeITS não modela isso em silêncio. Não há conversão
-implícita de número para string: `"a" + 1` e `` `${n}` `` com um número são
-erros. Strings são sequências de unidades de código UTF-16, como em JavaScript
-(veja A16 em DESIGN).
+Strings: literais, template literals, `===`/`!==`, `+`, `< <= > >=`, `.length`,
+`s[i]` e `s.charAt(i)` (índice comprovadamente dentro dos limites),
+`startsWith`, `endsWith`, `includes`, `indexOf` e, com a semântica do JS
+(A17, A27 em DESIGN): `slice` (índices negativos contam do fim) e `substring`
+(limita e troca os argumentos), `at(i)` (fora do intervalo é obrigação),
+`lastIndexOf`, `repeat(n)` (`n` literal inteiro até 256), `padStart`/`padEnd`
+(preenchimento literal), `trim`/`trimStart`/`trimEnd` (conjunto exato de
+espaços do ECMAScript), `toUpperCase`/`toLowerCase` só para ASCII
+(`@requires isAscii(s)`), `replace`/`replaceAll` (padrão string; sem padrões
+`$`) e `String(n)` / `` `${n}` `` para inteiros. `split` e expressões regulares
+são rejeitados. Strings são sequências de unidades de código UTF-16, como em
+JavaScript (veja A16 em DESIGN).
 
 Objetos não são valores do SMT: cada um é achatado em uma constante do solver
 por campo, então `p.x`, `result.x`, literais de objeto (também aninhados) e
@@ -439,8 +441,9 @@ A v0 é um esqueleto funcional, não um verificador sólido para código real ai
 - Só `number`, `boolean`, `string`, `number[]` / `readonly number[]`, `void` e
   objetos imutáveis desses tipos. Sem classes, genéricos, uniões, campos
   opcionais, arrays de strings ou de objetos, nem igualdade de objetos.
-- Strings: sem `split`, `replace`, `trim`, `toUpperCase`, expressões regulares,
-  índices negativos em `slice`, nem conversão de número para string.
+- Strings: sem `split`, expressões regulares, `localeCompare`, conversão de
+  caixa não ASCII, padrões `$` em `replace`, `repeat` simbólico nem conversão de
+  número não inteiro para string.
 - Laços: só `while` e `for (init; cond; update)` (`break`/`continue`
   funcionam, rótulos não). A terminação só é provada em laços com `@decreases`
   (nunca em recursão). `%` só em inteiros; `Math.abs/min/max/floor/ceil/trunc`.

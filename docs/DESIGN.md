@@ -137,7 +137,8 @@ lets recursion through, at the price of proving partial correctness only.
   `a, b >= 0`; for those, `str.substr s a (b - a)` equals JS `slice`,
   including clamping past the end and `a >= b` giving `""`. `indexOf` returns
   `-1` when absent, like `str.indexof`. Implicit string conversion
-  (`"a" + 1`, `${n}`) is rejected instead of modelled.
+  (`"a" + 1`) is rejected instead of modelled. *Superseded in part by A27:*
+  `slice` now takes negative indices, and `${n}` / `String(n)` convert integers.
 - **A18. Objects are immutable bundles of fields, flattened.** An object
   value is a map from field name to value, held by the verifier; there is
   no SMT datatype. A parameter of object type becomes one constant per field
@@ -304,6 +305,52 @@ lets recursion through, at the price of proving partial correctness only.
   `default`: the unmatched path contradicts the tag's membership fact. Arrays
   cannot hold optional or union elements, and these values introduce no new
   SMT sort, so Lean export behaves as before.
+
+- **A27. More string methods, with JS semantics.** All live in
+  `crates/shakeits_verify/src/strings.rs`; JS-exact results are checked against
+  Node in `tests/js_strings.tsv`. Index arguments must be *integers* (an
+  obligation; JS would truncate fractions and read `NaN` as 0). Where a method
+  needs unknowns, they are fresh solver constants that are *functionally*
+  defined (one value for every input), so a path never becomes vacuous.
+  - `slice(a, b)`: each index is `a < 0 ? max(len + a, 0) : min(a, len)`, result
+    `str.substr s from (to - from)` (empty when `from >= to`). `substring`
+    clamps to `[0, len]` (negatives are 0) and swaps so `from <= to`.
+  - `at(i)`: `k = i < 0 ? len + i : i`; `0 <= k < len` is an obligation (JS gives
+    `undefined` otherwise; unions are not modelled).
+  - `lastIndexOf(t)`: a fresh `r` with `r = -1` if `t` is absent, else the
+    largest `r <= len - |t|` with `s[r..r+|t|) = t` (so `""` gives `len`).
+  - `repeat(n)`: only an integer literal `0..=256`, unrolled; a symbolic count
+    makes `len * n` nonlinear. `padStart`/`padEnd(n, pad)`: only a literal non-empty
+    `pad` (default `" "`); the fill is a fresh string of length `max(n - len, 0)` in
+    `pad* . (proper prefix of pad)`, which fixes it uniquely.
+  - `trim*`: `s = p ++ r ++ q` (`trimStart` drops `q`, `trimEnd` drops `p`) with
+    fresh strings, `p, q` in `WS*`, and `r` empty, or starting and/or ending with a
+    non-WS unit (`re.comp`). `r` is unique and a decomposition always exists.
+    `WS` is ECMAScript WhiteSpace plus LineTerminator: U+0009-000D, U+0020, U+00A0,
+    U+1680, U+2000-200A, U+2028, U+2029, U+202F, U+205F, U+3000, U+FEFF (not
+    U+0085, U+180E or U+200B).
+  - `toUpperCase`/`toLowerCase`: only for ASCII. There is an obligation
+    `s in [\x00-\x7f]*` (state `isAscii(s)`, a contract predicate), and the
+    result is 26 nested `str.replace_all`. A per-index quantifier encoding was
+    tried and timed out on idempotence, which the chain proves quickly; reasoning
+    about individual characters of the result may still time out.
+  - `replace(a, b)`: `str.replace` (first match; an empty `a` prepends, as in JS).
+    `replaceAll(a, b)`: `str.replace_all`, which leaves the string alone for an
+    empty pattern where JS inserts `b` everywhere, so a non-empty pattern is an
+    obligation (free for a non-empty literal). A `$` in `b` triggers JS
+    replacement patterns (`$&`, `$1`, `$$`): a literal `b` with `$` is rejected,
+    any other `b` carries the obligation `!b.includes("$")`.
+  - `String(x)` and `${x}`: strings are themselves, booleans `"true"`/`"false"`,
+    numbers must be integers with `|n| <= 2^53` (obligations; beyond that JS
+    prints rounded digits or exponents) and give `str.from_int` of `|n|` with a
+    `-` prefix for negatives (`-0` prints `"0"`, as in JS). The digit count is
+    stated explicitly in the path because Z3 reasons poorly about `str.from_int`.
+    Floating point (fractions, `NaN`, `Infinity`) is rejected.
+  - `split` is rejected: its result array has no quantifier-free, bounded
+    encoding that stays sound; use `indexOf`/`slice`. Regular expressions,
+    `localeCompare`, `normalize` and non-ASCII case mapping are not modelled.
+  - The lean export does not translate strings (A19) and still refuses these
+    obligations with an error instead of a bad theorem.
 
 ## Open questions
 

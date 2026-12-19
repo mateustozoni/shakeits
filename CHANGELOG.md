@@ -9,6 +9,10 @@ ShakeITS is a research preview: expect breaking changes between minor versions.
 - Optional values (`T | undefined`, `T | null`, `x?: T`, `??`, `?.`),
   string/integer literal unions and discriminated unions of objects, with
   narrowing by `if`, `switch`, `typeof` and `@requires` (DESIGN A26).
+- More string methods with JS semantics (DESIGN A27): negative `slice`,
+  `substring`, `at`, `lastIndexOf`, `repeat`, `padStart`/`padEnd`, `trim*`,
+  ASCII `toUpperCase`/`toLowerCase` (`isAscii`), `replace`, `replaceAll`, and
+  integer `String(n)` / `${n}`.
 
 ## 0.3.0
 
