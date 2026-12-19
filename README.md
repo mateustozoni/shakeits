@@ -289,6 +289,15 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the reasoning and the open questions.
   [Prusti](https://github.com/viperproject/prusti-dev): contract-based
   verifiers for other languages.
 
+## Upstream projects
+
+[Rattle](https://github.com/anthropics/rattle) and
+[tsc-rs](https://github.com/pingdotgg/ts-rust) are tracked as pinned git
+submodules under `third_party/`, so moving to a new upstream version, or
+back to an old one, is one command: `scripts/upstream.sh use tsc-rs v0.8.0`.
+They are optional and not needed to build. See
+[third_party/README.md](third_party/README.md).
+
 ## License
 
 [Apache License 2.0](LICENSE), the same license as Rattle and TypeScript.

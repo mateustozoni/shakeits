@@ -1,0 +1,10 @@
+[submodule "third_party/rattle"]
+	path = third_party/rattle
+	url = https://github.com/anthropics/rattle
+	shallow = true
+	branch = main
+[submodule "third_party/tsc-rs"]
+	path = third_party/tsc-rs
+	url = https://github.com/pingdotgg/ts-rust
+	shallow = true
+	branch = main
