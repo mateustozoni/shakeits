@@ -1,23 +1,33 @@
 # ShakeITS
 
+**Verificação de contratos para TypeScript e JavaScript.** Escreva o que
+cada função exige de quem a chama e o que ela deve devolver. O ShakeITS
+transforma essas afirmações em obrigações de prova e usa o Z3 para
+demonstrá-las ou encontrar um contraexemplo.
+
 > [!WARNING]
-> **O ShakeITS é uma prévia de pesquisa (research preview).** Ele é experimental
-> e não é sólido de formas conhecidas (listadas em
-> [docs/DESIGN.md](docs/DESIGN.md)). Provas podem estar erradas, APIs e sintaxe
-> podem mudar sem aviso, e ele não serve para garantia de produção.
+> **Prévia de pesquisa (research preview).** Há limitações conhecidas que
+> podem levar a provas incorretas. A sintaxe e as APIs ainda podem mudar.
+> Consulte os [limites](#limites) e as [hipóteses do modelo](docs/DESIGN.md)
+> antes de confiar em um resultado.
 
-**Contratos verificados por máquina para TypeScript e JavaScript, com núcleo em Rust.**
+[Read in English](README.md) · [Última versão](https://github.com/mateustozoni/shakeits/releases/latest) · [Histórico](CHANGELOG.md)
 
-O ShakeITS leva para o TypeScript a ideia por trás do
-[Rattle](https://github.com/anthropics/rattle), da Anthropic: cada função traz
-um contrato (`@requires` / `@ensures`), uma pessoa revisa o contrato e uma
-máquina prova que o código o cumpre. Ele foi pensado para código escrito por
-agentes de IA, em que ler cada linha não é realista, mas ler os contratos é.
+## Experimente
 
-> **Status: v0.1, research preview.** Prova funções pequenas e puras sobre `number`,
-> `boolean`, `string`, `number[]` e objetos imutáveis desses tipos. Veja
-> [o que ainda não faz](#limites) e [docs/DESIGN.md](docs/DESIGN.md) para as
-> suposições por trás dele. [Read in English](README.md).
+```sh
+npx --yes @gadoscript/shakeits init shakeits-demo
+npx --yes @gadoscript/shakeits check shakeits-demo/hello.sts
+```
+
+Na primeira execução, o pacote baixa o CLI, o servidor MCP e o Z3 e confere
+a soma SHA-256 do arquivo. Em `hello.sts`, troque
+`return low > hi ? hi : low;` por `return low;` e rode o segundo comando
+outra vez. O verificador encontra um valor acima do limite superior.
+
+Inspirado no [Rattle](https://github.com/anthropics/rattle), o ShakeITS
+ajuda a revisar código escrito por pessoas e agentes. Comece pelo contrato.
+A prova só cobre as condições que você escreveu.
 
 ```ts
 // get.sts
@@ -151,12 +161,11 @@ e um agente pode usar as ferramentas MCP `shakeits_context_prompt` e
 
 ## Strings e objetos
 
-Tipos suportados: `number`, `boolean`, `string`, `number[]` / `readonly number[]`,
-`void`, e objetos imutáveis: um literal de tipo, ou um `type` / `interface`
-declarado no mesmo arquivo, cujos campos são `number`, `boolean`, `string`,
-`number[]` ou objetos aninhados (`readonly` é aceito e ignorado; campos
-opcionais, métodos, `extends` e genéricos não). Em `.js`, escreva objetos inline
-no JSDoc: `@param {{x: number, name: string}} p`.
+Use `number`, `boolean`, `string`, `void`, arrays e objetos imutáveis.
+Declare os campos em um tipo literal, em um `type` ou em uma `interface` do
+mesmo arquivo. Campos opcionais e objetos aninhados são aceitos.
+Em JavaScript, descreva o objeto no JSDoc, como em
+`@param {{x: number, name: string}} p`.
 
 ```ts
 type Point = { readonly x: number; readonly y: number };
@@ -227,6 +236,19 @@ métodos, atribuição a campos fora do construtor, `extends`, classes genérica
 getters/setters e campos privados `#x`. Veja `examples/classes.sts`, `.ts` e
 `.js`, `examples/bad_classes.sts` e [DESIGN A29](docs/DESIGN.md).
 
+## Uniões, campos opcionais e arrays
+
+O verificador aceita `T | undefined`, `T | null`, campos opcionais, uniões
+de literais de texto ou inteiros e uniões de objetos com uma propriedade
+discriminante. Use `if`, `switch`, `typeof` ou `@requires` para restringir os
+casos possíveis antes de acessar um campo. Veja [exemplos de uniões](examples/unions.sts).
+
+Arrays podem conter números, valores booleanos, strings ou objetos imutáveis.
+Para editar um array recebido da função chamadora, faça uma cópia com
+`xs.slice()`. O verificador permite atribuição dentro dos limites, `push` e
+`pop` em arrays locais sem outras referências. Uma anotação de tipo ou
+`??` não copia o array. Veja [os exemplos](examples/arrays.sts).
+
 ## Laços e quantificadores
 
 Um laço precisa de um `@invariant`: o que é verdade toda vez que a condição do
@@ -261,6 +283,15 @@ contadores: isso permite que o solver raciocine sobre eles como inteiros, o que
 
 Em `@ensures`, um parâmetro sempre significa o valor que quem chamou passou,
 mesmo que o corpo o reatribua.
+
+### Término de laços e recursão
+
+Com `@decreases`, indique uma medida inteira que diminui a cada iteração ou
+chamada recursiva. Em recursão mútua, todas as funções do ciclo precisam de
+uma medida. Use `shakeits check --require-termination examples/recursion.sts`
+para exigir que o verificador também demonstre o término.
+Sem essa exigência, uma pós-condição vale se a função retornar.
+Veja [os exemplos de recursão](examples/recursion.sts).
 
 ## Modo estrito
 
@@ -305,7 +336,9 @@ Para toda função com contrato (ou marcada com `@verify`), o ShakeITS prova:
 - cada `@ensures` vale em todo `return`, assumindo o `@requires`;
 - cada leitura de array `xs[i]` usa um índice inteiro dentro dos limites (em JS,
   uma leitura fora dos limites dá `undefined` em silêncio);
-- nenhuma divisão por zero (em JS, ela dá `Infinity` ou `NaN` em silêncio);
+- no modo padrão, não há divisões por zero. Com `--float`, a divisão segue o
+  IEEE 754 e pode produzir `Infinity` ou `NaN`
+- medidas `@decreases` são não negativas e diminuem a cada passo
 - todo `console.assert(...)` vale (como prova, não como checagem em tempo de execução);
 - toda chamada a outra função satisfaz o `@requires` dela, e então só o
   `@ensures` dela é assumido sobre o resultado. Os corpos nunca são embutidos,
@@ -326,7 +359,7 @@ $ cargo install --git https://github.com/mateustozoni/shakeits shakeits_cli shak
 ```
 
 O script instala em `~/.shakeits/bin` e avisa se isso precisa estar no `PATH`.
-Defina `SHAKEITS_VERSION=v0.1.0` para escolher uma versão.
+Defina `SHAKEITS_VERSION=v0.5.0` para escolher uma versão.
 
 Depois:
 
@@ -335,7 +368,7 @@ $ shakeits doctor            # version, z3 and config; says what is missing
 $ shakeits init my-project   # shakeits.toml, hello.sts, AGENTS.md, CLAUDE.md
 $ cd my-project && shakeits check hello.sts
 $ shakeits update            # later: replace the binary with the latest release
-$ shakeits update --version v0.1.0
+$ shakeits update --version v0.5.0
 $ shakeits update --with-tsc # instala também o auxiliar opcional shakeits-tsc (cerca de 10 MB)
 ```
 
@@ -415,6 +448,12 @@ obrigação, mais a desatualização do `@context`; opcionais `z3`, `timeout` e
 `shakeits_context_prompt` e `shakeits_stamp` (só `path`; reescreve o arquivo).
 Ele usa o Z3 incluído, ou um no `PATH` (ou defina `SHAKEITS_Z3`).
 
+## Editor
+
+O comando `shakeits lsp` inicia o servidor de linguagem. Ele publica
+diagnósticos dos contratos, mostra o estado dos blocos `@context` e lê as
+opções de `shakeits.toml`. Veja a [configuração do editor](README.md#editor-lsp).
+
 ## Obrigações difíceis: Lean 4
 
 Quando o Z3 responde `unknown` ou estoura o tempo limite (aritmética não linear,
@@ -487,8 +526,15 @@ no `PATH`, roda o Lean no arquivo, confere o tipo da declaração e os axiomas (
 `Classical.choice`, `Quot.sound`). Sem `lake` só valem as checagens textuais e
 nada conta como provado. Com `--lean-proofs`, uma obrigação que o Z3 deixou
 `unknown` passa a provada se a prova Lean passar; as refutadas nunca são
-sobrescritas. A ferramenta MCP `shakeits_lean_check` faz o mesmo. A tradução
-SMT para Lean em si continua confiada.
+sobrescritas. A ferramenta MCP `shakeits_lean_check` faz a mesma conferência.
+
+A [exportação de strings](examples/lean_strings.sts) usa uma lista de
+unidades UTF-16. Assim, o índice de um emoji ou de um substituto isolado
+coincide com o do JavaScript. Há suporte para concatenação, tamanho,
+indexação, trechos e busca da primeira ocorrência. Operações ainda sem
+tradução impedem a exportação da obrigação.
+
+A correção da tradução de SMT para Lean continua sendo uma hipótese do modelo.
 
 ## Como funciona
 
@@ -507,7 +553,7 @@ SMT para Lean em si continua confiada.
 
 ## Limites
 
-A v0 é um esqueleto funcional, não um verificador sólido para código real ainda:
+Ao revisar uma prova, leve em conta as hipóteses a seguir.
 
 - **Por padrão, `number` é um real matemático.** Use `shakeits check --float`
   para considerar o arredondamento IEEE 754, `NaN`, `Infinity` e `-0`.
@@ -517,29 +563,32 @@ A v0 é um esqueleto funcional, não um verificador sólido para código real ai
   as atribuições preservem essa representação, inclusive o sinal do zero.
   Essas condições podem rejeitar programas corretos. A medida de término
   precisa ser um inteiro finito e diminuir após o arredondamento.
-- Só `number`, `boolean`, `string`, `number[]` / `readonly number[]`, `void` e
-  objetos imutáveis desses tipos. Classes só as simples (veja acima), sem herança, genéricos, uniões, campos
-  opcionais, arrays de strings ou de objetos, nem igualdade de objetos.
-- Strings: sem `split` com `limit` ou separador regex, expressões regulares, `localeCompare`, conversão de
-  caixa não ASCII, padrões `$` em `replace`, `repeat` simbólico nem conversão de
-  número não inteiro para string.
-- Laços: só `while` e `for (init; cond; update)` (`break`/`continue`
-  funcionam, rótulos não). A terminação só é provada em laços com `@decreases`
-  (nunca em recursão). `%` só em inteiros; `Math.abs/min/max/floor/ceil/trunc`.
-  Sem mutação de arrays nem de campos de objetos.
+- O subconjunto de tipos exclui herança, genéricos, uniões como `number | string`,
+  arrays aninhados e comparação de objetos ou arrays por identidade. O modelo
+  trata `null` e `undefined` como ausência e não distingue os dois.
+- `split` aceita separadores de texto. Expressões regulares, limite de partes,
+  conversão de caixa fora de ASCII e `repeat` com contagem simbólica
+  estão fora do subconjunto.
+- Os laços aceitos são `while` e `for (init; condição; atualização)`.
+  `break` e `continue` funcionam sem rótulos. O operador `%` requer inteiros.
+  A mutação de parâmetros ou campos de objetos é rejeitada.
 - Em `.sts`, comece cada anotação em uma linha própria. A
   [análise com oxc](docs/DESIGN.md) acompanha expressões de várias linhas
   e ignora anotações aparentes em strings, templates e comentários.
   O `build` rejeita anotações inválidas ou fora de lugar.
-- Os tipos não são checados pelo próprio ShakeITS: rode também o `tsc` (ou o
-  `tsc-rs`).
-- A terminação não é provada (só correção parcial).
+- Rode também o TypeScript no projeto completo. A opção experimental
+  `--typecheck-contracts` checa os predicados em um arquivo separado.
+- Uma função marcada para verificação que acaba ignorada faz o comando falhar.
+  Funções auxiliares que recebem ou retornam objetos ou arrays também precisam
+  ser verificadas.
+- Para exigir o término, use `--require-termination`.
 
 ## Roteiro
 
-1. Mover o front end para um fork do [tsc-rs](https://github.com/pingdotgg/ts-rust),
-   para que os contratos sejam sintaxe real, checada por tipos como qualquer
-   expressão, com um LSP.
+1. Usar mais informações do compilador TypeScript nas provas. O servidor
+   [LSP](README.md#editor-lsp) e a opção `--typecheck-contracts` já cobrem
+   predicados de funções, classes e laços. Veja a
+   [avaliação do tsc-rs](docs/tsc-rs.md).
 2. ~~Modo estrito que rejeita `any`, casts e outros buracos nos tipos do TypeScript.~~
    Feito: veja [Modo estrito](#modo-estrito).
 3. ~~Strings, objetos, registros imutáveis e números IEEE 754.~~ Veja

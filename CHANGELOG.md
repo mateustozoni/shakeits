@@ -4,6 +4,29 @@ ShakeITS is a research preview: expect breaking changes between minor versions.
 
 ## Unreleased
 
+## 0.5.0
+
+- Verification now fails when an opted-in function is skipped. CLI, JSON,
+  editor and MCP diagnostics distinguish skips from refuted obligations.
+- Native annotations follow TypeScript token and expression spans across
+  lines. Misplaced annotations block builds and context edits. A standalone
+  function-level `@decreases` opts the function in.
+- Contract type checking validates boolean predicates in TypeScript and
+  JavaScript, including class invariants and loops. Errors point to the
+  original UTF-16 source positions.
+- `shakeits lean prove` and `shakeits_lean_prove` try tactics on untouched
+  placeholders and only save checked proofs. The Lean exporter now models
+  a subset of UTF-16 string operations, including split offsets.
+- Termination checks follow calls inside array literals and constructors.
+  Typed aliases and nullish coalescing preserve array identity. Helpers at
+  reference boundaries must opt in. Circular contract expansion is rejected.
+- In `--float` mode, rounding and the sign of zero are preserved in index
+  arithmetic and termination checks. Proofs requiring exact counters now
+  include range obligations.
+- The npm package pins the five release digests and installs atomically.
+  The platform installers and `shakeits update` verify every requested archive
+  before replacing binaries. Releases use Z3 5.5.0. Building from source
+  requires Rust 1.97 or newer.
 - Contracts on class methods, instance and static (DESIGN A29): `this.field`
   in contracts (fields typed by the class's declared properties), params and
   `result`; an optional class-level `@invariant`, assumed on entry and checked
