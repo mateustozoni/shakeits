@@ -198,6 +198,9 @@ fn parse_source(source: &str, lang: Lang) -> Result<Module, Vec<LowerError>> {
         if let Some(c) = native.remove(&stmt.span().start) {
             contract.merge(c);
         }
+        // The same tag can annotate a loop. Only a measure on the function
+        // itself opts that function into verification (A10, A25).
+        contract.verify |= !contract.decreases.is_empty();
         let span = stmt.span();
         let code = &source[span.start as usize..span.end as usize];
         module.docs.push(ir::FunctionDoc {

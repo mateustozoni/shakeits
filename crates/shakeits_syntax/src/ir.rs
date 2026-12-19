@@ -267,8 +267,8 @@ pub struct Function {
     /// reported as skipped.
     pub body: Result<Vec<Stmt>, LowerError>,
     pub line: Line,
-    /// True when the function opted in with `@requires`, `@ensures` or
-    /// `@verify`. Other functions are only lowered so that callers can use
+    /// True when the function opted in with `@requires`, `@ensures`,
+    /// `@decreases` or `@verify`. Other functions are only lowered so that callers can use
     /// their (empty) contracts.
     pub verify: bool,
 }

@@ -84,9 +84,9 @@ lets recursion through, at the price of proving partial correctness only.
 - **A9. Apache-2.0**, as chosen when the repository was created: the same
   as Rattle and TypeScript, and compatible with depending on oxc and tsc-rs
   (both MIT).
-- **A10. Opt-in per function.** Only functions with `@requires`,
-  `@ensures` or `@verify` are verified, so the tool can run on an existing
-  codebase without noise.
+- **A10. Opt-in per function.** A top-level function opts in with `@requires`,
+  `@ensures`, `@verify` or its own `@decreases`. A measure on a loop inside
+  the function leaves the enclosing function's opt-in unchanged.
 
 - **A11. `@context` staleness is detected, not judged.** The stamp is an
   FNV-1a fingerprint (32 bits) of the function's source, whitespace

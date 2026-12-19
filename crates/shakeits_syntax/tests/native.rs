@@ -79,6 +79,24 @@ export function f(s: string): string { return s; }
 }
 
 #[test]
+fn a_measure_alone_opts_in_only_when_attached_to_a_function() {
+    for tag in ["@decreases n", "/** @decreases n */"] {
+        let src = format!("{tag}\nfunction recurse(n: number): number {{ return recurse(n); }}");
+        let m = parse_module(&src);
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        assert!(m.functions[0].verify);
+        assert!(m.functions[0].decreases.is_some());
+    }
+    for tag in ["@decreases n", "// @decreases n"] {
+        let src = format!("function unverified(n: number): void {{\n{tag}\nwhile (false) {{}}\n}}");
+        let m = parse_module(&src);
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        assert!(!m.functions[0].verify);
+        assert!(m.functions[0].decreases.is_none());
+    }
+}
+
+#[test]
 fn annotations_do_not_change_the_owner_of_else() {
     let src = "@verify\nfunction f(x: boolean): void {\n  if (x)\n    @invariant true\n    while (false) {}\n  else {}\n}";
     let ts = try_build(src).unwrap();
