@@ -9,7 +9,7 @@ meant for code written by AI agents, where reading every line is not
 realistic but reading the contracts is.
 
 > **Status: v0, experimental.** It proves small, pure functions over
-> `number`, `boolean` and `number[]`. See [what it can't do yet](#limits) and
+> `number`, `boolean`, `string`, `number[]` and immutable objects of those. See [what it can't do yet](#limits) and
 > [docs/DESIGN.md](docs/DESIGN.md) for the assumptions behind it.
 > [Leia em português](README.pt-BR.md).
 
@@ -99,6 +99,46 @@ $ shakeits check examples/context.sts
 
 `shakeits build` keeps each context as a `/** @context ... */` comment in the
 `.ts` output, so editors show it on hover.
+
+## Strings and objects
+
+Supported types: `number`, `boolean`, `string`, `number[]` / `readonly number[]`,
+`void`, and immutable objects: a type literal, or a `type` / `interface`
+declared in the same file, whose fields are `number`, `boolean`, `string`,
+`number[]` or nested objects (`readonly` is accepted and ignored; optional
+fields, methods, `extends` and generics are not). In `.js`, write objects
+inline in JSDoc: `@param {{x: number, name: string}} p`.
+
+```ts
+type Point = { readonly x: number; readonly y: number };
+
+@ensures result.x === p.y && result.y === p.x
+export function swap(p: Point): Point {
+  return { x: p.y, y: p.x };
+}
+
+@requires s.length > 0
+@ensures result.length === 1 && s.startsWith(result)
+export function firstChar(s: string): string {
+  return s[0];
+}
+```
+
+Strings: literals, template literals (only with string parts), `===`/`!==`,
+`+`, `< <= > >=`, `.length`, `s[i]` and `s.charAt(i)` (the index must be
+provably in bounds, like arrays; the result is a one-character string),
+`startsWith`, `endsWith`, `includes`, `indexOf` (one argument, `-1` when
+absent) and `slice(a)` / `slice(a, b)`. `slice` arguments must be provably
+non-negative integers: JS counts negative ones from the end and ShakeITS does
+not model that silently. There is no implicit number-to-string conversion:
+`"a" + 1` and `` `${n}` `` with a number are errors. Strings are sequences of
+UTF-16 code units, as in JavaScript (see DESIGN A16).
+
+Objects are not SMT values: each one is flattened into one solver constant per
+field, so `p.x`, `result.x`, object literals (also nested) and `c ? p : q`
+work, and an object can be passed to and returned from other verified
+functions. `===` on objects is reference equality in JS, so it is rejected:
+compare fields. Assigning to a field is rejected: build a new object.
 
 ## Loops and quantifiers
 
@@ -295,10 +335,13 @@ v0 is a working skeleton, not a sound verifier for real code yet:
 - **`number` is modelled as a mathematical real.** Floating-point rounding,
   `NaN`, `Infinity` and `-0` are ignored, so a proof about `0.1 + 0.2` can be
   wrong. IEEE 754 modelling is on the roadmap.
-- Only `number`, `boolean`, `number[]` / `readonly number[]` and `void`. No
-  strings, objects, classes, generics or unions yet.
+- Only `number`, `boolean`, `string`, `number[]` / `readonly number[]`,
+  `void` and immutable objects of those. No classes, generics, unions,
+  optional fields, arrays of strings or objects, or object equality.
+- Strings: no `split`, `replace`, `trim`, `toUpperCase`, regular expressions,
+  negative `slice` indices, or number-to-string conversion.
 - Loops: `while` and `for (init; cond; update)` only, no `break`/`continue`,
-  no termination proof. No mutation of arrays yet.
+  no termination proof. No mutation of arrays or object fields.
 - The `.sts` contract lines are found by a line-based pre-pass, not by a real
   parser.
 - Types are not checked by ShakeITS itself: run `tsc` (or `tsc-rs`) too.

@@ -118,6 +118,39 @@ lets recursion through, at the price of proving partial correctness only.
     the easy escape hatches; `tsc` must still pass.
   - Parsing failures have no strict findings; the syntax error is reported
     by the check itself, which fails anyway.
+- **A16. Strings are UTF-16 code units, modelled as SMT strings.** SMT-LIB
+  strings are sequences of Unicode code points; JavaScript strings are
+  sequences of UTF-16 code units, so `"😀".length` is 2 in JS and 1 for a
+  naive SMT string. ShakeITS keeps JS semantics: string literals are turned
+  into their code units (an astral character becomes two surrogates, so the
+  literal above has length 2), and every string the solver invents (a
+  parameter, a call result, a havocked loop variable) is constrained to
+  characters `<= 0xFFFF` with a regular-expression membership fact. Under that
+  restriction a code point is a code unit, so `str.len`, `str.at`,
+  `str.indexof`, `str.prefixof` and the others agree with `.length`,
+  `charAt`, `indexOf`, `startsWith`. Consequences: lone surrogates are legal
+  values (as in JS); no normalisation or locale comparison is modelled;
+  `<`/`>` compare by code unit, as JS does. Counterexamples print characters as
+  `\u{..}` escapes.
+- **A17. Out-of-range string access is an obligation, not `""`/`undefined`.**
+  `s[i]` and `s.charAt(i)` require `Number.isInteger(i) && 0 <= i < s.length`
+  (JS gives `undefined` / `""` otherwise). `slice(a, b)` requires integer
+  `a, b >= 0`; for those, `str.substr s a (b - a)` equals JS `slice`,
+  including clamping past the end and `a >= b` giving `""`. `indexOf` returns
+  `-1` when absent, like `str.indexof`. Implicit string conversion
+  (`"a" + 1`, `${n}`) is rejected instead of modelled.
+- **A18. Objects are immutable bundles of fields, flattened.** An object
+  value is a map from field name to value, held by the verifier; there is
+  no SMT datatype. A parameter of object type becomes one constant per field
+  (`p_p__x`, nested ones `p_p__q__x`), so equality of whole objects does not
+  exist as a term. `===` on objects is rejected because JS compares
+  references, which these values do not have. Fields are never assigned
+  (rejected). Number fields are `Real` (no per-field integer sort yet: say
+  `Number.isInteger(p.x)` in the contract). A returned or passed object must
+  have exactly the declared fields. `c ? p : q` on objects is merged field by
+  field. Objects with `number[]` fields work in code and contracts, but
+  `===` on the arrays is not supported and a called function cannot return
+  an array field.
 
 ## Open questions
 
