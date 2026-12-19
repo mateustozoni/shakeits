@@ -15,9 +15,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Z3
         run: |
-          python -m venv "$env:RUNNER_TEMP\z3"
-          $bin = "$env:RUNNER_TEMP\z3\Scripts"
-          & "$bin\pip.exe" install --quiet z3-solver==5.5.0.0
+          $zip = "$env:RUNNER_TEMP\z3.zip"
+          Invoke-WebRequest https://github.com/Z3Prover/z3/releases/download/z3-5.5.0/z3-5.5.0-x64-win.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '973a2821a7df4e4f2df78ca689f8380cad98a7a119f4449f80aa141d6001ee5a') {
+            throw 'Z3 checksum mismatch'
+          }
+          Expand-Archive $zip "$env:RUNNER_TEMP\z3"
+          $bin = "$env:RUNNER_TEMP\z3\z3-5.5.0-x64-win\bin"
           & "$bin\z3.exe" --version
           $bin >> $env:GITHUB_PATH
       - run: cargo test --locked --workspace
