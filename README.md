@@ -233,7 +233,7 @@ to set up.
 ```console
 $ curl -fsSL https://raw.githubusercontent.com/mateustozoni/shakeits/main/install.sh | sh   # Linux, macOS
 $ irm https://raw.githubusercontent.com/mateustozoni/shakeits/main/install.ps1 | iex         # Windows (PowerShell)
-$ npm i -g shakeits                                                                         # or: npx shakeits check file.sts
+$ npm i -g @gadoscript/shakeits                                                             # or: npx @gadoscript/shakeits check file.sts
 $ cargo install --git https://github.com/mateustozoni/shakeits shakeits_cli shakeits_mcp    # from source; needs z3 on PATH
 ```
 
@@ -294,7 +294,7 @@ The install methods above already include it:
 
 ```console
 $ claude mcp add shakeits -- shakeits-mcp
-$ claude mcp add shakeits -- npx -y -p shakeits shakeits-mcp   # npm, without a global install
+$ claude mcp add shakeits -- npx -y -p @gadoscript/shakeits shakeits-mcp   # npm, without a global install
 ```
 
 Other MCP clients take the same command in their JSON config:
