@@ -1,0 +1,19 @@
+// Export with: shakeits check --lean-all --emit-lean lean examples/lean.sts
+// After Mathlib setup: shakeits lean prove lean examples/lean.sts
+
+@requires Number.isInteger(n) && Number.isInteger(limit) && n < limit
+@ensures result <= limit
+export function next(n: number, limit: number): number {
+  return n + 1;
+}
+
+@requires x >= 0
+@ensures result > 0
+export function shift(x: number): number {
+  return x + 2;
+}
+
+@ensures result >= 0
+export function square(x: number): number {
+  return x * x;
+}
