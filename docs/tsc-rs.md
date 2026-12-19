@@ -41,13 +41,13 @@ Linux x86-64, 4 cores, rust 1.97, `cargo build --release`, no jemalloc
 ## Checking contracts
 
 `shakeits check --typecheck-contracts FILE` asks a TypeScript compiler whether
-each `@requires`, `@ensures` and loop `@invariant` expression is assignable to
+each `@requires`, `@ensures` and class or loop `@invariant` expression is assignable to
 `boolean`. For example, `@requires xs.length` fails because it is numeric.
 Use `@requires xs.length > 0` to express a nonempty array.
 
 The checker also understands named functions exported by default, top-level
 variables initialized with an arrow or function expression, and identifier-named
-class methods and function fields. A well-typed clause can still be false.
+class methods, constructors and function fields. A well-typed clause can still be false.
 Only the separate verification pass generates proof obligations, and only
 for functions in its supported subset.
 
@@ -71,7 +71,9 @@ produce an error in the editor and exit status 2 on the CLI.
    preserving the types of parameters, generic variables, `this` and loop
    counters. In the temporary checks, a precondition acts as a TypeScript
    assertion for later clauses. Each postcondition binds `result` in its own
-   scope using the return annotation or `ReturnType`. The copy also supplies
+   scope using the return annotation, `ReturnType`, or the constructed instance
+   type. Each class invariant is checked once in its own instance scope,
+   away from constructor parameters and method locals. The copy also supplies
    signatures for `forall`, `exists`, `implies` and `isAscii`.
 3. ShakeITS runs `$SHAKEITS_TSC` if set, or looks for `shakeits-tsc` beside
    the CLI and on PATH. A command such as `tsc` should accept standard
@@ -115,8 +117,8 @@ cp crates/shakeits_tscheck/target/release/shakeits-tsc ~/.local/bin/   # or set 
 - TypeScript permits `any` where a boolean is expected. Use ShakeITS
   `--strict` to catch explicit uses of `any` and other escape hatches.
 - Nested closures, multiple bindings in a single variable declaration,
-  computed properties, accessors and constructors are outside site discovery.
-  Invariants are checked on `while` and `for` loops with a test expression.
+  computed properties and accessors are outside site discovery.
+  Loop invariants are checked on `while` and `for` loops with a test expression.
   The verifier checks `@decreases` separately.
 - The compiler can see additional names in the surrounding TypeScript
   scope. The verifier enforces its own rules on names, including entry

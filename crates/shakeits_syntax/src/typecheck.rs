@@ -4,7 +4,7 @@
 //! or executed. Only errors inside a clause are diagnostics for the user.
 
 use crate::Lang;
-use crate::sites::{ContractSite, LoopSite, Position, contract_sites};
+use crate::sites::{ContractSite, InvariantSite, Position, contract_sites};
 use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,7 +209,7 @@ function implies(a, b) { return true; }
 
 enum Site<'a> {
     Function(&'a ContractSite),
-    Loop(&'a LoopSite),
+    Invariant(&'a InvariantSite),
 }
 
 pub fn synthesize(source: &str, lang: Lang) -> Synthetic {
@@ -222,16 +222,16 @@ pub fn synthesize(source: &str, lang: Lang) -> Synthetic {
         ..Default::default()
     };
     let mut edits = Vec::new();
+    let offset = |pos: Position| match pos {
+        Position::Block(at) | Position::Class(at) => at,
+        Position::Expression(span) => span.start,
+        Position::Ambient => src.len() as u32,
+    };
     for f in &sites.sites {
-        let start = match f.position {
-            Position::Block(at) => at,
-            Position::Expression(span) => span.start,
-            Position::Ambient => src.len() as u32,
-        };
-        edits.push((start, f.position, Site::Function(f)));
+        edits.push((offset(f.position), f.position, Site::Function(f)));
     }
-    for l in &sites.loops {
-        edits.push((l.test.start, Position::Expression(l.test), Site::Loop(l)));
+    for inv in &sites.invariants {
+        edits.push((offset(inv.position), inv.position, Site::Invariant(inv)));
     }
     edits.sort_by_key(|(start, ..)| *start);
     let mut cursor = 0;
@@ -274,10 +274,18 @@ pub fn synthesize(source: &str, lang: Lang) -> Synthetic {
                     out.push("}\n");
                 }
             }
-            Site::Loop(l) => {
-                for clause in &l.invariants {
-                    out.predicate(&original, js, &l.name, "invariant", clause, None);
+            Site::Invariant(inv) => {
+                // Check a class invariant once, in a fresh instance scope so
+                // constructor parameters and method locals cannot leak in.
+                if matches!(pos, Position::Class(_)) {
+                    out.push(&format!("#__shakeits_invariant_{index}() {{\n"));
+                }
+                for clause in &inv.invariants {
+                    out.predicate(&original, js, &inv.name, "invariant", clause, None);
                     out.push(separator);
+                }
+                if matches!(pos, Position::Class(_)) {
+                    out.push("}\n");
                 }
             }
         }
@@ -309,10 +317,15 @@ fn parse_line(row: &str) -> Option<Diagnostic<'_>> {
     let (path, pos) = prefix.rsplit_once('(')?;
     let (line, col) = pos.split_once(',')?;
     let (code, message) = rest.split_once(": ")?;
+    let line = line.parse().ok()?;
+    let column = col.parse().ok()?;
+    if line == 0 || column == 0 {
+        return None;
+    }
     Some(Diagnostic {
         path,
-        line: line.parse().ok()?,
-        column: col.parse().ok()?,
+        line,
+        column,
         code: code.parse().ok()?,
         message,
     })
@@ -401,6 +414,7 @@ mod tests {
             String::new(),
             unrelated.to_owned(),
             format!("error TS6044: bad argument\n{probe}"),
+            format!("contracts.ts(0,1): error TS1234: invalid position\n{probe}"),
             format!("other.ts(1,2): error TS1234: other file\n{probe}"),
             format!(
                 "contracts.ts({},1): error TS2304: broken helper\n{probe}",
@@ -440,9 +454,65 @@ export default function zero(result: string): number {
                 .iter()
                 .map(|r| r.function.as_str())
                 .collect::<Vec<_>>(),
-            ["id", "method", "field", "zero", "zero"]
+            ["id", "C.method", "C.field", "zero", "zero"]
         );
         assert_eq!(s.regions.last().unwrap().kind, "invariant");
+    }
+
+    #[test]
+    fn keeps_class_invariants_separate_from_method_and_constructor_contracts() {
+        let src = r#"@invariant this.count >= 0
+export class Counter {
+    count: number;
+    @requires n >= 0
+    @ensures this.count === n && result.count === n
+    constructor(n: number) { this.count = n; }
+    @ensures result === this.count
+    read(): number { return this.count; }
+    @requires n >= 0
+    static twice(n: number): number { return n + n; }
+}"#;
+        let s = synthesize(src, Lang::ShakeTs);
+        assert_eq!(
+            s.regions
+                .iter()
+                .map(|r| (r.function.as_str(), r.kind))
+                .collect::<Vec<_>>(),
+            [
+                ("Counter", "invariant"),
+                ("Counter.constructor", "requires"),
+                ("Counter.constructor", "ensures"),
+                ("Counter.read", "ensures"),
+                ("Counter.twice", "requires")
+            ]
+        );
+        assert!(s.source.contains("(result: this): boolean"));
+        assert!(
+            crate::parse_module_as(&s.source, Lang::TypeScript)
+                .errors
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn preserves_templates_and_comments_and_skips_invalid_syntax() {
+        let src = "// @requires ignored\n@ensures result === `hello ${name}` // text\nfunction greet(name: string): string { return `hello ${name}`; }";
+        let s = synthesize(src, Lang::ShakeTs);
+        assert_eq!(s.regions.len(), 1);
+        assert_eq!(s.source.matches("`hello ${name}`").count(), 2);
+        assert!(
+            crate::parse_module_as(&s.source, Lang::TypeScript)
+                .errors
+                .is_empty()
+        );
+
+        let malformed = "/** @requires x */\nconst broken = (x: number) =>";
+        assert!(
+            !crate::parse_module_as(malformed, Lang::TypeScript)
+                .errors
+                .is_empty()
+        );
+        assert!(synthesize(malformed, Lang::TypeScript).is_empty());
     }
 
     #[test]

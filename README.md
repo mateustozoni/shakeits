@@ -513,7 +513,7 @@ $ shakeits update --with-tsc # also install the optional shakeits-tsc helper (ab
 ```
 
 `shakeits check --typecheck-contracts FILE` checks that `@requires`,
-`@ensures` and loop `@invariant` expressions are assignable to `boolean`.
+`@ensures` and class or loop `@invariant` expressions are assignable to `boolean`.
 It uses TypeScript annotations or JavaScript JSDoc and reports the line and
 column of each error. Set `[check] typecheck_contracts = true` to enable it
 in the CLI and editor. This experimental check needs `shakeits-tsc`

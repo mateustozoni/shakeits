@@ -89,6 +89,7 @@ echo "examples OK"
 # (SHAKEITS_TSC, or the shakeits-tsc helper built from crates/shakeits_tscheck).
 if [ -n "${SHAKEITS_TSC:-}" ] || command -v shakeits-tsc > /dev/null; then
   $bin check --typecheck-contracts examples/safe_index.sts examples/abs_clamp.sts examples/loops.sts examples/strings.sts examples/strings2.sts examples/objects.sts examples/unions.sts examples/loops.js examples/arrays.js
+  $bin check --typecheck-contracts examples/classes.sts examples/classes.ts examples/classes.js
   out=$($bin check --typecheck-contracts examples/typo_contract.ts || true)
   echo "$out"
   echo "$out" | grep -q "typo_contract.ts:6:17: .*TS2551" || { echo "typo_contract.ts: expected TS2551 on the property"; exit 1; }
@@ -104,6 +105,14 @@ export function bad(xs) {
   for (let i = 0; i < xs.length; i++) {}
   return xs.length;
 }
+/** @invariant this.coutn >= 0 */
+export class Counter {
+  /** @type {number} */
+  count;
+  /** @param {number} n
+   * @ensures this.coutn === n */
+  constructor(n) { this.count = n; }
+}
 EOS
   out=$($bin check --typecheck-contracts "$tmp/predicates.mjs" || true)
   rm -f "$tmp/predicates.mjs"
@@ -111,6 +120,8 @@ EOS
   for tag in requires ensures invariant; do
     echo "$out" | grep -q "@$tag of bad: TS.*boolean" || { echo "predicates.mjs: expected boolean error for @$tag"; exit 1; }
   done
+  echo "$out" | grep -q "@invariant of Counter: TS2551" || { echo "expected class invariant typo"; exit 1; }
+  echo "$out" | grep -q "@ensures of Counter.constructor: TS2551" || { echo "expected constructor typo"; exit 1; }
   if SHAKEITS_TSC=true $bin check --typecheck-contracts examples/safe_index.sts > /dev/null 2>&1; then
     echo "a no-op checker must not pass"; exit 1
   fi

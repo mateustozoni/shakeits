@@ -35,14 +35,15 @@ pub struct ContractSite {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Position {
     Block(u32),
+    Class(u32),
     Expression(Span),
     Ambient,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct LoopSite {
+pub(crate) struct InvariantSite {
     pub name: String,
-    pub test: Span,
+    pub position: Position,
     pub invariants: contracts::Clauses,
 }
 
@@ -52,7 +53,7 @@ pub struct Sites {
     /// The original file with native contract lines blanked out.
     pub ts_source: String,
     pub sites: Vec<ContractSite>,
-    pub(crate) loops: Vec<LoopSite>,
+    pub(crate) invariants: Vec<InvariantSite>,
 }
 
 enum Callable<'a> {
@@ -74,13 +75,23 @@ struct Collector<'s> {
     comments: &'s [oxc_ast::Comment],
     native: std::collections::HashMap<u32, contracts::ContractText>,
     sites: Vec<ContractSite>,
-    loops: Vec<LoopSite>,
+    invariants: Vec<InvariantSite>,
     name: String,
 }
 
 impl Collector<'_> {
-    fn record(&mut self, start: u32, name: &str, f: Callable<'_>, member: bool) {
-        self.name = name.to_owned();
+    fn contract(&mut self, start: u32) -> contracts::ContractText {
+        let mut c = contracts::doc_comment_before(self.source, self.comments, start)
+            .map(|(text, at)| contracts::parse_tags(text, self.lines.line(at)))
+            .unwrap_or_default();
+        if let Some(n) = self.native.remove(&start) {
+            c.merge(n);
+        }
+        c
+    }
+
+    fn record(&mut self, start: u32, name: &str, f: Callable<'_>, class: Option<&str>) {
+        self.name = class.map_or_else(|| name.to_owned(), |c| format!("{c}.{name}"));
         let (params, types, ret, position) = match f {
             Callable::Function(f) => {
                 let pos = f.body.as_ref().map_or(Position::Ambient, |body| {
@@ -99,12 +110,7 @@ impl Collector<'_> {
                 (&f.params, &f.type_parameters, &f.return_type, pos)
             }
         };
-        let mut c = contracts::doc_comment_before(self.source, self.comments, start)
-            .map(|(text, at)| contracts::parse_tags(text, self.lines.line(at)))
-            .unwrap_or_default();
-        if let Some(n) = self.native.remove(&start) {
-            c.merge(n);
-        }
+        let c = self.contract(start);
         if c.requires.is_empty() && c.ensures.is_empty() {
             return;
         }
@@ -114,7 +120,7 @@ impl Collector<'_> {
             .strip_prefix('(')
             .and_then(|p| p.strip_suffix(')'))
             .unwrap_or(params);
-        let receiver = if member { "this." } else { "" };
+        let receiver = if class.is_some() { "this." } else { "" };
         // Use an instantiation expression rather than erasing T to unknown.
         let args = types
             .as_ref()
@@ -128,7 +134,7 @@ impl Collector<'_> {
             })
             .unwrap_or_default();
         self.sites.push(ContractSite {
-            name: name.to_owned(),
+            name: self.name.clone(),
             type_params: types
                 .as_ref()
                 .map(|t| slice(t.span).to_owned())
@@ -139,7 +145,11 @@ impl Collector<'_> {
                 .map(|r| slice(r.type_annotation.span()).to_owned()),
             requires: c.requires,
             ensures: c.ensures,
-            inferred_return: format!("ReturnType<typeof {receiver}{name}{args}>"),
+            inferred_return: if class.is_some() && name == "constructor" {
+                "this".into()
+            } else {
+                format!("ReturnType<typeof {receiver}{name}{args}>")
+            },
             position,
         });
     }
@@ -153,9 +163,9 @@ impl Collector<'_> {
             invariants.extend(c.invariants);
         }
         if !invariants.is_empty() {
-            self.loops.push(LoopSite {
+            self.invariants.push(InvariantSite {
                 name: self.name.clone(),
-                test,
+                position: Position::Expression(test),
                 invariants,
             });
         }
@@ -202,10 +212,12 @@ pub fn contract_sites(source: &str, lang: Lang) -> Sites {
         comments: &ret.program.comments,
         native: stripped.contracts,
         sites: Vec::new(),
-        loops: Vec::new(),
+        invariants: Vec::new(),
         name: String::new(),
     };
-    if !ret.fatal_error {
+    // Recovered syntax can have missing bodies and zero-length spans. The
+    // normal front end reports these parse errors at their original locations.
+    if !ret.fatal_error && ret.diagnostics.is_empty() {
         for stmt in &ret.program.body {
             let start = stmt.span().start;
             let decl = match stmt {
@@ -215,7 +227,7 @@ pub fn contract_sites(source: &str, lang: Lang) -> Sites {
                         &e.declaration
                         && let Some(id) = &f.id
                     {
-                        collector.record(start, id.name.as_str(), Callable::Function(f), false);
+                        collector.record(start, id.name.as_str(), Callable::Function(f), None);
                     }
                     continue;
                 }
@@ -224,7 +236,7 @@ pub fn contract_sites(source: &str, lang: Lang) -> Sites {
             match decl {
                 Some(Declaration::FunctionDeclaration(f)) => {
                     if let Some(id) = &f.id {
-                        collector.record(start, id.name.as_str(), Callable::Function(f), false);
+                        collector.record(start, id.name.as_str(), Callable::Function(f), None);
                     }
                 }
                 Some(Declaration::VariableDeclaration(v)) => {
@@ -232,15 +244,28 @@ pub fn contract_sites(source: &str, lang: Lang) -> Sites {
                         && let BindingPattern::BindingIdentifier(id) = &binding.id
                         && let Some(f) = initializer(binding.init.as_ref())
                     {
-                        collector.record(start, id.name.as_str(), f, false);
+                        collector.record(start, id.name.as_str(), f, None);
                     }
                 }
                 Some(Declaration::ClassDeclaration(class)) => {
+                    let Some(class_id) = &class.id else { continue };
+                    let name = class_id.name.as_str();
+                    let invariants = collector.contract(start).invariants;
+                    if !invariants.is_empty() {
+                        collector.invariants.push(InvariantSite {
+                            name: name.to_owned(),
+                            position: Position::Class(class.body.span.start + 1),
+                            invariants,
+                        });
+                    }
                     for element in &class.body.body {
                         let (key, f) = match element {
                             ClassElement::MethodDefinition(m)
-                                if m.kind == MethodDefinitionKind::Method
-                                    && !m.computed
+                                if matches!(
+                                    m.kind,
+                                    MethodDefinitionKind::Method
+                                        | MethodDefinitionKind::Constructor
+                                ) && !m.computed
                                     && m.value.body.is_some() =>
                             {
                                 (&m.key, Callable::Function(&m.value))
@@ -254,7 +279,7 @@ pub fn contract_sites(source: &str, lang: Lang) -> Sites {
                             _ => continue,
                         };
                         if let oxc_ast::ast::PropertyKey::StaticIdentifier(id) = key {
-                            collector.record(element.span().start, id.name.as_str(), f, true);
+                            collector.record(element.span().start, id.name.as_str(), f, Some(name));
                         }
                     }
                 }
@@ -264,7 +289,7 @@ pub fn contract_sites(source: &str, lang: Lang) -> Sites {
     }
     Sites {
         sites: collector.sites,
-        loops: collector.loops,
+        invariants: collector.invariants,
         ts_source: stripped.source,
     }
 }
