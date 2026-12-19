@@ -124,9 +124,8 @@ bound. The fix is in the code (restore `d > hi ? hi : d`), not in the
 
 Points that surprise people:
 
-- `@ensures` mentions parameters by their entry values. Do not reassign
-  parameters: the check reads variables where the `return` is, so a reassigned
-  parameter would show its new value. Copy it into a `let` first.
+- `@ensures` mentions parameters by the values the caller passed, even if the
+  body reassigns them.
 - `@requires` cannot mention `result`.
 - An index `xs[i]` needs `Number.isInteger(i) && i >= 0 && i < xs.length` in
   scope, because in JS `xs[0.5]` and `xs[-1]` silently give `undefined`.
@@ -134,24 +133,49 @@ Points that surprise people:
 - Several `@ensures` lines are all required. Use `||` inside one for a choice.
 - Operators in clauses: `&& || !`, `=== !==`, `< <= > >=`, `+ - * /`, `?:`.
   Use `===`, never `==`.
-- Quantifiers and loop clauses (when your `shakeits --help` mentions them):
-  `forall(lo, hi, k => body)`, `exists(lo, hi, k => body)`, `implies(a, b)`.
+- Ranges and implications: `forall(lo, hi, k => body)` and
+  `exists(lo, hi, k => body)` (integers `lo <= k < hi`), `implies(a, b)`.
+  No function calls inside `forall`/`exists` yet.
 
 ## Loops and invariants
 
 A loop needs an `@invariant`: a boolean fact that is true before the loop,
 stays true after each iteration, and, together with the loop condition being
-false, implies what you need afterwards. Write it above the `while` / `for`.
+false, implies what you need afterwards. In `.sts` write `@invariant ...`
+lines directly above the `while` / `for`; in `.ts` and `.js` use
+`// @invariant ...` comments there. Only `while` and
+`for (init; cond; update)` loops, without `break`/`continue`, are supported.
 Start from the postcondition: if the result is "the sum of the first `i`
 items", the invariant is `s === sum of the first i items` plus the range of
 `i` (`0 <= i && i <= xs.length`). Without the range of the counter, index
-reads inside the loop will fail. Termination is not proved, only that the
-result is right if the function returns.
+reads inside the loop will fail. Always state `Number.isInteger(i)` for
+counters: integer facts let Z3 treat `i` as an integer, without them many
+obligations time out. Termination is not proved, only that the result is
+right if the function returns.
+
+```ts
+@requires xs.length > 0
+@ensures forall(0, xs.length, k => xs[k] <= result)
+@ensures exists(0, xs.length, k => xs[k] === result)
+export function max(xs: readonly number[]): number {
+  let m = xs[0];
+  @invariant Number.isInteger(i) && 1 <= i && i <= xs.length
+  @invariant forall(0, i, k => xs[k] <= m)
+  @invariant exists(0, i, k => xs[k] === m)
+  for (let i = 1; i < xs.length; i++) {
+    if (xs[i] > m) {
+      m = xs[i];
+    }
+  }
+  return m;
+}
+```
 
 If a loop fails, find which part broke: the invariant does not hold on entry
 (initialize differently), is not preserved (strengthen it with a fact the
 body relies on), or is too weak to give the postcondition (add the missing
-fact). Check `examples/` in the ShakeITS repo for the exact current syntax.
+fact). The messages say which: "holds on entry", "is preserved", or a
+postcondition after the loop.
 
 ## Reading counterexamples
 
