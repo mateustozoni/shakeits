@@ -520,8 +520,10 @@ A v0 é um esqueleto funcional, não um verificador sólido para código real ai
   funcionam, rótulos não). A terminação só é provada em laços com `@decreases`
   (nunca em recursão). `%` só em inteiros; `Math.abs/min/max/floor/ceil/trunc`.
   Sem mutação de arrays nem de campos de objetos.
-- As linhas de contrato `.sts` são encontradas por uma pré-passagem baseada em
-  linhas, não por um parser de verdade.
+- Em `.sts`, comece cada anotação em uma linha própria. A
+  [análise com oxc](docs/DESIGN.md) acompanha expressões de várias linhas
+  e ignora anotações aparentes em strings, templates e comentários.
+  O `build` rejeita anotações inválidas ou fora de lugar.
 - Os tipos não são checados pelo próprio ShakeITS: rode também o `tsc` (ou o
   `tsc-rs`).
 - A terminação não é provada (só correção parcial).

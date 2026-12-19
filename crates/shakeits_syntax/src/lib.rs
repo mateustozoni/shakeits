@@ -29,7 +29,7 @@ pub mod typecheck;
 use std::cell::RefCell;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Declaration, Statement};
+use oxc_ast::ast::{Class, Declaration, ExportDefaultDeclarationKind, Function, Statement};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
@@ -70,8 +70,48 @@ pub fn parse_module(source: &str) -> Module {
     parse_module_as(source, Lang::ShakeTs)
 }
 
+/// Entry points shared by native attachment and lowering.
+fn top_level_function<'a>(stmt: &'a Statement<'a>) -> Option<&'a Function<'a>> {
+    match stmt {
+        Statement::FunctionDeclaration(f) => Some(f),
+        Statement::ExportDeclaration(e) => match &e.declaration {
+            Declaration::FunctionDeclaration(f) => Some(f),
+            _ => None,
+        },
+        Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(f) if f.id.is_some() => Some(f),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn top_level_class<'a>(stmt: &'a Statement<'a>) -> Option<&'a Class<'a>> {
+    match stmt {
+        Statement::ClassDeclaration(c) => Some(c),
+        Statement::ExportDeclaration(e) => match &e.declaration {
+            Declaration::ClassDeclaration(c) => Some(c),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Parse `source` as `lang` and lower it to a [`Module`].
 pub fn parse_module_as(source: &str, lang: Lang) -> Module {
+    parse_source(source, lang).unwrap_or_else(|errors| Module {
+        errors,
+        ..Default::default()
+    })
+}
+
+/// Contexts can describe functions outside the proof subset. Refuse a
+/// broken file, but keep docs when only individual functions fail lowering.
+pub fn parse_for_context(source: &str, lang: Lang) -> Result<Module, LowerError> {
+    parse_source(source, lang).map_err(|mut errors| errors.remove(0))
+}
+
+fn parse_source(source: &str, lang: Lang) -> Result<Module, Vec<LowerError>> {
     let stripped = match lang {
         Lang::ShakeTs => contracts::strip_native(source),
         Lang::TypeScript | Lang::JavaScript => contracts::Stripped {
@@ -79,6 +119,9 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
             ..Default::default()
         },
     };
+    if !stripped.errors.is_empty() {
+        return Err(stripped.errors);
+    }
     let mut native = stripped.contracts;
     let source = stripped.source.as_str();
     let allocator = Allocator::default();
@@ -101,8 +144,8 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
             line,
         });
     }
-    if ret.fatal_error {
-        return module;
+    if !module.errors.is_empty() {
+        return Err(module.errors);
     }
 
     let mut types = lower::TypeEnv::new();
@@ -126,15 +169,7 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
     }
 
     for stmt in &ret.program.body {
-        let class = match stmt {
-            Statement::ClassDeclaration(c) => Some(c),
-            Statement::ExportDeclaration(e) => match &e.declaration {
-                Declaration::ClassDeclaration(c) => Some(c),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(class) = class {
+        if let Some(class) = top_level_class(stmt) {
             let doc =
                 contracts::doc_comment_before(source, &ret.program.comments, stmt.span().start);
             let mut contract = doc
@@ -153,13 +188,8 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
             module.errors.extend(errs);
             continue;
         }
-        let func = match stmt {
-            Statement::FunctionDeclaration(f) => f,
-            Statement::ExportDeclaration(e) => match &e.declaration {
-                Declaration::FunctionDeclaration(f) => f,
-                _ => continue,
-            },
-            _ => continue,
+        let Some(func) = top_level_function(stmt) else {
+            continue;
         };
         let doc = contracts::doc_comment_before(source, &ret.program.comments, stmt.span().start);
         let mut contract = doc
@@ -168,6 +198,9 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
         if let Some(c) = native.remove(&stmt.span().start) {
             contract.merge(c);
         }
+        // The same tag can annotate a loop. Only a measure on the function
+        // itself opts that function into verification (A10, A25).
+        contract.verify |= !contract.decreases.is_empty();
         let span = stmt.span();
         let code = &source[span.start as usize..span.end as usize];
         module.docs.push(ir::FunctionDoc {
@@ -177,6 +210,9 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
                 .map(|id| id.name.to_string())
                 .unwrap_or_default(),
             line: lines.line(func.span.start),
+            context_insert_line: contract
+                .native_line
+                .unwrap_or_else(|| lines.line(span.start)),
             context: contract.context.clone(),
             fingerprint: fingerprint(code, &contract),
             source: code.to_string(),
@@ -224,14 +260,33 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
             line,
         });
     }
-    module
+    Ok(module)
 }
 
 /// `.sts` → `.ts`: the source with ShakeITS contract lines blanked out, so
 /// line numbers and offsets stay the same (no source map needed).
-/// `@context` blocks are kept, as `/** ... */` comments.
+/// `@context` blocks are kept, as `/** ... */` comments. For malformed
+/// annotations the input is unchanged. Use [`try_build`] for diagnostics.
 pub fn build(source: &str) -> String {
-    contracts::strip_native(source).built
+    try_build(source).unwrap_or_else(|_| source.to_owned())
+}
+
+/// Build without silently dropping invalid or unattached native annotations.
+/// This checks placement and syntax only, independently of the proof subset.
+pub fn try_build(source: &str) -> Result<String, LowerError> {
+    let stripped = contracts::strip_native(source);
+    if let Some(e) = stripped.errors.into_iter().next() {
+        return Err(e);
+    }
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &stripped.built, SourceType::ts()).parse();
+    if let Some(d) = parsed.diagnostics.first() {
+        return Err(LowerError {
+            line: LineIndex::new(&stripped.built).line(d.labels.first().map_or(0, |l| l.offset())),
+            message: format!("syntax error: {d}"),
+        });
+    }
+    Ok(stripped.built)
 }
 
 /// FNV-1a over the function's code and contract clauses, folded to 32 bits.

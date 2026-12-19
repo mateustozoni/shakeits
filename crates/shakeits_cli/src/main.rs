@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use shakeits_syntax::ir::ContextStatus;
 use shakeits_syntax::prompts::context_prompt;
 use shakeits_syntax::strict::strict_findings;
-use shakeits_syntax::{Lang, build, parse_module_as, stamp_contexts};
+use shakeits_syntax::{Lang, parse_for_context, parse_module_as, stamp_contexts, try_build};
 use shakeits_verify::{ProofStatus, Verdict, check, plan_with};
 
 const USAGE: &str = "\
@@ -173,7 +173,13 @@ fn run_build(args: &[String]) -> ExitCode {
             }
         }
     }
-    let ts = build(&src);
+    let ts = match try_build(&src) {
+        Ok(ts) => ts,
+        Err(e) => {
+            eprintln!("error: {input}:{}: {}", e.line, e.message);
+            return ExitCode::FAILURE;
+        }
+    };
     match output {
         None => print!("{ts}"),
         Some(out) => {
@@ -267,7 +273,13 @@ fn run_context(args: &[String]) -> ExitCode {
             }
         };
         let lang = Lang::from_path(file);
-        let module = parse_module_as(&src, lang);
+        let module = match parse_for_context(&src, lang) {
+            Ok(module) => module,
+            Err(e) => {
+                eprintln!("error: {file}:{}: {}", e.line, e.message);
+                return ExitCode::FAILURE;
+            }
+        };
         if stamp {
             let (new_src, stamped) = stamp_contexts(&src, &module);
             if !stamped.is_empty() {

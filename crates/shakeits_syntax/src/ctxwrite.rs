@@ -90,7 +90,15 @@ pub fn write_contexts(
     } else {
         "\n"
     };
-    let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_string).collect();
+    let bom = if source.starts_with('\u{feff}') {
+        "\u{feff}"
+    } else {
+        ""
+    };
+    let mut lines: Vec<String> = source[bom.len()..]
+        .split_inclusive('\n')
+        .map(str::to_string)
+        .collect();
     let mut edits: Vec<(usize, usize, Vec<String>)> = Vec::new();
     let mut failed = Vec::new();
     for (line, text) in texts {
@@ -108,7 +116,7 @@ pub fn write_contexts(
         let new = new.into_iter().map(|l| format!("{l}{nl}"));
         lines.splice(start..end, new);
     }
-    (lines.concat(), failed)
+    (format!("{bom}{}", lines.concat()), failed)
 }
 
 fn indent_of(line: &str) -> &str {
@@ -141,7 +149,7 @@ type Edit = (usize, usize, Vec<String>);
 
 fn plan_edit(lines: &[String], lang: Lang, doc: &FunctionDoc, text: &str) -> Result<Edit, String> {
     let fp = doc.fingerprint.as_str();
-    let fn_idx = (doc.line as usize).saturating_sub(1);
+    let fn_idx = (doc.context_insert_line as usize).saturating_sub(1);
     if fn_idx >= lines.len() {
         return Err("function line out of range".into());
     }
@@ -150,8 +158,7 @@ fn plan_edit(lines: &[String], lang: Lang, doc: &FunctionDoc, text: &str) -> Res
     }
     let indent = indent_of(&lines[fn_idx]).to_string();
     if lang == Lang::ShakeTs {
-        let at = native_insert_at(lines, fn_idx);
-        return Ok((at, at, native_block(&indent, fp, text)));
+        return Ok((fn_idx, fn_idx, native_block(&indent, fp, text)));
     }
     // .ts / .js: inside the doc comment right above the function, if any.
     if fn_idx > 0 {
@@ -246,37 +253,6 @@ fn replace_plan(lines: &[String], start: usize, fp: &str, text: &str) -> Result<
     Ok((start, end, new))
 }
 
-fn is_native_tag(t: &str) -> bool {
-    ["@requires", "@ensures", "@pre ", "@post "]
-        .iter()
-        .any(|p| t.starts_with(p))
-}
-
-/// Where a new native block goes: above the function's native contract lines
-/// (and their continuation lines), or right above the function.
-fn native_insert_at(lines: &[String], fn_idx: usize) -> usize {
-    let mut top = fn_idx;
-    let mut i = fn_idx;
-    while i > 0 {
-        let t = lines[i - 1].trim();
-        if is_native_tag(t) {
-            i -= 1;
-            top = i;
-            continue;
-        }
-        let code_like = t.is_empty()
-            || t.ends_with([';', '{', '}'])
-            || t.starts_with("//")
-            || t.starts_with("/*")
-            || t.starts_with('*');
-        if code_like {
-            break;
-        }
-        i -= 1;
-    }
-    top
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,6 +286,20 @@ mod tests {
         let out = fill(src, Lang::ShakeTs);
         assert!(out.starts_with("const x = 1;\n@context #"), "{out}");
         assert!(out.contains("@end\n@requires a > 0\n"), "{out}");
+    }
+
+    #[test]
+    fn sts_insert_uses_the_parsed_block_not_text_in_a_template() {
+        let src = "const sample = `\n@requires fake\n`\n@verify\n// note\nexport\nfunction f(): number { return 1; }\n";
+        let out = fill(src, Lang::ShakeTs);
+        assert!(
+            out.starts_with("const sample = `\n@requires fake\n`\n@context #"),
+            "{out}"
+        );
+        assert!(
+            out.contains("@end\n@verify\n// note\nexport\nfunction f"),
+            "{out}"
+        );
     }
 
     #[test]

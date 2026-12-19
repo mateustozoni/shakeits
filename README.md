@@ -795,8 +795,9 @@ v0 is a working skeleton, not a sound verifier for real code yet:
   `abs/min/max/floor/ceil/trunc`. Only arrays you created locally can be
   mutated (`xs[i] = v` in bounds, `push`, `pop`); no mutation of parameters or
   object fields.
-- The `.sts` contract lines are found by a line-based pre-pass, not by a real
-  parser.
+- Start each `.sts` tag on its own line. [The oxc pre-pass](docs/DESIGN.md)
+  follows multiline expressions and ignores tag text in strings, template
+  literals and comments. `build` rejects malformed or misplaced annotations.
 - Types are not checked by ShakeITS itself: run `tsc` (or `tsc-rs`) too.
 - Without `@decreases`, only partial correctness is proved: the postcondition holds *if* the function returns.
 
