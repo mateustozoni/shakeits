@@ -90,7 +90,7 @@ impl ContextText {
 }
 
 /// Lines that close a `@context` block.
-const CONTEXT_END: [&str; 4] = ["@end", "@endcontext", "@endcomment", "@end-context"];
+pub(crate) const CONTEXT_END: [&str; 4] = ["@end", "@endcontext", "@endcomment", "@end-context"];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Open {

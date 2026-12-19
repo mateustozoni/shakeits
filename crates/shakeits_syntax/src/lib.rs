@@ -18,6 +18,7 @@
 //! doc comment, so the file stays valid and runs unchanged.
 
 pub mod contracts;
+mod ctxwrite;
 pub mod ir;
 mod lower;
 pub mod prompts;
@@ -32,6 +33,7 @@ use oxc_ast::ast::{Declaration, Statement};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
+pub use ctxwrite::{clean_context_text, write_contexts};
 use ir::{LowerError, Module};
 
 /// Which flavour of source file this is.

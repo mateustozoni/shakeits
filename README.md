@@ -100,10 +100,45 @@ $ shakeits check examples/context.sts
 | `shakeits context FILE...` | Lists each function's context as missing, unstamped, fresh or stale; exits non-zero if any is missing or stale |
 | `shakeits context --prompt FILE...` | Prints a ready-to-send prompt per missing or stale function (code, contracts and old context) asking an LLM to write the new block |
 | `shakeits context --stamp FILE...` | After you (or the agent) reviewed the text, records the current fingerprint |
+| `shakeits context --fill FILE...` | Writes each missing or stale context with a command you configure, then stamps it (see below) |
 | `shakeits check --require-context` | Makes a missing, unstamped or stale context fail the build, for CI |
 
 `shakeits build` keeps each context as a `/** @context ... */` comment in the
 `.ts` output, so editors show it on hover.
+
+### Filling contexts with a model
+
+`--fill` is provider-agnostic: you name a command, ShakeITS feeds it one
+function's prompt on stdin and reads the new context text from stdout. Any
+CLI that works that way will do (`claude -p`, `llm`, `ollama run ...`, your own
+script).
+
+```toml
+# shakeits.toml
+[context]
+command = "claude -p"   # or $SHAKEITS_CONTEXT_CMD, or --command "..."
+timeout = 120           # seconds per function
+```
+
+```console
+$ shakeits context --fill --dry-run src/price.sts   # show the diff, change nothing
+$ shakeits context --fill src/price.sts             # write and stamp
+$ shakeits build --fill-context src/price.sts -o price.ts
+```
+
+The command line is split into arguments (quotes and backslashes work) and run
+directly, with no shell. ShakeITS puts the text in as a native `@context ... @end`
+block in `.sts`, or inside the function's `/** */` comment in `.ts` and `.js`,
+stamps it, and prints a `-`/`+` summary of what changed. It only touches
+functions whose context is **missing or stale**: fresh and hand-written
+unstamped ones are left alone. It refuses (and keeps going with the next
+function) when the command fails, times out, prints nothing, or prints text
+that would break the comment (`*/`, an `@end` line, a line starting with `@`).
+Review the diff like any other change; `--fill` stamps what the model wrote.
+
+Without a command, `shakeits context --prompt` prints the prompts to answer
+yourself, and an agent can use the MCP tools `shakeits_context_prompt` and
+`shakeits_stamp` (see [below](#use-with-claude-code--mcp-clients)).
 
 ## Strings and objects
 
@@ -556,12 +591,13 @@ v0 is a working skeleton, not a sound verifier for real code yet:
    [Strings and objects](#strings-and-objects) and
    [Floating point](#floating-point-ieee-754) (opt-in, `--float`).
 4. Lean 4 back end for obligations Z3 can't do, with proofs written by agents.
-   Export is done (see [above](#hard-obligations-lean-4)); checking finished
-   proofs back is not.
+   Export and checking finished proofs back are done (see
+   [above](#hard-obligations-lean-4)); what is open is more proof automation.
 5. ~~Agent Skills and an MCP server so Claude can write and fix proofs.~~ Done:
    the skill is in [`skills/shakeits`](skills/shakeits) and the server in
-   [`crates/shakeits_mcp`](crates/shakeits_mcp). Open: fill in stale `@context`
-   blocks during `shakeits build`.
+   [`crates/shakeits_mcp`](crates/shakeits_mcp). Stale `@context` blocks can be
+   filled in by a command you configure: see
+   [Filling contexts with a model](#filling-contexts-with-a-model).
 6. ~~`npm` package with prebuilt binaries.~~ Done: see [Install](#install).
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the reasoning and the open questions.

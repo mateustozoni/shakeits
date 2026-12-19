@@ -2,6 +2,7 @@
 
 mod config;
 mod doctor;
+mod fill;
 mod init;
 mod jsonout;
 mod leancmd;
@@ -26,7 +27,8 @@ USAGE:
     shakeits context [OPTIONS] <FILE>...
                                         list each function's @context: missing, unstamped,
                                         fresh, or stale (code changed since it was written)
-    shakeits build <FILE.sts> [-o OUT]  turn a .sts file into plain .ts (contract lines
+    shakeits build [--fill-context] <FILE.sts> [-o OUT]
+                                        turn a .sts file into plain .ts (contract lines
                                         blanked out, line numbers kept); stdout without -o
     shakeits lean check [--require-lean] [--json] <DIR> <FILE>...
                                         check finished Lean proofs of exported obligations
@@ -64,6 +66,16 @@ OPTIONS (context):
     --stamp              after reviewing, stamp each context with the current code fingerprint
     --prompt             print a prompt asking an LLM to write or update each missing or
                          stale context (paste its answer back above the function)
+    --fill               write each missing or stale context with a command you configure
+                         (shakeits.toml [context] command, $SHAKEITS_CONTEXT_CMD or --command),
+                         then stamp it; fresh contexts are never touched
+    --dry-run            with --fill: show what would be written, change nothing
+    --command <CMD>      with --fill: the command (gets the prompt on stdin, prints the text)
+    --timeout <SECONDS>  with --fill: per-function time limit (default: 120)
+
+OPTIONS (build):
+    --fill-context       first fill missing or stale contexts in the .sts file, as
+                         `context --fill` does (also takes --dry-run, --command, --timeout)
 ";
 
 fn main() -> ExitCode {
@@ -89,21 +101,66 @@ fn main() -> ExitCode {
 }
 
 fn run_build(args: &[String]) -> ExitCode {
-    let (input, output) = match args {
-        [i] => (i, None),
-        [i, o, out] if o == "-o" => (i, Some(out)),
-        _ => {
-            eprint!("{USAGE}");
-            return ExitCode::from(2);
+    let mut fill_opts = FillArgs::default();
+    let mut fill_context = false;
+    let mut input: Option<&String> = None;
+    let mut output: Option<&String> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--fill-context" => fill_context = true,
+            "-o" => match it.next() {
+                Some(o) if output.is_none() => output = Some(o),
+                _ => {
+                    eprint!("{USAGE}");
+                    return ExitCode::from(2);
+                }
+            },
+            f if fill_opts.take(f, &mut it) => {}
+            f if f.starts_with('-') => {
+                eprint!("{USAGE}");
+                return ExitCode::from(2);
+            }
+            _ if input.is_none() => input = Some(a),
+            _ => {
+                eprint!("{USAGE}");
+                return ExitCode::from(2);
+            }
         }
+    }
+    let Some(input) = input else {
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
     };
-    let src = match std::fs::read_to_string(input) {
+    let mut src = match std::fs::read_to_string(input) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: {input}: {e}");
             return ExitCode::from(2);
         }
     };
+    if fill_context {
+        // The build output may go to stdout, so the summary goes to stderr.
+        let opts = match fill_opts.options() {
+            Ok(o) => o,
+            Err(code) => return code,
+        };
+        match fill::fill_file(input, &src, &opts, &mut |l| eprintln!("{l}")) {
+            // On a dry run the build uses the file as it is.
+            Ok((new_src, r)) => {
+                if !opts.dry_run {
+                    src = new_src;
+                }
+                if r.failed > 0 {
+                    eprintln!("{} context(s) could not be filled", r.failed);
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
     let ts = build(&src);
     match output {
         None => print!("{ts}"),
@@ -117,13 +174,76 @@ fn run_build(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Flags shared by `context --fill` and `build --fill-context`.
+#[derive(Default)]
+struct FillArgs {
+    dry_run: bool,
+    command: Option<String>,
+    timeout: Option<u64>,
+}
+
+impl FillArgs {
+    /// Consume `flag` (and its value) if it is one of ours.
+    fn take<'a>(&mut self, flag: &str, it: &mut impl Iterator<Item = &'a String>) -> bool {
+        match flag {
+            "--dry-run" => self.dry_run = true,
+            "--command" => self.command = it.next().cloned(),
+            "--timeout" => self.timeout = it.next().and_then(|v| v.parse().ok()),
+            _ => return false,
+        }
+        true
+    }
+
+    fn options(&self) -> Result<fill::Options, ExitCode> {
+        let (_, cfg) = config::load().map_err(|e| {
+            eprintln!("error: {e}");
+            ExitCode::from(2)
+        })?;
+        let Some(cmd) = fill::resolve_command(self.command.as_deref(), &cfg) else {
+            eprintln!("{}", fill::NO_COMMAND);
+            return Err(ExitCode::from(2));
+        };
+        let argv = fill::split_args(&cmd).map_err(|e| {
+            eprintln!("error: context command: {e}");
+            ExitCode::from(2)
+        })?;
+        let secs = self
+            .timeout
+            .or(cfg.context_timeout.map(u64::from))
+            .unwrap_or(fill::DEFAULT_TIMEOUT);
+        Ok(fill::Options {
+            argv,
+            timeout: std::time::Duration::from_secs(secs),
+            dry_run: self.dry_run,
+        })
+    }
+}
+
 fn run_context(args: &[String]) -> ExitCode {
     let stamp = args.iter().any(|a| a == "--stamp");
     let prompt = args.iter().any(|a| a == "--prompt");
-    let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let mut fill_args = FillArgs::default();
+    let mut do_fill = false;
+    let mut files: Vec<&String> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--stamp" | "--prompt" => {}
+            "--fill" => do_fill = true,
+            f if fill_args.take(f, &mut it) => {}
+            f if f.starts_with("--") => {
+                eprint!("{USAGE}");
+                return ExitCode::from(2);
+            }
+            _ => files.push(a),
+        }
+    }
     if files.is_empty() {
         eprint!("{USAGE}");
         return ExitCode::from(2);
+    }
+    if do_fill {
+        return run_fill(&files, &fill_args);
     }
     let mut needs_work = false;
     for file in files {
@@ -176,6 +296,40 @@ fn run_context(args: &[String]) -> ExitCode {
         }
     }
     if needs_work && !stamp && !prompt {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn run_fill(files: &[&String], args: &FillArgs) -> ExitCode {
+    let opts = match args.options() {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
+    let (mut filled, mut failed) = (0, 0);
+    for file in files {
+        let src = match std::fs::read_to_string(file) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: {file}: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        match fill::fill_file(file, &src, &opts, &mut |l| println!("{l}")) {
+            Ok((_, r)) => {
+                filled += r.filled;
+                failed += r.failed;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let verb = if opts.dry_run { "would fill" } else { "filled" };
+    println!("{verb} {filled} context(s), {failed} failed");
+    if failed > 0 {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
