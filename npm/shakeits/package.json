@@ -1,0 +1,19 @@
+{
+  "name": "shakeits",
+  "version": "0.0.1",
+  "description": "Machine-checked contracts (@requires / @ensures) for TypeScript and JavaScript, proved with Z3.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mateustozoni/shakeits.git",
+    "directory": "npm/shakeits"
+  },
+  "homepage": "https://github.com/mateustozoni/shakeits#readme",
+  "keywords": ["typescript", "javascript", "formal-verification", "contracts", "z3", "mcp"],
+  "bin": {
+    "shakeits": "bin/shakeits.js",
+    "shakeits-mcp": "bin/shakeits-mcp.js"
+  },
+  "files": ["bin", "lib", "README.md"],
+  "engines": { "node": ">=16" }
+}
