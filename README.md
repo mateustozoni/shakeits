@@ -14,7 +14,7 @@ meant for code written by AI agents, where reading every line is not
 realistic but reading the contracts is.
 
 > **Status: v0.1, research preview.** It proves small, pure functions over
-> `number`, `boolean`, `string`, `number[]` and immutable objects of those. See [what it can't do yet](#limits) and
+> `number`, `boolean`, `string`, arrays of those (or of immutable objects) and immutable objects. See [what it can't do yet](#limits) and
 > [docs/DESIGN.md](docs/DESIGN.md) for the assumptions behind it.
 > [Leia em português](README.pt-BR.md).
 
@@ -107,10 +107,10 @@ $ shakeits check examples/context.sts
 
 ## Strings and objects
 
-Supported types: `number`, `boolean`, `string`, `number[]` / `readonly number[]`,
-`void`, and immutable objects: a type literal, or a `type` / `interface`
+Supported types: `number`, `boolean`, `string`, arrays `T[]` / `readonly T[]` /
+`Array<T>` / `ReadonlyArray<T>` (see [Arrays](#arrays)), `void`, and immutable objects: a type literal, or a `type` / `interface`
 declared in the same file, whose fields are `number`, `boolean`, `string`,
-`number[]` or nested objects (`readonly` is accepted and ignored; optional
+arrays or nested objects (`readonly` is accepted and ignored; optional
 fields, methods, `extends` and generics are not). In `.js`, write objects
 inline in JSDoc: `@param {{x: number, name: string}} p`.
 
@@ -144,6 +144,26 @@ field, so `p.x`, `result.x`, object literals (also nested) and `c ? p : q`
 work, and an object can be passed to and returned from other verified
 functions. `===` on objects is reference equality in JS, so it is rejected:
 compare fields. Assigning to a field is rejected: build a new object.
+
+## Arrays
+
+Elements may be `number`, `boolean`, `string` or immutable objects of those
+(no arrays of arrays; in `.js` write `@param {string[]} xs` or
+`{{x: number}[]}`). An array of objects is one SMT array per field, sharing a
+length, like the flattened objects above. Arrays can be indexed (in bounds),
+measured, quantified over, passed to and returned from verified functions.
+
+You can build and mutate arrays you **created in the function**: `[]` (write
+the type: `const xs: number[] = []`), `[1, 2]`, `new Array(n).fill(v)`,
+`xs.slice()` (a copy), or a call that returns an array. On those:
+`xs[i] = v` (the index must be in bounds: JS would grow the array, which is
+not modelled), `xs.push(v)` (one argument, statement only) and
+`xs.pop()` / `const x = xs.pop()` (needs `xs.length > 0`). Arrays are values
+in the model, so aliasing is rejected instead of modelled: parameters are
+never mutated (copy first with `.slice()`), `const b = a` of a mutable local
+is an error, and a returned array must be freshly built (not a parameter).
+Object fields still cannot be assigned. See `examples/arrays.sts` and
+`examples/arrays.js`.
 
 ## Loops and quantifiers
 
@@ -510,13 +530,13 @@ v0 is a working skeleton, not a sound verifier for real code yet:
   ([above](#floating-point-ieee-754)) is slower, does not model `Math.*`,
   `%`, `**`, `toFixed` or integer-valued overflow past 2^53, and has no Lean
   export.
-- Only `number`, `boolean`, `string`, `number[]` / `readonly number[]`,
-  `void` and immutable objects of those. No classes, generics, unions,
-  optional fields, arrays of strings or objects, or object equality.
+- Only `number`, `boolean`, `string`, arrays of those or of immutable
+  objects, `void` and immutable objects. No classes, generics, unions,
+  optional fields, arrays of arrays, or object/array equality.
 - Strings: no `split`, `replace`, `trim`, `toUpperCase`, regular expressions,
   negative `slice` indices, or number-to-string conversion.
 - Loops: `while` and `for (init; cond; update)` only, no `break`/`continue`,
-  no termination proof. No mutation of arrays or object fields.
+  no termination proof. Only arrays you created locally can be mutated (`xs[i] = v` in bounds, `push`, `pop`); no mutation of parameters or object fields.
 - The `.sts` contract lines are found by a line-based pre-pass, not by a real
   parser.
 - Types are not checked by ShakeITS itself: run `tsc` (or `tsc-rs`) too.

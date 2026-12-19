@@ -195,6 +195,28 @@ lets recursion through, at the price of proving partial correctness only.
   times out at 10 s), so keep contracts bounded and small. Lean export is not
   implemented for `FloatingPoint`.
 
+- **A22. Arrays are values; only unaliased local arrays are mutated.** An
+  array is one SMT `(Array Int sort)` per scalar leaf of its element type plus
+  one shared `Int` length; an array of objects has one column per field (A18).
+  `number` elements are `Real` (`Float64` with `--float`). String columns
+  carry the UTF-16 range fact (A16) for every element. Since an array is an
+  SMT term, `xs[i] = v`, `push` and `pop` rebind the variable to a new term
+  (`store`, length +/- 1). That is sound only if no other name sees the old
+  array, so: parameters are never mutated; a variable counts as mutable only
+  if bound to a fresh array (literal, `new Array(n).fill(v)`, `slice()`, a
+  call); `const b = a` of a mutable array, putting one inside an object
+  literal, and re-pointing a mutable variable at an alias are rejected; a
+  returned array (or object holding one) must be fresh, so that a callee
+  result never aliases a caller's array. Results of calls are trusted to be
+  fresh by that rule. Assumptions: `xs[i] = v` requires `0 <= i < length`
+  (JS would extend the array, not modelled); `pop` requires a non-empty array;
+  `new Array(n)` requires an integer `0 <= n < 2^32`; the 2^32-1 length limit
+  is not checked on `push`; stale elements beyond the length are never
+  observable. Loops that mutate an array forget it (fresh array and length)
+  and keep only the `@invariant`s. Object fields remain immutable. Lean
+  export reports an unsupported sort for `Bool`/object/string columns and for
+  `store`/constant arrays instead of translating them.
+
 ## Open questions
 
 - Lean 4, Z3, or both in layers? Current answer: Z3 first, and obligations it

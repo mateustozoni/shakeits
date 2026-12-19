@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 cargo build --quiet -p shakeits_cli
 bin=target/debug/shakeits
 
-$bin check examples/safe_index.sts examples/abs_clamp.sts examples/safe_index.js examples/loops.sts examples/loops.js examples/strings.sts examples/objects.sts examples/objects.js
+$bin check examples/safe_index.sts examples/abs_clamp.sts examples/safe_index.js examples/loops.sts examples/loops.js examples/strings.sts examples/objects.sts examples/objects.js examples/arrays.sts examples/arrays.js
 
 # Strict mode: every rule must fire on strict.ts, and the file must fail.
 out=$($bin check --strict examples/strict.ts || true)
@@ -19,7 +19,7 @@ $bin check --strict examples/safe_index.sts
 
 out=$($bin check examples/bugs.sts || true)
 echo "$out"
-echo "$out" | grep -q " 6 failed" || { echo "bugs.sts: expected 6 failures"; exit 1; }
+echo "$out" | grep -q " 7 failed" || { echo "bugs.sts: expected 7 failures"; exit 1; }
 
 # Floats: every property holds over reals; in --float mode the first two fail
 # (rounding) and the bounded ones are still proved.

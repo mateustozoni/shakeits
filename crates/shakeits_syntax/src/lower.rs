@@ -118,6 +118,7 @@ pub(crate) fn lower_function<'a>(
             lines,
             in_ensures: false,
             loops: Some(loops),
+            types: Some(types),
         }
         .stmts(&b.statements),
         None => err(line, "function has no body"),
@@ -135,7 +136,25 @@ pub(crate) fn lower_function<'a>(
     })
 }
 
-const UNSUPPORTED_TYPE: &str = "supported types are `number`, `boolean`, `string`, `number[]`, `void` and immutable objects (type literals, or `type`/`interface` declared in this file) of those";
+const UNSUPPORTED_TYPE: &str = "supported types are `number`, `boolean`, `string`, arrays `T[]` / `Array<T>` (readonly or not) of those or of immutable objects, `void` and immutable objects (type literals, or `type`/`interface` declared in this file) of those";
+
+/// `T[]`, where `T` is a scalar or an object without arrays.
+fn array_of(elem: Ty, line: Line) -> R<Ty> {
+    fn has_array(t: &Ty) -> bool {
+        match t {
+            Ty::Array(_) => true,
+            Ty::Object(fs) => fs.iter().any(|(_, t)| has_array(t)),
+            _ => false,
+        }
+    }
+    if elem == Ty::Void || has_array(&elem) {
+        return err(
+            line,
+            "array elements must be `number`, `boolean`, `string` or objects of those (no arrays of arrays, no arrays inside array elements)",
+        );
+    }
+    Ok(Ty::Array(Box::new(elem)))
+}
 
 fn lower_type<'a>(t: &TSType<'a>, line: Line, env: &TypeEnv<'a>, depth: u32) -> R<Ty> {
     if depth > 16 {
@@ -149,10 +168,10 @@ fn lower_type<'a>(t: &TSType<'a>, line: Line, env: &TypeEnv<'a>, depth: u32) -> 
         TSType::TSBooleanKeyword(_) => Ty::Boolean,
         TSType::TSStringKeyword(_) => Ty::String,
         TSType::TSVoidKeyword(_) => Ty::Void,
-        TSType::TSArrayType(a) if matches!(a.element_type, TSType::TSNumberKeyword(_)) => {
-            Ty::NumberArray
+        TSType::TSArrayType(a) => {
+            array_of(lower_type(&a.element_type, line, env, depth + 1)?, line)?
         }
-        // `readonly number[]`: v0 never mutates arrays, so this is the same type.
+        // `readonly T[]` is the same type: parameters are never mutated.
         TSType::TSTypeOperatorType(op) if op.operator == TSTypeOperatorOperator::Readonly => {
             return lower_type(&op.type_annotation, line, env, depth + 1);
         }
@@ -167,6 +186,12 @@ fn lower_type<'a>(t: &TSType<'a>, line: Line, env: &TypeEnv<'a>, depth: u32) -> 
                 && let [inner] = args.params.as_slice()
             {
                 return lower_type(inner, line, env, depth + 1);
+            }
+            if (name == "Array" || name == "ReadonlyArray")
+                && let Some(args) = &r.type_arguments
+                && let [inner] = args.params.as_slice()
+            {
+                return array_of(lower_type(inner, line, env, depth + 1)?, line);
             }
             if r.type_arguments.is_some() {
                 return err(line, format!("generic type `{name}<...>` is not supported"));
@@ -276,14 +301,22 @@ fn jsdoc_ty(t: &str, line: Line) -> R<Ty> {
         }
         return Ok(Ty::Object(fields));
     }
+    if let Some(rest) = t.strip_prefix("readonly ") {
+        return jsdoc_ty(rest, line);
+    }
+    if let Some(inner) = t.strip_suffix("[]") {
+        return array_of(jsdoc_ty(inner, line)?, line);
+    }
+    for head in ["Array<", "ReadonlyArray<"] {
+        if let Some(inner) = t.strip_prefix(head).and_then(|r| r.strip_suffix('>')) {
+            return array_of(jsdoc_ty(inner, line)?, line);
+        }
+    }
     Ok(match t.replace(' ', "").as_str() {
         "number" => Ty::Number,
         "boolean" => Ty::Boolean,
         "string" => Ty::String,
         "void" | "undefined" => Ty::Void,
-        "number[]" | "Array<number>" | "readonlynumber[]" | "ReadonlyArray<number>" => {
-            Ty::NumberArray
-        }
         other => return err(line, format!("JSDoc type `{other}` is not supported in v0")),
     })
 }
@@ -329,6 +362,7 @@ fn lower_contract_expr(text: &str, line: Line, in_ensures: bool) -> R<Expr> {
         lines: &lines,
         in_ensures,
         loops: None,
+        types: None,
     }
     .expr(&expr)?;
     set_line(&mut e, line);
@@ -350,6 +384,11 @@ fn set_line(e: &mut Expr, line: Line) {
         | ExprKind::Unary(_, a)
         | ExprKind::Field(a, _) => set_line(a, line),
         ExprKind::Object(fields) => fields.iter_mut().for_each(|(_, a)| set_line(a, line)),
+        ExprKind::ArrayLit(es, _) => es.iter_mut().for_each(|a| set_line(a, line)),
+        ExprKind::ArrayFill(a, b) => {
+            set_line(a, line);
+            set_line(b, line);
+        }
         ExprKind::Method(a, _, args) => {
             set_line(a, line);
             args.iter_mut().for_each(|a| set_line(a, line));
@@ -372,10 +411,12 @@ fn set_line(e: &mut Expr, line: Line) {
     }
 }
 
-struct Lower<'l, 'c> {
+struct Lower<'l, 'c, 't> {
     lines: &'l LineIndex,
     in_ensures: bool,
     loops: Option<&'l LoopCtx<'c>>,
+    /// The file's type declarations, to read `const xs: T[] = []`.
+    types: Option<&'l TypeEnv<'t>>,
 }
 
 /// What the lowering of loop statements needs to find their `@invariant`s.
@@ -386,12 +427,12 @@ pub(crate) struct LoopCtx<'l> {
     pub source: &'l str,
 }
 
-impl Lower<'_, '_> {
+impl<'t> Lower<'_, '_, 't> {
     fn line(&self, node: &impl GetSpan) -> Line {
         self.lines.line(node.span().start)
     }
 
-    fn stmts(&self, stmts: &[Statement<'_>]) -> R<Vec<Stmt>> {
+    fn stmts(&self, stmts: &[Statement<'t>]) -> R<Vec<Stmt>> {
         let mut out = Vec::new();
         for s in stmts {
             self.stmt(s, &mut out)?;
@@ -399,14 +440,14 @@ impl Lower<'_, '_> {
         Ok(out)
     }
 
-    fn block(&self, s: &Statement<'_>) -> R<Vec<Stmt>> {
+    fn block(&self, s: &Statement<'t>) -> R<Vec<Stmt>> {
         match s {
             Statement::BlockStatement(b) => self.stmts(&b.body),
             other => self.stmts(std::slice::from_ref(other)),
         }
     }
 
-    fn stmt(&self, s: &Statement<'_>, out: &mut Vec<Stmt>) -> R<()> {
+    fn stmt(&self, s: &Statement<'t>, out: &mut Vec<Stmt>) -> R<()> {
         let line = self.line(s);
         match s {
             Statement::BlockStatement(b) => out.extend(self.stmts(&b.body)?),
@@ -477,7 +518,7 @@ impl Lower<'_, '_> {
         Ok(())
     }
 
-    fn var_decl(&self, v: &ast::VariableDeclaration<'_>, line: Line, out: &mut Vec<Stmt>) -> R<()> {
+    fn var_decl(&self, v: &ast::VariableDeclaration<'t>, line: Line, out: &mut Vec<Stmt>) -> R<()> {
         for d in &v.declarations {
             let name = match &d.id {
                 BindingPattern::BindingIdentifier(b) => b.name.to_string(),
@@ -489,27 +530,103 @@ impl Lower<'_, '_> {
                     format!("`{name}` must be initialised where it is declared"),
                 );
             };
+            if let Some((arr, "pop")) = self.array_method(init)
+                && matches!(init, Expression::CallExpression(c) if c.arguments.is_empty())
+            {
+                out.push(Stmt::Pop {
+                    name: arr,
+                    bind: Some(name),
+                    line,
+                });
+                continue;
+            }
+            let mut init_expr = self.expr(init)?;
+            // `const xs: T[] = []`: the annotation gives the empty array its type.
+            if let (Some(ann), ExprKind::ArrayLit(es, ty @ None)) =
+                (&d.type_annotation, &mut init_expr.kind)
+                && es.is_empty()
+                && let Some(env) = self.types
+            {
+                *ty = Some(lower_type(&ann.type_annotation, line, env, 0)?);
+            }
             out.push(Stmt::Let {
                 name,
-                init: self.expr(init)?,
+                init: init_expr,
                 line,
             });
         }
         Ok(())
     }
 
-    /// `x = e`, `x += e`, `x++`, `console.assert(e)`.
-    fn expr_stmt(&self, e: &Expression<'_>, line: Line, out: &mut Vec<Stmt>) -> R<()> {
+    /// `xs.push(..)` / `xs.pop()`: the array's name and the method.
+    fn array_method(&self, e: &Expression<'t>) -> Option<(String, &'static str)> {
+        let Expression::CallExpression(c) = e else {
+            return None;
+        };
+        let Expression::StaticMemberExpression(m) = &c.callee else {
+            return None;
+        };
+        let Expression::Identifier(id) = &m.object else {
+            return None;
+        };
+        let method = match m.property.name.as_str() {
+            "push" => "push",
+            "pop" => "pop",
+            _ => return None,
+        };
+        Some((id.name.to_string(), method))
+    }
+
+    /// `x = e`, `x += e`, `x++`, `xs[i] = e`, `xs.push(e)`, `xs.pop()`,
+    /// `console.assert(e)`.
+    fn expr_stmt(&self, e: &Expression<'t>, line: Line, out: &mut Vec<Stmt>) -> R<()> {
         let var = |name: &str| Expr {
             kind: ExprKind::Var(name.to_string()),
             line,
         };
         match e {
             Expression::AssignmentExpression(a) => {
+                if let AssignmentTarget::ComputedMemberExpression(m) = &a.left
+                    && let Expression::Identifier(id) = &m.object
+                {
+                    let name = id.name.to_string();
+                    let index = self.expr(&m.expression)?;
+                    let rhs = self.expr(&a.right)?;
+                    let value = match a.operator {
+                        AssignmentOperator::Assign => rhs,
+                        op => {
+                            let bop = match op {
+                                AssignmentOperator::Addition => BinOp::Add,
+                                AssignmentOperator::Subtraction => BinOp::Sub,
+                                AssignmentOperator::Multiplication => BinOp::Mul,
+                                AssignmentOperator::Division => BinOp::Div,
+                                _ => return err(line, "this compound assignment is not supported"),
+                            };
+                            let cur = Expr {
+                                kind: ExprKind::Index(
+                                    Box::new(var(&name)),
+                                    Box::new(index.clone()),
+                                ),
+                                line,
+                            };
+                            Expr {
+                                kind: ExprKind::Binary(bop, Box::new(cur), Box::new(rhs)),
+                                line,
+                            }
+                        }
+                    };
+                    out.push(Stmt::Store {
+                        name,
+                        index,
+                        value,
+                        line,
+                    });
+                    return Ok(());
+                }
                 let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left else {
                     return err(
                         line,
-                        "only assignment to local variables is supported: objects are immutable (build a new object instead of assigning a field) and arrays are read-only",
+                        "only assignment to local variables and `xs[i] = v` on local arrays is supported: object fields are immutable (build a new object instead of assigning a field)",
                     );
                 };
                 let name = id.name.to_string();
@@ -555,6 +672,29 @@ impl Lower<'_, '_> {
                     name,
                     line,
                 });
+            }
+            Expression::CallExpression(c) if let Some((name, method)) = self.array_method(e) => {
+                match (method, c.arguments.as_slice()) {
+                    ("push", [arg]) => {
+                        let Some(arg) = arg.as_expression() else {
+                            return err(line, "spread arguments are not supported");
+                        };
+                        out.push(Stmt::Push {
+                            name,
+                            value: self.expr(arg)?,
+                            line,
+                        });
+                    }
+                    ("pop", []) => out.push(Stmt::Pop {
+                        name,
+                        bind: None,
+                        line,
+                    }),
+                    ("push", _) => {
+                        return err(line, "`push` takes exactly one argument here");
+                    }
+                    _ => return err(line, "`pop` takes no arguments"),
+                }
             }
             Expression::CallExpression(c) if is_member(&c.callee, "console", "assert") => {
                 let [arg] = c.arguments.as_slice() else {
@@ -602,7 +742,7 @@ impl Lower<'_, '_> {
     }
 
     /// `forall(lo, hi, k => body)` and `exists(lo, hi, k => body)`.
-    fn quantifier(&self, forall: bool, args: &[ast::Argument<'_>], line: Line) -> R<Expr> {
+    fn quantifier(&self, forall: bool, args: &[ast::Argument<'t>], line: Line) -> R<Expr> {
         let name = if forall { "forall" } else { "exists" };
         let usage = format!("{name}(lo, hi, k => condition)");
         let [lo, hi, f] = args else {
@@ -643,7 +783,7 @@ impl Lower<'_, '_> {
 
     /// `` `a${x}b` `` is `"a" + x + "b"`: the verifier then insists that `x`
     /// is a string, so no implicit number-to-string conversion sneaks in.
-    fn template(&self, t: &ast::TemplateLiteral<'_>, line: Line) -> R<Expr> {
+    fn template(&self, t: &ast::TemplateLiteral<'t>, line: Line) -> R<Expr> {
         let lit = |s: Vec<u16>| Expr {
             kind: ExprKind::Str(s),
             line,
@@ -672,7 +812,39 @@ impl Lower<'_, '_> {
         Ok(acc.unwrap_or_else(|| lit(Vec::new())))
     }
 
-    fn expr(&self, e: &Expression<'_>) -> R<Expr> {
+    /// `new Array(n).fill(v)` / `Array(n).fill(v)`.
+    fn array_fill(&self, c: &ast::CallExpression<'t>, line: Line) -> R<Option<Expr>> {
+        let Expression::StaticMemberExpression(m) = &c.callee else {
+            return Ok(None);
+        };
+        if m.property.name != "fill" {
+            return Ok(None);
+        }
+        let ctor_args = match &m.object {
+            Expression::NewExpression(n) if matches!(&n.callee, Expression::Identifier(id) if id.name == "Array") => {
+                &n.arguments
+            }
+            Expression::CallExpression(k) if matches!(&k.callee, Expression::Identifier(id) if id.name == "Array") => {
+                &k.arguments
+            }
+            _ => return Ok(None),
+        };
+        let ([len], [val]) = (ctor_args.as_slice(), c.arguments.as_slice()) else {
+            return err(
+                line,
+                "write `new Array(n).fill(v)` with exactly one argument each",
+            );
+        };
+        let (Some(len), Some(val)) = (len.as_expression(), val.as_expression()) else {
+            return err(line, "spread arguments are not supported");
+        };
+        Ok(Some(Expr {
+            kind: ExprKind::ArrayFill(Box::new(self.expr(len)?), Box::new(self.expr(val)?)),
+            line,
+        }))
+    }
+
+    fn expr(&self, e: &Expression<'t>) -> R<Expr> {
         let line = self.line(e);
         let b = |x: Expr| Box::new(x);
         let kind = match e {
@@ -680,6 +852,21 @@ impl Lower<'_, '_> {
             Expression::BooleanLiteral(v) => ExprKind::Bool(v.value),
             Expression::StringLiteral(s) => ExprKind::Str(s.value.encode_utf16().collect()),
             Expression::TemplateLiteral(t) => return self.template(t, line),
+            Expression::ArrayExpression(a) => {
+                let mut elems = Vec::new();
+                for el in &a.elements {
+                    match el.as_expression() {
+                        Some(e) => elems.push(self.expr(e)?),
+                        None => {
+                            return err(
+                                line,
+                                "spread and holes in array literals are not supported",
+                            );
+                        }
+                    }
+                }
+                ExprKind::ArrayLit(elems, None)
+            }
             Expression::ObjectExpression(o) => {
                 let mut fields: Vec<(String, Expr)> = Vec::new();
                 for p in &o.properties {
@@ -795,6 +982,9 @@ impl Lower<'_, '_> {
                     return self.quantifier(id.name == "forall", &c.arguments, line);
                 }
 
+                if let Some(fill) = self.array_fill(c, line)? {
+                    return Ok(fill);
+                }
                 let mut args = Vec::new();
                 for a in &c.arguments {
                     match a.as_expression() {
@@ -823,7 +1013,7 @@ impl Lower<'_, '_> {
                         "charAt" | "startsWith" | "endsWith" | "includes" | "indexOf" => {
                             args.len() == 1
                         }
-                        "slice" => matches!(args.len(), 1 | 2),
+                        "slice" => matches!(args.len(), 0..=2),
                         _ => {
                             return err(
                                 line,
