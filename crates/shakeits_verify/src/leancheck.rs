@@ -78,7 +78,7 @@ pub enum ProofStatus {
     LeanError(String),
     /// No proof file for this obligation in the directory.
     Missing,
-    /// The obligation cannot be written in Lean (e.g. strings).
+    /// The obligation cannot be written in Lean (e.g. floating point).
     NotExportable(String),
     /// The file passed the textual checks, but Lean did not run (reason).
     Unchecked(String),

@@ -37,16 +37,21 @@ fn every_example_obligation_translates() {
         include_str!("../../../examples/abs_clamp.sts"),
         include_str!("../../../examples/bugs.sts"),
         include_str!("../../../examples/objects.sts"),
+        include_str!("../../../examples/strings.sts"),
         include_str!("../../../examples/strings2.sts"),
+        include_str!("../../../examples/lean_strings.sts"),
     ] {
         let module = parse_module_as(src, Lang::ShakeTs);
         for f in plan(&module) {
             for (i, ob) in f.obligations.into_iter().flatten().enumerate() {
-                // Strings have no Lean translation yet (DESIGN A19): the
-                // export must refuse them with an error, not a bad theorem.
-                if ob.script.contains(" String)") {
+                // Require an explicit error on the remaining A27 operations,
+                // even when they only occur in a hypothesis.
+                if ["str.replace", "str.from_int", "re.union", "re.++"]
+                    .iter()
+                    .any(|op| ob.script.contains(op))
+                {
                     let err = to_lean(&ob, &theorem_name(&f.name, i + 1), "").unwrap_err();
-                    assert!(err.to_string().contains("String"), "{err}");
+                    assert!(err.contains("unsupported") && err.contains("str."), "{err}");
                     continue;
                 }
                 let t = to_lean(&ob, &theorem_name(&f.name, i + 1), "").unwrap_or_else(|e| {
@@ -56,4 +61,29 @@ fn every_example_obligation_translates() {
             }
         }
     }
+}
+
+#[test]
+fn lean_string_smoke_covers_utf16_and_search() {
+    let src = include_str!("../../../examples/lean_strings.sts");
+    let module = parse_module_as(src, Lang::ShakeTs);
+    assert!(module.errors.is_empty(), "{:?}", module.errors);
+    let mut files = Vec::new();
+    for f in plan(&module) {
+        for (i, ob) in f.obligations.unwrap().iter().enumerate() {
+            let name = theorem_name(&f.name, i + 1);
+            let file = to_lean(ob, &name, "").unwrap();
+            let statement = shakeits_verify::statement_of(&file, &name).unwrap();
+            assert!(statement.ends_with(')'), "{statement}");
+            files.push((name, statement));
+        }
+    }
+    assert_eq!(files.len(), 6);
+    let theorem = |name: &str| &files.iter().find(|(n, _)| n == name).unwrap().1;
+    assert!(theorem("emojiWidth_1").contains("List.length ([55357, 56832] : List ℕ)"));
+    assert!(theorem("leadingUnit_2").ends_with("= ([55357] : List ℕ))"));
+    assert!(theorem("exclaim_1").contains("p_s ++ ([33] : List ℕ)"));
+    assert!(theorem("firstMatch_1").contains("List.find?"));
+    let split = theorem("fieldCount_1");
+    assert!(split.contains("ℤ → List ℕ") && split.contains("ℤ → ℤ"));
 }

@@ -48,7 +48,16 @@ theorem max_8
 
 - `p_x` is parameter `x`; `p_xs__len` is `xs.length`; `vN_x` a variable at some
   point of the loop; `qN_x` an unused quantifier witness.
-- Arrays are functions `ℤ → ℝ`: `xs[i]` is `p_xs i`.
+- Array columns are functions of an integer index. Numeric columns use
+  `ℤ → ℝ`, UTF-16 strings use `ℤ → List ℕ` and split offsets use `ℤ → ℤ`.
+  A read such as `xs[i]` becomes `p_xs i`.
+- Strings are `List ℕ` of UTF-16 code units. For example, `"😀"` becomes
+  `[55357, 56832]`, and its first unit is `[55357]`. The range hypothesis
+  `∀ c ∈ p_s, 0 ≤ c ∧ c ≤ 65535` lets the list contain lone surrogates.
+  Length uses `Int.ofNat`. Substrings use `List.drop` and `List.take`, and
+  first-match search uses `List.find?` on all candidate indices. Try
+  `rfl` or `simp` for concrete lists. See `examples/lean_strings.sts` for
+  five small obligations to export with `--lean-all`.
 - `h1 ...` are the preconditions, path conditions and invariants; the goal is
   the claim. The doc comment names the function, source line and what is
   proved.
@@ -99,6 +108,9 @@ with `path` or `source` and `dir`.
 ## What ShakeITS does and does not guarantee
 
 The Lean proof is checked back against the regenerated statement, but the
-SMT-to-Lean translation is trusted (DESIGN.md, A19). Obligations with strings
-are not exported. Say in your report which theorems `shakeits lean check`
-marks proved.
+SMT-to-Lean translation is trusted (DESIGN.md, A19). Equality, concatenation,
+length, indexing, substring, prefix, suffix, containment, first-match search
+and repeated character ranges are supported. Unsupported operations such as
+replacement, integer-to-string conversion or general regular expressions
+cause an export warning even if they occur only in a hypothesis. Say in your
+report which theorems `shakeits lean check` marks proved.

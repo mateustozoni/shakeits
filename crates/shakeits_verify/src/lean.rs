@@ -14,37 +14,37 @@ use std::path::Path;
 
 use crate::Obligation;
 
+mod strings;
+
 /// A parsed s-expression.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sexp {
     Atom(String),
+    /// String literals are kept as code units. A lone surrogate is not a Rust char.
+    Utf16(Vec<u16>),
     List(Vec<Sexp>),
 }
 
 /// Parse every top-level s-expression in `src`. `;` starts a line comment.
 pub fn parse_sexps(src: &str) -> Result<Vec<Sexp>, String> {
-    let mut tokens = Vec::new();
+    let mut stack: Vec<Vec<Sexp>> = vec![Vec::new()];
     let mut chars = src.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        match c {
+    while let Some(c) = chars.next() {
+        let expr = match c {
             ';' => {
-                while let Some(&c) = chars.peek() {
-                    if c == '\n' {
-                        break;
-                    }
-                    chars.next();
-                }
+                chars.by_ref().find(|&ch| ch == '\n');
+                continue;
             }
-            '(' | ')' => {
-                tokens.push(c.to_string());
-                chars.next();
+            '(' => {
+                stack.push(Vec::new());
+                continue;
             }
-            c if c.is_whitespace() => {
-                chars.next();
-            }
+            ')' if stack.len() == 1 => return Err("unbalanced `)`".into()),
+            ')' => Sexp::List(stack.pop().expect("nested frame")),
+            c if c.is_whitespace() => continue,
+            '"' => Sexp::Utf16(strings::read_literal(&mut chars)?),
             '|' => {
                 // Quoted symbol: keep the bars off, the name is what matters.
-                chars.next();
                 let mut s = String::new();
                 loop {
                     match chars.next() {
@@ -53,37 +53,21 @@ pub fn parse_sexps(src: &str) -> Result<Vec<Sexp>, String> {
                         None => return Err("unterminated |symbol|".into()),
                     }
                 }
-                tokens.push(s);
+                Sexp::Atom(s)
             }
             _ => {
-                let mut s = String::new();
+                let mut s = c.to_string();
                 while let Some(&c) = chars.peek() {
-                    if c.is_whitespace() || c == '(' || c == ')' {
+                    if c.is_whitespace() || matches!(c, '(' | ')' | ';' | '"' | '|') {
                         break;
                     }
                     s.push(c);
                     chars.next();
                 }
-                tokens.push(s);
+                Sexp::Atom(s)
             }
-        }
-    }
-    let mut stack: Vec<Vec<Sexp>> = vec![Vec::new()];
-    for t in tokens {
-        match t.as_str() {
-            "(" => stack.push(Vec::new()),
-            ")" => {
-                let done = stack.pop().ok_or("unbalanced `)`")?;
-                stack
-                    .last_mut()
-                    .ok_or("unbalanced `)`")?
-                    .push(Sexp::List(done));
-            }
-            _ => stack
-                .last_mut()
-                .expect("stack non-empty")
-                .push(Sexp::Atom(t)),
-        }
+        };
+        stack.last_mut().expect("top-level frame").push(expr);
     }
     if stack.len() != 1 {
         return Err("unbalanced `(`".into());
@@ -163,6 +147,9 @@ enum Sort {
     Int,
     Bool,
     Array,
+    StringArray,
+    IntArray,
+    String,
 }
 
 fn sort_of(s: &Sexp) -> Result<Sort, String> {
@@ -170,15 +157,18 @@ fn sort_of(s: &Sexp) -> Result<Sort, String> {
         Sexp::Atom(a) if a == "Real" => Ok(Sort::Real),
         Sexp::Atom(a) if a == "Int" => Ok(Sort::Int),
         Sexp::Atom(a) if a == "Bool" => Ok(Sort::Bool),
-        Sexp::List(l)
-            if matches!(l.as_slice(), [Sexp::Atom(a), Sexp::Atom(i), Sexp::Atom(r)]
-                if a == "Array" && i == "Int" && r == "Real") =>
-        {
-            Ok(Sort::Array)
-        }
-        Sexp::Atom(a) if a == "String" => Err(
-            "strings are not translated to Lean: SMT-LIB strings are UTF-16 code units, Lean's `String` is Unicode scalar values, so lengths and indices would not match".into(),
-        ),
+        Sexp::List(l) => match l.as_slice() {
+            [Sexp::Atom(a), Sexp::Atom(i), Sexp::Atom(r)] if a == "Array" && i == "Int" => {
+                match r.as_str() {
+                    "Real" => Ok(Sort::Array),
+                    "String" => Ok(Sort::StringArray),
+                    "Int" => Ok(Sort::IntArray),
+                    _ => Err(format!("unsupported sort {s:?}")),
+                }
+            }
+            _ => Err(format!("unsupported sort {s:?}")),
+        },
+        Sexp::Atom(a) if a == "String" => Ok(Sort::String),
         other => Err(format!("unsupported sort {other:?}")),
     }
 }
@@ -189,17 +179,22 @@ fn lean_sort(s: Sort) -> &'static str {
         Sort::Int => "ℤ",
         Sort::Bool => "Prop",
         Sort::Array => "ℤ → ℝ",
+        Sort::StringArray => "ℤ → List ℕ",
+        Sort::IntArray => "ℤ → ℤ",
+        Sort::String => "List ℕ",
     }
 }
 
 /// Does `e` denote a proposition (as opposed to a number)?
 fn is_prop(e: &Sexp, bools: &HashSet<String>) -> bool {
     match e {
+        Sexp::Utf16(_) => false,
         Sexp::Atom(a) => a == "true" || a == "false" || bools.contains(a),
         Sexp::List(l) => match l.first() {
             Some(Sexp::Atom(h)) => match h.as_str() {
                 "and" | "or" | "not" | "=>" | "<" | "<=" | ">" | ">=" | "=" | "forall"
-                | "exists" | "is_int" | "xor" | "distinct" => true,
+                | "exists" | "is_int" | "xor" | "distinct" | "str.in_re" | "str.prefixof"
+                | "str.suffixof" | "str.contains" => true,
                 "ite" => l.get(2).is_some_and(|t| is_prop(t, bools)),
                 _ => false,
             },
@@ -216,6 +211,7 @@ fn digits(s: &str) -> bool {
 /// subtraction (e.g. 1 - 2 = 0) even when all its literals are positive.
 fn untyped_integer(e: &Sexp) -> bool {
     match e {
+        Sexp::Utf16(_) => false,
         Sexp::Atom(a) => digits(a),
         Sexp::List(l) => match l.as_slice() {
             [Sexp::Atom(h), _, a, b] if h == "ite" => untyped_integer(a) && untyped_integer(b),
@@ -234,6 +230,7 @@ struct Tr {
 impl Tr {
     fn term(&self, e: &Sexp) -> Result<String, String> {
         match e {
+            Sexp::Utf16(units) => Ok(format!("({units:?} : List ℕ)")),
             Sexp::Atom(a) => {
                 if a == "true" {
                     Ok("True".into())
@@ -257,6 +254,7 @@ impl Tr {
                 };
                 let args = &l[1..];
                 match (head.as_str(), args.len()) {
+                    (op, _) if op.starts_with("str.") => strings::translate(self, op, args),
                     ("and" | "or", 0) => Ok(if head == "and" { "True" } else { "False" }.into()),
                     ("and" | "or", _) => {
                         let sep = if head == "and" { " ∧ " } else { " ∨ " };
@@ -343,6 +341,9 @@ impl Tr {
                                 return Err("malformed binder".into());
                             };
                             let s = sort_of(sort)?;
+                            if matches!(s, Sort::String | Sort::StringArray) {
+                                return Err("unsupported quantified String binder".into());
+                            }
                             if s == Sort::Bool {
                                 inner.bools.insert(name.clone());
                             }
@@ -395,7 +396,12 @@ pub fn to_lean(ob: &Obligation, theorem: &str, note: &str) -> Result<String, Str
                 binders.push(format!("({id} : {})", lean_sort(s)));
             }
             [Sexp::Atom(h), body] if h == "assert" => asserts.push(body),
-            _ => {}
+            [Sexp::Atom(h), ..]
+                if matches!(
+                    h.as_str(),
+                    "set-logic" | "set-option" | "check-sat" | "get-value" | "exit"
+                ) => {}
+            _ => return Err(format!("unsupported SMT command {c:?}")),
         }
     }
     // The last assert is `(not GOAL)`; without it the goal is `False`.
@@ -594,6 +600,87 @@ mod tests {
     }
 
     #[test]
+    fn smt_literals_keep_code_units_and_do_not_start_comments_or_terms() {
+        let units = [
+            0, 10, 32, 34, 40, 41, 59, 92, 124, 0xd800, 0x2f, 0xdfff, 0xffff,
+        ];
+        let text = crate::smt_string(&units);
+        assert_eq!(parse_sexps(&text).unwrap(), [Sexp::Utf16(units.to_vec())]);
+        assert_eq!(
+            parse_sexps("\"\";comment\n\"a\"\"b\"").unwrap(),
+            [Sexp::Utf16(vec![]), Sexp::Utf16(vec![97, 34, 98])]
+        );
+        assert_eq!(
+            goal(r#"(= "sorry" "a; )")"#),
+            "(([115, 111, 114, 114, 121] : List ℕ) = ([97, 59, 32, 41] : List ℕ))"
+        );
+        for bad in [
+            r#""unfinished"#,
+            r#""bad\""#,
+            r#""\u{}""#,
+            r#""\u{1f600}""#,
+            r#""\u{0xF}""#,
+            r#""\u{abcd""#,
+            r#""\u{000000}""#,
+            r#""😀""#,
+        ] {
+            assert!(parse_sexps(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn strings_keep_all_range_assertions_and_compare_predicates_as_props() {
+        let script = r#"
+            (declare-const p_s String)
+            (assert (str.in_re p_s (re.* (re.range "\u{0}" "\u{ffff}"))))
+            (assert (str.in_re p_s (re.+ (re.range "0" "9"))))
+            (assert (not (= (str.prefixof "x" p_s) (str.suffixof "x" p_s))))"#;
+        let text = lean(script);
+        assert!(text.contains("(p_s : List ℕ)"));
+        assert!(text.contains("∀ c ∈ s, 0 ≤ c ∧ c ≤ 65535"));
+        assert!(text.contains("s ≠ [] ∧ (∀ c ∈ s, 48 ≤ c ∧ c ≤ 57)"));
+        assert!(text.contains("s = p ++ r") && text.contains("s = r ++ p"));
+        assert!(text.contains(" ↔ "));
+        let changed = text.replace("65535", "127");
+        assert_ne!(
+            crate::statement_of(&text, "f_1"),
+            crate::statement_of(&changed, "f_1")
+        );
+    }
+
+    #[test]
+    fn slice_and_search_preserve_integer_offsets_and_empty_needle_boundary() {
+        let part = goal(r#"(= (str.substr "ab" (- 1) 5) "")"#);
+        assert!(part.contains("if i < 0 then ([] : List ℕ)"));
+        assert!(part.contains("List.take (Int.toNat n) (List.drop (Int.toNat i) s)"));
+        assert!(part.contains("([97, 98] : List ℕ) (-1) 5"));
+        let search = goal(r#"(= (str.indexof "a" "" 1) 1)"#);
+        assert!(search.contains("if i < 0 then (-1 : ℤ)"));
+        assert!(search.contains("List.range (List.length s + 1)"));
+        assert!(search.contains("i ≤ Int.ofNat k"));
+        assert!(search.contains("([97] : List ℕ) ([] : List ℕ) 1"));
+        assert!(goal(r#"(= (str.contains "" "") true)"#).contains(" ≥ 0) ↔ True"));
+    }
+
+    #[test]
+    fn refuses_unsupported_string_expressions_even_in_hypotheses() {
+        for term in [
+            r#"(str.in_re s (re.* (str.to_re "x")))"#,
+            r#"(str.in_re s (re.* (re.range "ab" "c")))"#,
+            r#"(str.in_re s (re.union re.allchar re.none))"#,
+            r#"(= (str.replace s "x" "y") s)"#,
+            r#"(= (str.from_int 0) "0")"#,
+            r#"(str.< s "z")"#,
+            r#"(str.at s)"#,
+            r#"(exists ((t String)) (= t s))"#,
+        ] {
+            let script = format!("(declare-const s String)(assert {term})(assert (not true))");
+            let error = to_lean(&ob(&script), "f_1", "").unwrap_err();
+            assert!(error.contains("unsupported"), "{error}");
+        }
+    }
+
+    #[test]
     fn identifiers() {
         assert_eq!(ident("p_xs"), "p_xs");
         assert_eq!(ident("a$b"), "a_b");
@@ -695,7 +782,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("foo"));
-        assert!(to_lean(&ob("(declare-const x String)"), "f_1", "").is_err());
+        assert!(to_lean(&ob("(declare-const x (Array Int Bool))"), "f_1", "").is_err());
         assert!(to_lean(&ob("(declare-const p_a$b Real)(declare-const p_a_b Real)(assert (not (= p_a$b p_a_b)))"), "f_1", "").is_err());
     }
 

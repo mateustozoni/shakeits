@@ -188,10 +188,23 @@ lets recursion through, at the price of proving partial correctness only.
   on untouched exported placeholders and stages the replacement only after
   the same checks pass. It skips hand-written proofs and refuses exports marked
   refuted. The normal check still consults Lean only for Z3's unknowns.
-  Obligations that mention strings (A16) are not translated: SMT
-  strings are UTF-16 code units and Lean's `String` is Unicode scalar values,
-  so `length` and indices differ for non-BMP text; `--emit-lean` warns and
-  skips them.
+  String terms (A16) become `List ℕ`. Every element stands for one UTF-16
+  code unit, including a lone surrogate. The SMT range assertion becomes
+  `∀ c ∈ s, 0 ≤ c ∧ c ≤ 65535`. The exporter preserves the actual bounds,
+  so the same translation handles the ASCII test. It rejects quantified
+  string binders because an unrestricted list can contain larger numbers.
+  String literals are decoded directly into code units. A scalar outside
+  the BMP in an SMT escape is rejected because expanding it would change
+  the length of that SMT literal.
+  Equality, concatenation, length, indexing, substrings, prefix and suffix
+  tests, containment and first-match search are expressed directly in
+  the regenerated statement. This keeps the semantics covered by the
+  proof checker even when users edit their proof files. `str.substr`
+  returns the empty list on a negative start and otherwise takes the
+  requested count after dropping the start. Negative counts become zero.
+  `str.at` takes one unit. `str.indexof` scans indices from the requested
+  start through the length inclusive so an empty needle can match the
+  final boundary. Negative starts and missing matches return `-1`.
 
 - **A20. Opt-in IEEE 754 mode (`--float`, `[check] float`, MCP `float`).** It
   is one switch per run, not a per-function tag, so a file is never half in one
@@ -259,7 +272,7 @@ lets recursion through, at the price of proving partial correctness only.
   is checked on `push` in float mode only. Stale elements are unobservable.
   Loops that mutate an array forget it (fresh array and length)
   and keep only the `@invariant`s. Object fields remain immutable. Lean
-  export reports an unsupported sort for `Bool`/object/string columns and for
+  export reports an unsupported sort for `Bool` columns and for
   `store`/constant arrays instead of translating them.
 - **A23. `break`, `continue`, `%` and `Math.*`.**
   *Control flow.* `continue` runs the `for` update (kept apart from the body in
@@ -396,8 +409,11 @@ lets recursion through, at the price of proving partial correctness only.
     Floating point (fractions, `NaN`, `Infinity`) is rejected.
   - `split` is modelled in A28. Regular expressions,
     `localeCompare`, `normalize` and non-ASCII case mapping are not modelled.
-  - The lean export does not translate strings (A19) and still refuses these
-    obligations with an error instead of a bad theorem.
+  - Lean export supports the list operations in A19, including obligations
+    where `repeat` has been unrolled to concatenation. Unsupported operators
+    in a hypothesis or goal prevent export of the whole obligation. These
+    include replacements, integer-to-string conversion, string ordering,
+    and regexes other than a repeated code-unit range.
 - **A28. `xs.slice(a, b)` and `s.split(sep)`.** Both live in
   `crates/shakeits_verify/src/strings.rs` and return a *fresh* array (so the
   result may be mutated and returned, A22); the source is never touched.
@@ -424,8 +440,8 @@ lets recursion through, at the price of proving partial correctness only.
   - Not modelled and rejected: `split(sep, limit)`, a regular-expression or
     non-string separator, `slice` with more than two arguments or with
     fractional / `NaN` indices (the integer obligation fails, as in A27), and
-    `concat`, `splice`, `join` and the other array methods. Lean export reports
-    the usual unsupported array sorts (A22).
+    `concat`, `splice`, `join` and the other array methods. Lean export treats
+    string columns as `ℤ → List ℕ` and split offsets as `ℤ → ℤ` (A19, A22).
 
 - **A29. Class methods are functions over an immutable `this` object.**
   A method of a `class` declaration (also `export class`) is verified like a

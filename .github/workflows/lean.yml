@@ -7,6 +7,7 @@ on:
       - "crates/shakeits_verify/src/lean*.rs"
       - "crates/shakeits_cli/src/leancmd.rs"
       - "examples/lean.sts"
+      - "examples/lean_strings.sts"
 
 permissions:
   contents: read
@@ -19,12 +20,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Export integer and real arithmetic goals
+      - name: Export integer, real and UTF-16 string goals
         run: |
           python3 -m venv "$RUNNER_TEMP/z3"
           "$RUNNER_TEMP/z3/bin/pip" install --quiet z3-solver==5.5.0.0
           cargo build --locked -p shakeits_cli
-          target/debug/shakeits check --z3 "$RUNNER_TEMP/z3/bin/z3" --emit-lean proofs --lean-all examples/lean.sts
+          target/debug/shakeits check --z3 "$RUNNER_TEMP/z3/bin/z3" --emit-lean proofs --lean-all examples/lean.sts examples/lean_strings.sts
       - name: Set up the exported Lake project
         working-directory: proofs
         run: |
@@ -41,7 +42,7 @@ jobs:
       - name: Generate proofs and check them independently
         run: |
           set -eo pipefail
-          target/debug/shakeits lean prove --json proofs examples/lean.sts | tee prove.json
-          jq -e '.ok and .lean_available and .summary.generated == 3 and .summary.proved == 3' prove.json
-          target/debug/shakeits lean check --require-lean --json proofs examples/lean.sts | tee checked.json
-          jq -e '.ok and .summary.proved == 3 and .summary.unchecked == 0' checked.json
+          target/debug/shakeits lean prove --json proofs examples/lean.sts examples/lean_strings.sts | tee prove.json
+          jq -e '.ok and .lean_available and .summary.generated == 9 and .summary.proved == 9' prove.json
+          target/debug/shakeits lean check --require-lean --json proofs examples/lean.sts examples/lean_strings.sts | tee checked.json
+          jq -e '.ok and .summary.proved == 9 and .summary.unchecked == 0' checked.json
