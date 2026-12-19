@@ -2,7 +2,7 @@
 
 ShakeITS is a research preview: expect breaking changes between minor versions.
 
-## Unreleased
+## 0.4.0
 
 - Recursive and mutually recursive functions can prove termination with a
   function-level `@decreases` measure (DESIGN A25).
@@ -13,6 +13,9 @@ ShakeITS is a research preview: expect breaking changes between minor versions.
   `substring`, `at`, `lastIndexOf`, `repeat`, `padStart`/`padEnd`, `trim*`,
   ASCII `toUpperCase`/`toLowerCase` (`isAscii`), `replace`, `replaceAll`, and
   integer `String(n)` / `${n}`.
+- A contract with a string literal containing brackets no longer makes the
+  function silently disappear; a malformed contract is now an error.
+- CI tests with Z3 5.5 (older solvers answer "unknown" on some string goals).
 
 ## 0.3.0
 
