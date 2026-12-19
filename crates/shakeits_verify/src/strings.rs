@@ -585,14 +585,11 @@ mod tests {
             match r {
                 Err(e) => assert!(e.message.contains(needle), "{}: {src}", e.message),
                 Ok(obs) => {
-                    // A obligation-based rejection: must fail to prove.
-                    let mut failed = false;
-                    for o in &obs {
-                        if let Verdict::Refuted(_) = check(o, std::path::Path::new("z3"), 30) {
-                            failed = true;
-                        }
+                    // Even without Z3, expect the integer side condition.
+                    assert!(obs.iter().any(|o| o.what.contains(needle)), "{src}");
+                    if let Some(proved) = proves(src) {
+                        assert!(!proved, "{src}");
                     }
-                    assert!(failed, "{src}");
                 }
             }
         }

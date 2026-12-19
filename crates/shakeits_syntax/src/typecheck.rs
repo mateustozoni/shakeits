@@ -56,12 +56,13 @@ impl Synthetic {
     }
 }
 
-/// The contract-only functions (`forall`, `exists`, `implies`) as ambient
+/// The contract-only functions as ambient
 /// declarations, so that clauses using them type-check.
 const PRELUDE: &str =
     "declare function forall(lo: number, hi: number, p: (k: number) => boolean): boolean;
 declare function exists(lo: number, hi: number, p: (k: number) => boolean): boolean;
 declare function implies(a: boolean, b: boolean): boolean;
+declare function isAscii(s: string): boolean;
 ";
 
 pub fn synthesize(source: &str, lang: Lang) -> Synthetic {

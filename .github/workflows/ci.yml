@@ -13,6 +13,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.0
       - uses: Swatinem/rust-cache@v2
+      - name: Install Z3
+        run: |
+          python -m venv "$env:RUNNER_TEMP\z3"
+          $bin = "$env:RUNNER_TEMP\z3\Scripts"
+          & "$bin\pip.exe" install --quiet z3-solver==5.5.0.0
+          & "$bin\z3.exe" --version
+          $bin >> $env:GITHUB_PATH
       - run: cargo test --locked --workspace
 
   test:
