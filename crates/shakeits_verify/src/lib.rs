@@ -11,6 +11,7 @@
 //! caller must prove the callee's `@requires`, and may then assume its
 //! `@ensures` about a fresh result value. The callee's body is never inlined.
 
+mod float;
 mod lean;
 mod leancheck;
 mod smt;
@@ -452,7 +453,7 @@ fn val_has_array(v: &Val) -> bool {
 fn lit_term(l: &Lit) -> String {
     match l {
         Lit::Str(s) => smt_string(&s.encode_utf16().collect::<Vec<_>>()),
-        Lit::Int(n) if *n < 0 => format!("(- {})", -n),
+        Lit::Int(n) if *n < 0 => format!("(- {})", n.unsigned_abs()),
         Lit::Int(n) => n.to_string(),
     }
 }
@@ -465,12 +466,26 @@ fn scalar_term(v: &Val) -> Option<&str> {
     }
 }
 
-/// `term` is one of `lits`.
-fn member_of(term: &str, lits: &[Lit]) -> String {
-    let alts: Vec<String> = lits
-        .iter()
-        .map(|l| format!("(= {term} {})", lit_term(l)))
-        .collect();
+/// Large JSDoc integer literals are rounded to binary64 even in a type.
+fn large_literal(lit: &Lit) -> bool {
+    matches!(lit, Lit::Int(n) if n.unsigned_abs() > float::MAX_EXACT as u64)
+}
+
+fn literal_eq(v: &Val, lit: &Lit, float: bool) -> String {
+    let t = scalar_term(v).expect("scalar");
+    match (lit, v) {
+        (Lit::Int(n), Val::Num(_)) if float => format!("(fp.eq {t} {})", fp_literal(*n as f64)),
+        (Lit::Int(n), Val::Int(_)) if float && large_literal(lit) => {
+            format!("(fp.eq {} {})", numt(true, v), fp_literal(*n as f64))
+        }
+        (Lit::Int(_), Val::Num(_)) => format!("(= {t} (to_real {}))", lit_term(lit)),
+        _ => format!("(= {t} {})", lit_term(lit)),
+    }
+}
+
+/// `v` is one of `lits`.
+fn member_of(v: &Val, lits: &[Lit], float: bool) -> String {
+    let alts: Vec<String> = lits.iter().map(|l| literal_eq(v, l, float)).collect();
     match alts.as_slice() {
         [one] => one.clone(),
         _ => format!("(or {})", alts.join(" ")),
@@ -658,6 +673,9 @@ fn ite(float: bool, c: &str, a: Val, b: Val, line: Line) -> R<Val> {
 #[derive(Clone, Default)]
 struct State {
     env: HashMap<String, Val>,
+    /// The quantified body is being rendered a second time after all its
+    /// side conditions were emitted for the arbitrary index in the probe.
+    replay_quantifier: bool,
     /// Facts assumed on this path (SMT Bool terms).
     path: Vec<String>,
     /// Value of `result` while checking `@ensures`.
@@ -688,7 +706,7 @@ struct Gen<'m> {
     /// The functions in this function's call cycle (empty if not recursive).
     scc: HashSet<String>,
     /// The function's own `@decreases` and its value at entry.
-    entry_measure: Option<(Expr, String)>,
+    entry_measure: Option<(Expr, Val)>,
     /// Contracts currently being instantiated. A call in a contract can
     /// depend on other contracts, but a cycle has no finite expansion.
     expanding: HashSet<String>,
@@ -698,7 +716,9 @@ struct Gen<'m> {
 struct LoopFrame {
     invariants: Vec<Expr>,
     /// The `@decreases` measure and its value at the start of the iteration.
-    decreases: Option<(Expr, String)>,
+    decreases: Option<(Expr, Val)>,
+    /// Names whose float representation must stay exact across iterations.
+    exact_counters: Vec<String>,
     /// The `for` update, run on every `continue`.
     step: Vec<Stmt>,
     line: Line,
@@ -771,6 +791,9 @@ impl<'m> Gen<'m> {
         Ok(match ty {
             Ty::Number if int => {
                 decl(self, "Int");
+                if self.float {
+                    path.push(float::exact_range(smt));
+                }
                 Val::Int(smt.to_string())
             }
             Ty::Number => {
@@ -784,6 +807,9 @@ impl<'m> Gen<'m> {
             Ty::String => {
                 decl(self, "String");
                 path.push(bmp_only(smt));
+                if self.float {
+                    path.push(format!("(< (str.len {smt}) {})", float::MAX_EXACT));
+                }
                 Val::Str(smt.to_string())
             }
             Ty::Array(elem) => {
@@ -791,6 +817,9 @@ impl<'m> Gen<'m> {
                 let elem = self.declare_col(elem, smt, path, line)?;
                 self.decls.push(format!("(declare-const {len} Int)"));
                 path.push(format!("(>= {len} 0)"));
+                if self.float {
+                    path.push(format!("(<= {len} {})", float::MAX_ARRAY_LENGTH));
+                }
                 if watch {
                     self.watch.push((format!("{display}.length"), len.clone()));
                 }
@@ -827,17 +856,31 @@ impl<'m> Gen<'m> {
                 }
             }
             Ty::Lits(lits) => {
-                let int = matches!(lits.first(), Some(Lit::Int(_)));
-                decl(self, if int { "Int" } else { "String" });
-                path.push(member_of(smt, lits));
-                if int {
+                // TypeScript's numeric literal type 0 admits both signs of zero.
+                let v = if self.float
+                    && (lits.contains(&Lit::Int(0)) || lits.iter().any(large_literal))
+                {
+                    decl(self, FLOAT64);
+                    Val::Num(smt.to_string())
+                } else if matches!(lits.first(), Some(Lit::Int(_))) {
+                    decl(self, "Int");
                     Val::Int(smt.to_string())
                 } else {
+                    decl(self, "String");
                     Val::Str(smt.to_string())
-                }
+                };
+                path.push(member_of(&v, lits, self.float));
+                v
             }
             Ty::Union { tag, variants } => {
                 let lits: Vec<Lit> = variants.iter().map(|v| v.lit.clone()).collect();
+                // Rounding can collapse two distinct tags into the same double.
+                if self.float && lits.iter().any(large_literal) {
+                    return err(
+                        line,
+                        "numeric union tags must be within ±2^53 in --float mode",
+                    );
+                }
                 let tag_val = self.declare_val(
                     &Ty::Lits(lits),
                     &format!("{smt}__{tag}"),
@@ -899,10 +942,12 @@ impl<'m> Gen<'m> {
             }
             Ty::String => {
                 decl(self, "String");
-                path.push(format!(
-                    "(forall ((ix Int)) {})",
-                    bmp_only(&format!("(select {smt} ix)"))
-                ));
+                let value = format!("(select {smt} ix)");
+                let mut valid = bmp_only(&value);
+                if self.float {
+                    valid = format!("(and {valid} (< (str.len {value}) {}))", float::MAX_EXACT);
+                }
+                path.push(format!("(forall ((ix Int)) {valid})"));
                 Col::Str(smt.to_string())
             }
             Ty::Object(fields) => {
@@ -1225,6 +1270,14 @@ impl<'m> Gen<'m> {
             Stmt::Push { name, value, line } => {
                 let (elem, len) = self.owned_array(&st, name, *line)?;
                 let v = self.eval(value, &mut st)?;
+                if self.float {
+                    self.oblige(
+                        &st,
+                        format!("(< {len} {})", float::MAX_ARRAY_LENGTH),
+                        "array length after push is below 2^32".into(),
+                        *line,
+                    );
+                }
                 let elem = self.col_store(&elem, &len, &v, *line)?;
                 let len = format!("(+ {len} 1)");
                 st.env.insert(name.clone(), Val::Arr { elem, len });
@@ -1328,6 +1381,7 @@ impl<'m> Gen<'m> {
                 // 2. An arbitrary iteration: forget what the body changes,
                 //    keep only the invariants.
                 let mut head = st.clone();
+                let mut exact_counters = Vec::new();
                 for name in assigned(body).into_iter().chain(assigned(step)) {
                     let Some(old) = head.env.get(&name).cloned() else {
                         continue;
@@ -1338,6 +1392,9 @@ impl<'m> Gen<'m> {
                     // An integer stays one only if the invariants say so,
                     // since they are all that is known about later iterations.
                     let int = matches!(old, Val::Int(_)) && states_integer(invariants, &name);
+                    if self.float && int {
+                        exact_counters.push(name.clone());
+                    }
                     let ty = ty_of(old);
                     let val =
                         self.declare_val(&ty, &v, &name, &mut head.path, int, false, *line)?;
@@ -1367,7 +1424,7 @@ impl<'m> Gen<'m> {
                         let m = self.measure(d, &mut iter)?;
                         self.oblige(
                             &iter,
-                            format!("(>= {m} 0)"),
+                            float::nonnegative(&m),
                             format!(
                                 "loop measure on line {} is non-negative while the loop runs",
                                 d.line
@@ -1380,6 +1437,7 @@ impl<'m> Gen<'m> {
                 self.loops.push(LoopFrame {
                     invariants: invariants.clone(),
                     decreases: measure,
+                    exact_counters,
                     step: step.clone(),
                     line: *line,
                     breaks: Vec::new(),
@@ -1419,6 +1477,21 @@ impl<'m> Gen<'m> {
                 self.exec(&seq, st, f)
             }
             Stmt::InvariantCheck { invariants, line } => {
+                let counters = self
+                    .loops
+                    .last()
+                    .expect("loop frame")
+                    .exact_counters
+                    .clone();
+                for name in counters {
+                    if let Some(Val::Num(t)) = st.env.get(&name) {
+                        self.oblige(
+                            &st, float::exact_counter(t),
+                            format!("loop counter `{name}` remains an exact integer within ±2^53 and is not -0"),
+                            *line,
+                        );
+                    }
+                }
                 for inv in invariants {
                     let mut probe = st.clone();
                     let v = self.eval_bool(inv, &mut probe)?;
@@ -1434,7 +1507,7 @@ impl<'m> Gen<'m> {
                     let after = self.measure(&d, &mut probe)?;
                     self.oblige(
                         &st,
-                        format!("(< {after} {before})"),
+                        float::decreases(&after, &before),
                         format!("loop measure on line {} strictly decreases", d.line),
                         *line,
                     );
@@ -1445,9 +1518,18 @@ impl<'m> Gen<'m> {
     }
 
     /// The value of a `@decreases` measure: it must be an integer.
-    fn measure(&mut self, d: &Expr, st: &mut State) -> R<String> {
+    fn measure(&mut self, d: &Expr, st: &mut State) -> R<Val> {
         match self.eval_numeric(d, st)? {
-            Val::Int(t) => Ok(t),
+            v @ Val::Int(_) => Ok(v),
+            Val::Num(t) if self.float => {
+                self.oblige(
+                    st,
+                    fp_is_int(&t),
+                    "the @decreases measure is a finite integer".into(),
+                    d.line,
+                );
+                Ok(Val::Num(t))
+            }
             _ => err(
                 d.line,
                 "the @decreases measure must be an integer: state `Number.isInteger(x)` (in @requires or an @invariant) for the variables it uses",
@@ -1567,12 +1649,11 @@ impl<'m> Gen<'m> {
                         format!("no variant of the union has a field `{name}`"),
                     );
                 }
-                let t = scalar_term(&tag).unwrap_or("").to_string();
                 if owners.len() < variants.len() {
                     let lits: Vec<Lit> = owners.iter().map(|(l, _)| l.clone()).collect();
                     self.oblige(
                         st,
-                        member_of(&t, &lits),
+                        member_of(&tag, &lits, self.float),
                         format!(
                             "`.{name}` is only read when `.{tag_name}` is {}",
                             show_lits(&lits)
@@ -1583,13 +1664,7 @@ impl<'m> Gen<'m> {
                 let mut it = owners.into_iter().rev();
                 let (_, mut acc) = it.next().expect("non-empty");
                 for (l, v) in it {
-                    acc = ite(
-                        self.float,
-                        &format!("(= {t} {})", lit_term(&l)),
-                        v,
-                        acc,
-                        line,
-                    )?;
+                    acc = ite(self.float, &literal_eq(&tag, &l, self.float), v, acc, line)?;
                 }
                 Ok(acc)
             }
@@ -1739,23 +1814,10 @@ impl<'m> Gen<'m> {
                 if int == matches!(v, Val::Str(_)) {
                     return bad();
                 }
-                let t = scalar_term(&v).expect("scalar").to_string();
-                let alts: Vec<String> = lits
-                    .iter()
-                    .map(|l| match (l, &v) {
-                        (Lit::Int(n), Val::Num(_)) if self.float => {
-                            format!("(fp.eq {t} {})", fp_literal(*n as f64))
-                        }
-                        (Lit::Int(n), Val::Num(_)) => {
-                            format!("(= {t} (to_real {}))", lit_term(&Lit::Int(*n)))
-                        }
-                        (l, _) => format!("(= {t} {})", lit_term(l)),
-                    })
-                    .collect();
                 self.oblige_if(
                     st,
                     guard,
-                    format!("(or {})", alts.join(" ")),
+                    member_of(&v, lits, self.float),
                     format!("{what} is one of {}", show_lits(lits)),
                     line,
                 );
@@ -1923,7 +1985,11 @@ impl<'m> Gen<'m> {
                 let v = self.eval_raw(a, st)?;
                 Val::Bool(self.type_is(&v, name, line)?)
             }
-            ExprKind::Num(v) if v.fract() == 0.0 && v.abs() < 9.0e15 && !v.is_sign_negative() => {
+            ExprKind::Num(v)
+                if v.fract() == 0.0
+                    && (v.abs() < 9.0e15 || (self.float && v.abs() <= float::MAX_EXACT as f64))
+                    && !v.is_sign_negative() =>
+            {
                 Val::Int(format!("{}", *v as i64))
             }
             ExprKind::Num(v) if self.float => Val::Num(fp_literal(*v)),
@@ -2042,7 +2108,7 @@ impl<'m> Gen<'m> {
             },
             // `-0` is not the same double as `0`.
             ExprKind::Unary(UnOp::Neg, a) => match self.eval_numeric(a, st)? {
-                Val::Int(t) if self.float && t == "0" => Val::Num(fp_literal(-0.0)),
+                Val::Int(t) if self.float => float::negate(t),
                 Val::Int(t) => Val::Int(format!("(- {t})")),
                 v if self.float => Val::Num(format!("(fp.neg {})", numt(true, &v))),
                 v => Val::Num(format!("(- {})", numt(false, &v))),
@@ -2094,10 +2160,15 @@ impl<'m> Gen<'m> {
                 } else {
                     (self.eval(l, st)?, self.eval(r, st)?)
                 };
-                // Integer arithmetic (lengths, small literals) stays exact in
-                // both modes; in float mode a division is a double division.
+                if self.float
+                    && let (Val::Int(a), Val::Int(b)) = (&lv, &rv)
+                    && let Some(result) = self.float_int_arithmetic(op, a, b, st, line)
+                {
+                    return Ok(result);
+                }
                 let both_int = matches!((&lv, &rv), (Val::Int(_), Val::Int(_)))
-                    && !(self.float && *op == BinOp::Div);
+                    && !(self.float
+                        && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div));
                 let (lv, rv) = match (lv, rv) {
                     (Val::Int(a), Val::Int(b)) if both_int => (Val::Int(a), Val::Int(b)),
                     (a @ (Val::Int(_) | Val::Num(_)), b @ (Val::Int(_) | Val::Num(_))) => (
@@ -2432,6 +2503,14 @@ impl<'m> Gen<'m> {
         let mut probe = st.clone();
         probe.env.insert(var.to_string(), Val::Int(sk.clone()));
         probe.path.push(range(&sk));
+        if float && !matches!((&lo, &hi), (Val::Int(_), Val::Int(_))) {
+            self.oblige(
+                &probe,
+                float::exact_range(&sk),
+                "quantified indices are exactly representable within ±2^53".into(),
+                line,
+            );
+        }
         let before = probe.path.len();
         self.eval_bool(body, &mut probe)?;
         if probe.path.len() != before {
@@ -2444,6 +2523,7 @@ impl<'m> Gen<'m> {
         // The formula itself, over a bound variable.
         let bound = format!("b{n}_{var}");
         let mut inner = st.clone();
+        inner.replay_quantifier = !self.assume_mode || st.replay_quantifier;
         inner.env.insert(var.to_string(), Val::Int(bound.clone()));
         let saved = std::mem::replace(&mut self.assume_mode, true);
         let b = self.eval_bool(body, &mut inner);
@@ -2543,7 +2623,7 @@ impl<'m> Gen<'m> {
             let m = m?;
             self.oblige(
                 &probe,
-                format!("(>= {m} 0)"),
+                float::nonnegative(&m),
                 format!(
                     "measure of `{name}` (line {}) is non-negative at the recursive call",
                     cd.line
@@ -2552,7 +2632,7 @@ impl<'m> Gen<'m> {
             );
             self.oblige(
                 &probe,
-                format!("(< {m} {entry})"),
+                float::decreases(&m, &entry),
                 format!(
                     "recursive call to `{name}` decreases the measure on line {}",
                     d.line
@@ -2619,11 +2699,11 @@ fn fp_is_int(x: &str) -> String {
 }
 
 /// A number as a Real term, or as a `Float64` term in float mode. Ints
-/// convert exactly (lengths and small literals are far below 2^53).
+/// convert exactly under the range checks in `float`.
 fn numt(float: bool, v: &Val) -> String {
     match v {
-        Val::Int(t) if float => match t.parse::<i64>() {
-            Ok(n) if n.unsigned_abs() < 1 << 53 => fp_literal(n as f64),
+        Val::Int(t) if float => match float::literal(t) {
+            Some(n) if n.unsigned_abs() <= 1 << 53 => fp_literal(n as f64),
             _ => format!("((_ to_fp 11 53) RNE (to_real {t}))"),
         },
         Val::Int(t) => format!("(to_real {t})"),

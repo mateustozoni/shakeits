@@ -203,19 +203,37 @@ lets recursion through, at the price of proving partial correctness only.
   patterns; `NaN`, `Infinity`, `-0`; `Number.isNaN`, `Number.isFinite`,
   `Number.isInteger` (finite and equal to its truncation). Division by zero is
   not an obligation in float mode: it yields `±Infinity`/`NaN`, which are
-  values now. It remains an obligation in Real mode. Still exact integers
-  (SMT `Int`): `.length`, `str.indexOf`, integer-valued literals and
-  arithmetic on them. They convert to doubles exactly (lengths and the 9e15
-  literal cap are below 2^53) but `Int` arithmetic does not wrap or round, so
-  an integer-literal product beyond 2^53 is wrong. Parameters and returns
-  declared `Number.isInteger` are still doubles (no `Int` sort in float mode).
+  values now. It remains an obligation in Real mode.
+
+  **Exact integers in float mode.** Array lengths are bounded by 2^32−1
+  and input string lengths by 2^53−1. Lengths, indices and small integer
+  constants can use SMT `Int` so that ordinary array loops remain tractable.
+  This representation has only positive zero. Integer constant expressions
+  round to binary64 at every arithmetic step. Symbolic negation and products
+  use floating-point operations to preserve negative zero. Symbolic sums and
+  differences between two exact integers may stay in `Int` with an obligation
+  that the result lies in [−2^53, 2^53]. A quantified formula can reuse this
+  fact once checked for an arbitrary index. Assumed callee contracts use
+  floating point where such a check is unavailable.
+  An integer loop variable in this representation must fit it again at every
+  back edge, including after a `continue`. A double assigned to such a variable
+  must be integral, in range and different from −0. Some correct programs
+  therefore fail these sufficient conditions. Double-valued `@decreases`
+  measures must be proved finite and integral. Their strict decrease is checked
+  after rounding, so an increment absorbed at 2^53 cannot prove termination.
+  A `number` parameter or call result remains a double even with
+  `Number.isInteger`. Numeric literal types containing 0 admit either zero sign.
+  Large JSDoc numeric literals round to binary64. Discriminant tags outside
+  [−2^53, 2^53] are rejected because rounding could merge distinct variants.
   Indexing with a double requires proving it is an integer in `[0, length)`
   (`fp.roundToIntegral` equals itself, not infinite), then uses
   `to_int(fp.to_real x)`. `forall`/`exists` ranges compare doubles to the Int
-  bound variable. `Math.*` and `%` are covered by A23 (only the subset listed
+  bound variable and require all indices in range to fit [−2^53, 2^53].
+  `Math.*` and `%` are covered by A23 (only the subset listed
   there). Not modelled: `**`, `toFixed`, `parseFloat`,
-  number-to-string conversion, `Object.is`, NaN payloads, and anything outside
-  doubles (x87 extended precision, `float32` via `Math.fround`). Z3's
+  number-to-string conversion outside A27, `Object.is`, NaN payloads, and
+  anything outside doubles (x87 extended precision, `float32` via
+  `Math.fround`). Z3's
   bit-blasting makes `fp.mul`/`fp.div` goals slow (`x * 0.1 * 10 === x`
   times out at 10 s), so keep contracts bounded and small. Lean export is not
   implemented for `FloatingPoint`.
@@ -238,8 +256,8 @@ lets recursion through, at the price of proving partial correctness only.
   call cannot stand for a value. Assumptions: `xs[i] = v` requires `0 <= i < length`
   (JS would extend the array, not modelled); `pop` requires a non-empty array;
   `new Array(n)` requires an integer `0 <= n < 2^32`; the 2^32-1 length limit
-  is not checked on `push`; stale elements beyond the length are never
-  observable. Loops that mutate an array forget it (fresh array and length)
+  is checked on `push` in float mode only. Stale elements are unobservable.
+  Loops that mutate an array forget it (fresh array and length)
   and keep only the `@invariant`s. Object fields remain immutable. Lean
   export reports an unsupported sort for `Bool`/object/string columns and for
   `store`/constant arrays instead of translating them.
@@ -274,12 +292,14 @@ lets recursion through, at the price of proving partial correctness only.
   (to `%`, `Int.emod`) and `to_int`; float obligations are still not exported.
 - **A24. Termination is opt-in, via `@decreases`.** A loop may carry one
   `@decreases EXPR` (above the loop beside `@invariant`; a `// @decreases`
-  comment in `.ts`/`.js`). `EXPR` must be an `Int` (no Real-valued measure:
-  state `Number.isInteger` for the variables it uses). Obligations, assuming
+  comment in `.ts`/`.js`). `EXPR` must be integer-valued. In default mode
+  it must have sort `Int` (state `Number.isInteger` for the variables it
+  uses). In float mode, double-valued measures require the additional
+  finiteness and integrality checks in A20. Obligations, assuming
   the invariants and the loop condition at the start of an arbitrary iteration
   with measure `m0`: `m0 >= 0`, and at every way of reaching the next iteration
   (end of body, each `continue`, after the `for` update) `m1 < m0`. Together
-  with the integer sort this is a well-founded argument; `break` and `return`
+  with integrality this is a well-founded argument. `break` and `return`
   need nothing. A function is reported as `terminates` only if every loop has
   `@decreases`, it is not recursive (no call-graph cycle), and everything it
   calls is likewise terminating and, if it has loops, verified. Calls are still
@@ -291,7 +311,7 @@ lets recursion through, at the price of proving partial correctness only.
   to verified functions are modular (A8), so recursion needs no extra rule for
   correctness: the callee's `@ensures` is the induction hypothesis. For
   termination, a function-level `@decreases EXPR` (beside `@requires`, or in
-  its JSDoc) is an `Int` measure over the parameters. In every function of a
+  its JSDoc) is an integer measure over the parameters. In every function of a
   strongly connected component of the call graph (a function that calls itself
   is a component of one), each call to a member of the same component gets two
   obligations, under the caller's `@requires`, the path to the call and the
@@ -320,7 +340,7 @@ lets recursion through, at the price of proving partial correctness only.
   no separate narrowing machinery: `if (x !== undefined)`, `@requires`,
   `&&` and `?:` all put the condition on the path, and the obligation is
   discharged under it, so any proof Z3 can do works. A literal union is a
-  String (or Int) constant plus the fact `t = l1 or t = l2 ...`, assumed for
+  String, Int or Float64 (A20) with `t = l1 or t = l2 ...`, assumed for
   parameters, fields and call results and an obligation wherever a value flows
   into a declared type (return, argument, `const x: T = e`, assignment to an
   optional variable). A discriminated union is its tag (a literal union) plus
