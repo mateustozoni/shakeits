@@ -134,6 +134,42 @@ lets the solver reason about them as integers, which is much faster.
 In `@ensures`, a parameter always means the value the caller passed, even if
 the body reassigns it.
 
+## Strict mode
+
+A proof is only as good as what the code relies on. TypeScript lets code opt
+out of its own type system, so a proof can rest on a value nobody checked.
+`shakeits check --strict` reports those holes in the whole file, not only in
+functions with a contract:
+
+| Rule | Flags |
+| --- | --- |
+| `no-any` | an `any` type annotation |
+| `no-cast` | an `as` cast (except `as const`) or a `<T>x` assertion |
+| `no-non-null` | a non-null `!`, except directly on an index: `xs[i]!` |
+| `no-ts-ignore` | `@ts-ignore`, `@ts-expect-error` or `@ts-nocheck` comments |
+| `no-eval` | `eval(...)`, `Function(...)` or `new Function(...)` |
+| `no-declare` | a `declare` function, variable or ambient module (its value is trusted, not computed) |
+
+```console
+$ shakeits check --strict examples/strict.ts
+examples/strict.ts
+  ✗ examples/strict.ts:3: [no-any] `any` disables type checking: use a precise type, or `unknown` and narrow it
+  ✗ examples/strict.ts:9: [no-non-null] non-null `!` is trusted without a check: only `xs[i]!` is allowed, because ShakeITS proves the bounds
+  ...
+```
+
+Each finding counts as a failure (exit status 1, `ok: false` in `--json`,
+`strict` lists them per file). `xs[i]!` is allowed because ShakeITS proves the
+bounds of `xs[i]` itself. To turn strict mode on for a project, set
+`strict = true` under `[check]` in `shakeits.toml`. The MCP tool
+`shakeits_check` takes `"strict": true` for the same result.
+
+What strict mode guarantees: within the file it checks, none of the holes
+above appear, so the types ShakeITS reads from annotations are the types the
+code was written against. What it does not guarantee: see
+[DESIGN.md, A15](docs/DESIGN.md). In particular, imported modules are not
+checked, and `tsc` still has to pass.
+
 ## What gets checked
 
 For every function with a contract (or tagged `@verify`), ShakeITS proves:
@@ -178,8 +214,9 @@ $ shakeits update --version v0.1.0
 numbers in the `.ts` output match the `.sts` source and no source map is needed.
 
 Options for `check`: `--z3 <path>` (or `SHAKEITS_Z3`), `--timeout <seconds>`,
-`--json` (machine-readable output for tools and agents) and `--emit-smt <dir>`
-to keep each proof obligation as an SMT-LIB file. They can also be set in
+`--json` (machine-readable output for tools and agents), `--emit-smt <dir>`
+to keep each proof obligation as an SMT-LIB file, `--require-context` and
+`--strict` (see [Strict mode](#strict-mode)). They can also be set in
 `shakeits.toml` (found from the current directory upward):
 
 ```toml
@@ -189,6 +226,7 @@ timeout = 10
 
 [check]
 require_context = false
+strict = false
 ```
 
 ### Agent skill
@@ -230,7 +268,7 @@ Other MCP clients take the same command in their JSON config:
 
 Tools (each takes `path`, or `source` plus `lang` of `sts`, `ts` or `js`):
 `shakeits_check` (verdict, line, description and counterexample per
-obligation, plus `@context` staleness; optional `z3` and `timeout`),
+obligation, plus `@context` staleness; optional `z3`, `timeout` and `strict`),
 `shakeits_build`, `shakeits_context_status`, `shakeits_context_prompt`, and
 `shakeits_stamp` (`path` only; rewrites the file). It finds the bundled Z3, or
 one on `PATH` (or set `SHAKEITS_Z3`).
@@ -270,7 +308,8 @@ v0 is a working skeleton, not a sound verifier for real code yet:
 
 1. Move the front end to a fork of [tsc-rs](https://github.com/pingdotgg/ts-rust)
    so contracts are real syntax, type-checked like any expression, with an LSP.
-2. Strict mode that rejects `any`, casts and other holes in TypeScript's types.
+2. ~~Strict mode that rejects `any`, casts and other holes in TypeScript's types.~~
+   Done: see [Strict mode](#strict-mode).
 4. Strings, objects and immutable records; IEEE 754 numbers.
 5. Lean 4 back end for obligations Z3 can't do, with proofs written by agents.
 6. Agent Skills and an MCP server so Claude can write and fix proofs, and

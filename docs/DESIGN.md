@@ -97,6 +97,28 @@ lets recursion through, at the price of proving partial correctness only.
 - **A14. `@ensures` sees parameters as the caller passed them.** Reassigning
   a parameter inside the body does not change what `@ensures` means.
 
+- **A15. Strict mode checks the file, not the program.** `--strict` (or
+  `[check] strict = true`) reports, in each checked file, every use of
+  `any`, `as` casts and `<T>x` assertions (except `as const`), non-null `!`
+  (except directly on an index, `xs[i]!`), `@ts-ignore` / `@ts-expect-error`
+  / `@ts-nocheck`, `eval`, `Function(...)`, and `declare` functions,
+  variables and ambient modules. What it guarantees: inside that file, the
+  types ShakeITS reads (A7) are not overridden by a hole, and values are not
+  introduced without an implementation. What it does not guarantee:
+  - **Imported modules are not checked.** A function calls an import whose
+    own file was never run through strict mode, or is `any` all the way down.
+    Run `shakeits check --strict` on every file in the project, or on
+    the whole `src/` tree in CI.
+  - **Holes spelled another way are not seen.** Reaching `eval` through
+    `globalThis.eval` or `window.eval`, `setTimeout("code")`, `@ts-check` /
+    `// @ts-nocheck` added by a tool at build time, or a type coming from
+    `.d.ts` files that someone else wrote, all slip through. The rules match
+    syntax, not types.
+  - **Types are still not checked by ShakeITS** (A7). Strict mode removes
+    the easy escape hatches; `tsc` must still pass.
+  - Parsing failures have no strict findings; the syntax error is reported
+    by the check itself, which fails anyway.
+
 ## Open questions
 
 - Lean 4, Z3, or both in layers (Z3 first, Lean for what Z3 can't do)?

@@ -11,6 +11,7 @@ use std::process::ExitCode;
 
 use shakeits_syntax::ir::ContextStatus;
 use shakeits_syntax::prompts::context_prompt;
+use shakeits_syntax::strict::strict_findings;
 use shakeits_syntax::{Lang, build, parse_module_as, stamp_contexts};
 use shakeits_verify::{Verdict, check, plan};
 
@@ -35,6 +36,8 @@ OPTIONS (check):
     --emit-smt <DIR>     also write each obligation as an SMT-LIB file into DIR
     --json               print one JSON document instead of text (for tools and agents)
     --require-context    fail when a verified function's @context is missing or stale
+    --strict             also fail on TypeScript holes: any, `as` casts, non-null `!`,
+                         @ts-ignore, eval, declare (see README, \"Strict mode\")
 
 Settings can also live in shakeits.toml (found from the current directory upward);
 flags and $SHAKEITS_Z3 win over it. `shakeits init` writes a starter file.
@@ -171,6 +174,7 @@ fn run_check(args: &[String]) -> ExitCode {
     let mut timeout = cfg.timeout.unwrap_or(10);
     let mut emit_smt: Option<PathBuf> = None;
     let mut require_context = cfg.require_context.unwrap_or(false);
+    let mut strict = cfg.strict.unwrap_or(false);
     let mut json = false;
     let mut files = Vec::new();
     let mut it = args.iter();
@@ -180,6 +184,7 @@ fn run_check(args: &[String]) -> ExitCode {
             "--timeout" => timeout = it.next().and_then(|t| t.parse().ok()).unwrap_or(timeout),
             "--emit-smt" => emit_smt = it.next().map(PathBuf::from),
             "--require-context" => require_context = true,
+            "--strict" => strict = true,
             "--json" => json = true,
             f => files.push(f.to_string()),
         }
@@ -212,6 +217,13 @@ fn run_check(args: &[String]) -> ExitCode {
             say!("  ! {file}:{}: {}", e.line, e.message);
             jfile.errors.push((e.line as u64, e.message.clone()));
             failed += 1;
+        }
+        if strict {
+            for f in strict_findings(&src, Lang::from_path(file)) {
+                say!("  ✗ {file}:{}: [{}] {}", f.line, f.rule, f.message);
+                jfile.strict.push(f);
+                failed += 1;
+            }
         }
         let verified: Vec<&str> = module
             .functions
