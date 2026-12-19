@@ -5,6 +5,7 @@ mod doctor;
 mod init;
 mod jsonout;
 mod leancmd;
+mod lsp;
 mod typecheck;
 mod update;
 
@@ -30,6 +31,8 @@ USAGE:
     shakeits lean check [--require-lean] [--json] <DIR> <FILE>...
                                         check finished Lean proofs of exported obligations
                                         (see README, \"Hard obligations: Lean 4\")
+    shakeits lsp                        Language Server over stdio: diagnostics, code actions
+                                        and lenses in editors (see README, \"Editor (LSP)\")
     shakeits init [--skill] [DIR]       start a project: shakeits.toml, hello.sts, AGENTS.md
                                         (--skill also installs the agent skill in .claude/skills)
     shakeits doctor                     show version, z3 and config, and what is missing
@@ -69,6 +72,7 @@ fn main() -> ExitCode {
         Some("check") => run_check(&args[1..]),
         Some("build") => run_build(&args[1..]),
         Some("context") => run_context(&args[1..]),
+        Some("lsp") => lsp::run(&args[1..]),
         Some("lean") => leancmd::run(&args[1..]),
         Some("init") => init::run(&args[1..]),
         Some("doctor") => doctor::run(&args[1..]),
@@ -196,7 +200,7 @@ fn run_check(args: &[String]) -> ExitCode {
     let mut require_context = cfg.require_context.unwrap_or(false);
     let mut strict = cfg.strict.unwrap_or(false);
     let mut float = cfg.float.unwrap_or(false);
-    let mut typecheck_contracts = false;
+    let mut typecheck_contracts = cfg.typecheck_contracts.unwrap_or(false);
     let mut json = false;
     let mut files = Vec::new();
     let mut it = args.iter();

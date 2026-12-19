@@ -232,6 +232,7 @@ function is meant for whole numbers.
 | contracts in a plain `.ts` doc comment | `examples/safe_index_jsdoc.ts` |
 | `@context` | `examples/context.sts` |
 | what failure looks like | `examples/bugs.sts` |
+| live diagnostics in an editor | `shakeits lsp` (README, "Editor (LSP)") |
 
 ## Where to read more
 
