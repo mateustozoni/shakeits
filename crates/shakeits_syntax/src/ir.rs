@@ -13,13 +13,15 @@ pub enum Ty {
     /// `--float` (docs/DESIGN.md A2, A20).
     Number,
     Boolean,
-    /// TS `number[]`, read-only in v0.
-    NumberArray,
+    /// `T[]` / `readonly T[]` / `Array<T>` / `ReadonlyArray<T>`. The element is
+    /// `number`, `boolean`, `string` or an object of those (no arrays of
+    /// arrays, no arrays inside array elements).
+    Array(Box<Ty>),
     /// TS `string`: an SMT string whose characters are UTF-16 code units
     /// (docs/DESIGN.md A16).
     String,
     /// An immutable object: its fields in declaration order. Fields are
-    /// `number`, `boolean`, `string`, `number[]` or nested objects.
+    /// `number`, `boolean`, `string`, arrays or nested objects.
     Object(Vec<(String, Ty)>),
     Void,
 }
@@ -72,6 +74,11 @@ pub enum ExprKind {
     Object(Vec<(String, Expr)>),
     /// `s.startsWith(t)`, `s.slice(a, b)`, ... : a method call on a string.
     Method(Box<Expr>, String, Vec<Expr>),
+    /// `[a, b]`; the type is only given for an empty literal written with
+    /// an annotation (`const xs: number[] = []`).
+    ArrayLit(Vec<Expr>, Option<Ty>),
+    /// `new Array(n).fill(v)` / `Array(n).fill(v)`
+    ArrayFill(Box<Expr>, Box<Expr>),
     /// `xs[i]`
     Index(Box<Expr>, Box<Expr>),
     /// `Number.isInteger(e)`
@@ -104,6 +111,25 @@ pub enum Stmt {
     Let {
         name: String,
         init: Expr,
+        line: Line,
+    },
+    /// `xs[i] = v` on a locally created array (in-bounds only).
+    Store {
+        name: String,
+        index: Expr,
+        value: Expr,
+        line: Line,
+    },
+    /// `xs.push(v)` as a statement.
+    Push {
+        name: String,
+        value: Expr,
+        line: Line,
+    },
+    /// `xs.pop();` or `const x = xs.pop();` (`bind` names the popped value).
+    Pop {
+        name: String,
+        bind: Option<String>,
         line: Line,
     },
     /// `x = e`

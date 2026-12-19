@@ -1,0 +1,94 @@
+// Arrays of number, boolean, string and (immutable) objects, local mutation
+// of arrays you built yourself, and arrays built in a loop.
+// Parameters are never mutated: copy with `.slice()` first.
+
+type Point = { readonly x: number; readonly y: number };
+
+@ensures result.length === n
+@requires Number.isInteger(n) && n >= 0
+@ensures forall(0, n, i => result[i] === i)
+export function range(n: number): number[] {
+  const result: number[] = [];
+  let i = 0;
+  @invariant Number.isInteger(i) && 0 <= i && i <= n
+  @invariant result.length === i
+  @invariant forall(0, i, k => result[k] === k)
+  while (i < n) {
+    result.push(i);
+    i = i + 1;
+  }
+  return result;
+}
+
+@ensures result.length === xs.length
+@ensures forall(0, xs.length, i => result[i] === !xs[i])
+export function negateAll(xs: readonly boolean[]): boolean[] {
+  const out: boolean[] = [];
+  let i = 0;
+  @invariant Number.isInteger(i) && 0 <= i && i <= xs.length
+  @invariant out.length === i
+  @invariant forall(0, i, k => out[k] === !xs[k])
+  while (i < xs.length) {
+    out.push(!xs[i]);
+    i = i + 1;
+  }
+  return out;
+}
+
+@requires names.length > 0
+@ensures result === names[0] + "!"
+export function shoutFirst(names: string[]): string {
+  return names[0] + "!";
+}
+
+@ensures result.length === ps.length
+@ensures forall(0, ps.length, i => result[i].x === ps[i].y && result[i].y === ps[i].x)
+export function swapAll(ps: ReadonlyArray<Point>): Point[] {
+  const out: Point[] = [];
+  let i = 0;
+  @invariant Number.isInteger(i) && 0 <= i && i <= ps.length
+  @invariant out.length === i
+  @invariant forall(0, i, k => out[k].x === ps[k].y && out[k].y === ps[k].x)
+  while (i < ps.length) {
+    out.push({ x: ps[i].y, y: ps[i].x });
+    i = i + 1;
+  }
+  return out;
+}
+
+// Copy, then store into the copy: the caller's array is untouched.
+@requires Number.isInteger(i) && 0 <= i && i < xs.length
+@ensures result.length === xs.length && result[i] === v
+@ensures forall(0, xs.length, k => implies(k !== i, result[k] === xs[k]))
+export function withElement(xs: readonly number[], i: number, v: number): number[] {
+  const ys = xs.slice();
+  ys[i] = v;
+  return ys;
+}
+
+@requires Number.isInteger(n) && n >= 0 && n <= 4294967295
+@ensures result.length === n
+@ensures forall(0, n, i => result[i] === 7)
+export function sevens(n: number): number[] {
+  return new Array(n).fill(7);
+}
+
+// push and pop on a local stack.
+@ensures result === 5
+export function stack(): number {
+  const s: number[] = [];
+  s.push(2);
+  s.push(5);
+  s.push(9);
+  s.pop();
+  const top = s.pop();
+  return top;
+}
+
+// Verified calls can pass and return arrays.
+@requires Number.isInteger(n) && n >= 1
+@ensures result === n - 1
+export function lastOfRange(n: number): number {
+  const r = range(n);
+  return r[n - 1];
+}

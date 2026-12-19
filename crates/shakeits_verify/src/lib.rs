@@ -15,7 +15,7 @@ mod lean;
 mod leancheck;
 mod smt;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use shakeits_syntax::ir::*;
 
@@ -102,13 +102,72 @@ enum Val {
     Int(String),
     /// An SMT term of sort Bool.
     Bool(String),
-    /// An array parameter: `(Array Int Real)` plus its length (sort Int).
-    Arr { arr: String, len: String },
+    /// An array: one SMT array per scalar leaf of the element type, sharing
+    /// one length (sort Int).
+    Arr { elem: Col, len: String },
     /// An SMT term of sort String: a sequence of UTF-16 code units (DESIGN A16).
     Str(String),
     /// An immutable object, flattened: one value per field. There is no SMT
     /// term for the object as a whole.
     Obj(Vec<(String, Val)>),
+}
+
+/// The elements of an array, column-wise: a scalar element is one
+/// `(Array Int sort)` term; an object element is one column per field (the
+/// flattened-object design, DESIGN A18, applied to arrays: A22).
+#[derive(Clone, Debug)]
+enum Col {
+    Num(String),
+    Bool(String),
+    Str(String),
+    Obj(Vec<(String, Col)>),
+}
+
+impl Col {
+    fn ty(&self) -> Ty {
+        match self {
+            Col::Num(_) => Ty::Number,
+            Col::Bool(_) => Ty::Boolean,
+            Col::Str(_) => Ty::String,
+            Col::Obj(fs) => Ty::Object(fs.iter().map(|(n, c)| (n.clone(), c.ty())).collect()),
+        }
+    }
+
+    /// The element at the Int term `i`.
+    fn select(&self, i: &str) -> Val {
+        match self {
+            Col::Num(a) => Val::Num(format!("(select {a} {i})")),
+            Col::Bool(a) => Val::Bool(format!("(select {a} {i})")),
+            Col::Str(a) => Val::Str(format!("(select {a} {i})")),
+            Col::Obj(fs) => Val::Obj(fs.iter().map(|(n, c)| (n.clone(), c.select(i))).collect()),
+        }
+    }
+
+    fn conforms(&self, ty: &Ty) -> bool {
+        match (self, ty) {
+            (Col::Num(_), Ty::Number) | (Col::Bool(_), Ty::Boolean) | (Col::Str(_), Ty::String) => {
+                true
+            }
+            (Col::Obj(cs), Ty::Object(ts)) => {
+                cs.len() == ts.len()
+                    && ts.iter().all(|(n, t)| {
+                        cs.iter()
+                            .find(|(m, _)| m == n)
+                            .is_some_and(|(_, c)| c.conforms(t))
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Does the value contain an array anywhere (so that it can alias one)?
+fn val_has_array(v: &Val) -> bool {
+    match v {
+        Val::Arr { .. } => true,
+        Val::Obj(fs) => fs.iter().any(|(_, v)| val_has_array(v)),
+        _ => false,
+    }
 }
 
 /// Every character of a `String` term is a UTF-16 code unit (<= 0xFFFF).
@@ -137,7 +196,7 @@ fn ty_of(v: &Val) -> Ty {
     match v {
         Val::Num(_) | Val::Int(_) => Ty::Number,
         Val::Bool(_) => Ty::Boolean,
-        Val::Arr { .. } => Ty::NumberArray,
+        Val::Arr { elem, .. } => Ty::Array(Box::new(elem.ty())),
         Val::Str(_) => Ty::String,
         Val::Obj(fs) => Ty::Object(fs.iter().map(|(n, v)| (n.clone(), ty_of(v))).collect()),
     }
@@ -148,8 +207,8 @@ fn conforms(v: &Val, ty: &Ty) -> bool {
     match (v, ty) {
         (Val::Num(_) | Val::Int(_), Ty::Number)
         | (Val::Bool(_), Ty::Boolean)
-        | (Val::Arr { .. }, Ty::NumberArray)
         | (Val::Str(_), Ty::String) => true,
+        (Val::Arr { elem, .. }, Ty::Array(t)) => elem.conforms(t),
         (Val::Obj(vs), Ty::Object(ts)) => {
             vs.len() == ts.len()
                 && ts.iter().all(|(n, t)| {
@@ -203,6 +262,9 @@ struct State {
     /// Parameter values on entry: what `@ensures` sees, since a reassigned
     /// parameter is invisible to the caller.
     entry: HashMap<String, Val>,
+    /// Variables bound to a freshly built array (or object holding one):
+    /// nothing else names that array, so it can be mutated in place.
+    owned: HashSet<String>,
 }
 
 struct Gen<'m> {
@@ -239,7 +301,7 @@ impl<'m> Gen<'m> {
         for (name, ty) in &f.params {
             let smt = format!("p_{name}");
             let int = *ty == Ty::Number && !self.float && states_integer(&f.requires, name);
-            let v = self.declare_val(ty, &smt, name, &mut st.path, int, true, None, f.line)?;
+            let v = self.declare_val(ty, &smt, name, &mut st.path, int, true, f.line)?;
             st.env.insert(name.clone(), v);
         }
         st.entry = st.env.clone();
@@ -254,8 +316,7 @@ impl<'m> Gen<'m> {
 
     /// Declare solver constants for a value of type `ty`, named after `smt`.
     /// `int` makes a top-level number an Int; `watch` shows it in
-    /// counterexamples as `display`; `no_arrays` is an error message for
-    /// contexts where an array cannot be made up.
+    /// counterexamples as `display`.
     #[allow(clippy::too_many_arguments)]
     fn declare_val(
         &mut self,
@@ -265,7 +326,6 @@ impl<'m> Gen<'m> {
         path: &mut Vec<String>,
         int: bool,
         watch: bool,
-        no_arrays: Option<&str>,
         line: Line,
     ) -> R<Val> {
         let decl = |this: &mut Self, sort: &str| {
@@ -292,23 +352,15 @@ impl<'m> Gen<'m> {
                 path.push(bmp_only(smt));
                 Val::Str(smt.to_string())
             }
-            Ty::NumberArray => {
-                if let Some(msg) = no_arrays {
-                    return err(line, msg);
-                }
+            Ty::Array(elem) => {
                 let len = format!("{smt}__len");
-                let elem = if self.float { FLOAT64 } else { "Real" };
-                self.decls
-                    .push(format!("(declare-const {smt} (Array Int {elem}))"));
+                let elem = self.declare_col(elem, smt, path, line)?;
                 self.decls.push(format!("(declare-const {len} Int)"));
                 path.push(format!("(>= {len} 0)"));
                 if watch {
                     self.watch.push((format!("{display}.length"), len.clone()));
                 }
-                Val::Arr {
-                    arr: smt.to_string(),
-                    len,
-                }
+                Val::Arr { elem, len }
             }
             Ty::Object(fields) => {
                 let mut out = Vec::new();
@@ -320,7 +372,6 @@ impl<'m> Gen<'m> {
                         path,
                         false,
                         watch,
-                        no_arrays,
                         line,
                     )?;
                     out.push((f.clone(), v));
@@ -329,6 +380,183 @@ impl<'m> Gen<'m> {
             }
             Ty::Void => return err(line, "a value of type void"),
         })
+    }
+
+    /// Declare the columns of an array of `ty` elements.
+    fn declare_col(&mut self, ty: &Ty, smt: &str, path: &mut Vec<String>, line: Line) -> R<Col> {
+        let num = if self.float { FLOAT64 } else { "Real" };
+        let decl = |this: &mut Self, sort: &str| {
+            this.decls
+                .push(format!("(declare-const {smt} (Array Int {sort}))"));
+        };
+        Ok(match ty {
+            Ty::Number => {
+                decl(self, num);
+                Col::Num(smt.to_string())
+            }
+            Ty::Boolean => {
+                decl(self, "Bool");
+                Col::Bool(smt.to_string())
+            }
+            Ty::String => {
+                decl(self, "String");
+                path.push(format!(
+                    "(forall ((ix Int)) {})",
+                    bmp_only(&format!("(select {smt} ix)"))
+                ));
+                Col::Str(smt.to_string())
+            }
+            Ty::Object(fields) => {
+                let mut out = Vec::new();
+                for (f, fty) in fields {
+                    out.push((
+                        f.clone(),
+                        self.declare_col(fty, &format!("{smt}__{f}"), path, line)?,
+                    ));
+                }
+                Col::Obj(out)
+            }
+            Ty::Array(_) | Ty::Void => {
+                return err(line, "array elements cannot be arrays or void");
+            }
+        })
+    }
+
+    /// The array whose every element is `v` (an SMT constant array).
+    fn col_filled(&self, v: &Val, line: Line) -> R<Col> {
+        let num = if self.float { FLOAT64 } else { "Real" };
+        let k = |sort: &str, t: &str| format!("((as const (Array Int {sort})) {t})");
+        Ok(match v {
+            Val::Num(_) | Val::Int(_) => Col::Num(k(num, &numt(self.float, v))),
+            Val::Bool(t) => Col::Bool(k("Bool", t)),
+            Val::Str(t) => Col::Str(k("String", t)),
+            Val::Obj(fs) => Col::Obj(
+                fs.iter()
+                    .map(|(n, v)| Ok((n.clone(), self.col_filled(v, line)?)))
+                    .collect::<R<Vec<_>>>()?,
+            ),
+            Val::Arr { .. } => {
+                return err(line, "arrays of arrays are not supported");
+            }
+        })
+    }
+
+    /// An all-default array of `ty` elements (an empty array's backing store).
+    fn col_default(&self, ty: &Ty, line: Line) -> R<Col> {
+        fn default_val(float: bool, ty: &Ty, line: Line) -> R<Val> {
+            Ok(match ty {
+                Ty::Number if float => Val::Num(FP_ZERO.into()),
+                Ty::Number => Val::Num("0.0".into()),
+                Ty::Boolean => Val::Bool("false".into()),
+                Ty::String => Val::Str("\"\"".into()),
+                Ty::Object(fs) => Val::Obj(
+                    fs.iter()
+                        .map(|(n, t)| Ok((n.clone(), default_val(float, t, line)?)))
+                        .collect::<R<Vec<_>>>()?,
+                ),
+                Ty::Array(_) | Ty::Void => {
+                    return err(line, "array elements cannot be arrays or void");
+                }
+            })
+        }
+        self.col_filled(&default_val(self.float, ty, line)?, line)
+    }
+
+    /// `col` with element `i` replaced by `v`.
+    fn col_store(&self, col: &Col, i: &str, v: &Val, line: Line) -> R<Col> {
+        let bad = || {
+            err(
+                line,
+                "the element does not have the array's element type (number, boolean, string or an object with the same fields)",
+            )
+        };
+        Ok(match (col, v) {
+            (Col::Num(a), Val::Num(_) | Val::Int(_)) => {
+                Col::Num(format!("(store {a} {i} {})", numt(self.float, v)))
+            }
+            (Col::Bool(a), Val::Bool(t)) => Col::Bool(format!("(store {a} {i} {t})")),
+            (Col::Str(a), Val::Str(t)) => Col::Str(format!("(store {a} {i} {t})")),
+            (Col::Obj(cs), Val::Obj(vs)) if cs.len() == vs.len() => {
+                let mut out = Vec::new();
+                for (n, c) in cs {
+                    let Some((_, fv)) = vs.iter().find(|(m, _)| m == n) else {
+                        return bad();
+                    };
+                    out.push((n.clone(), self.col_store(c, i, fv, line)?));
+                }
+                Col::Obj(out)
+            }
+            _ => return bad(),
+        })
+    }
+
+    /// An owned (freshly built, unaliased) array variable, for mutation.
+    fn owned_array(&self, st: &State, name: &str, line: Line) -> R<(Col, String)> {
+        let Some(Val::Arr { elem, len }) = st.env.get(name) else {
+            return err(line, format!("`{name}` is not an array"));
+        };
+        if !st.owned.contains(name) {
+            return err(
+                line,
+                format!(
+                    "`{name}` is a parameter or an alias, and mutating it would be visible to the caller or to the other name: copy it first (`const ys = {name}.slice();`) and mutate the copy"
+                ),
+            );
+        }
+        Ok((elem.clone(), len.clone()))
+    }
+
+    /// Does `e` evaluate to something holding an array?
+    fn holds_array(&mut self, e: &Expr, st: &State) -> bool {
+        let saved = std::mem::replace(&mut self.assume_mode, true);
+        let r = self.eval(e, &mut st.clone());
+        self.assume_mode = saved;
+        r.is_ok_and(|v| val_has_array(&v))
+    }
+
+    /// Is `e` a freshly built array (or object of them)? `allow_var` accepts
+    /// an owned local, which is fine for `return` since nothing runs after.
+    fn is_fresh(&mut self, e: &Expr, st: &State, allow_var: bool) -> bool {
+        match &e.kind {
+            ExprKind::ArrayLit(..) | ExprKind::ArrayFill(..) | ExprKind::Call(..) => true,
+            ExprKind::Method(_, name, args) => name == "slice" && args.is_empty(),
+            ExprKind::Var(n) => allow_var && st.owned.contains(n),
+            ExprKind::Object(fields) => fields
+                .iter()
+                .all(|(_, f)| !self.holds_array(f, st) || self.is_fresh(f, st, false)),
+            _ => false,
+        }
+    }
+
+    /// Does `e` possibly name an owned array (so binding it would alias it)?
+    fn aliases_owned(e: &Expr, st: &State) -> bool {
+        match &e.kind {
+            ExprKind::Var(n) => st.owned.contains(n),
+            ExprKind::Cond(_, a, b) => Self::aliases_owned(a, st) || Self::aliases_owned(b, st),
+            _ => false,
+        }
+    }
+
+    /// Record what binding `name` to `init` (value `v`) means for ownership.
+    fn claim(&mut self, name: &str, init: &Expr, v: &Val, st: &mut State, line: Line) -> R<()> {
+        if !val_has_array(v) {
+            st.owned.remove(name);
+        } else if self.is_fresh(init, st, false) {
+            st.owned.insert(name.to_string());
+        } else if Self::aliases_owned(init, st) {
+            return err(
+                line,
+                "this would make two names for one mutable array; copy it instead (`xs.slice()`)",
+            );
+        } else if st.owned.contains(name) {
+            return err(
+                line,
+                format!(
+                    "`{name}` is a mutable local array and must stay one: assign a freshly built array (`[]`, `xs.slice()`, a call), not an alias"
+                ),
+            );
+        }
+        Ok(())
     }
 
     /// A bounds-checked index into something of length `len`, as an Int term.
@@ -450,7 +678,59 @@ impl<'m> Gen<'m> {
                     );
                 }
                 let v = self.eval(init, &mut st)?;
+                self.claim(name, init, &v, &mut st, *line)?;
                 st.env.insert(name.clone(), v);
+                self.exec(rest, st, f)
+            }
+            Stmt::Store {
+                name,
+                index,
+                value,
+                line,
+            } => {
+                let (elem, len) = self.owned_array(&st, name, *line)?;
+                let i = self.eval_numeric(index, &mut st)?;
+                let v = self.eval(value, &mut st)?;
+                let i = self.checked_index(
+                    &i,
+                    &len,
+                    "array store (JS would extend the array)",
+                    &st,
+                    *line,
+                );
+                let elem = self.col_store(&elem, &i, &v, *line)?;
+                st.env.insert(name.clone(), Val::Arr { elem, len });
+                self.exec(rest, st, f)
+            }
+            Stmt::Push { name, value, line } => {
+                let (elem, len) = self.owned_array(&st, name, *line)?;
+                let v = self.eval(value, &mut st)?;
+                let elem = self.col_store(&elem, &len, &v, *line)?;
+                let len = format!("(+ {len} 1)");
+                st.env.insert(name.clone(), Val::Arr { elem, len });
+                self.exec(rest, st, f)
+            }
+            Stmt::Pop { name, bind, line } => {
+                let (elem, len) = self.owned_array(&st, name, *line)?;
+                self.oblige(
+                    &st,
+                    format!("(> {len} 0)"),
+                    "array is non-empty for pop".into(),
+                    *line,
+                );
+                let last = format!("(- {len} 1)");
+                if let Some(b) = bind {
+                    if st.env.contains_key(b) {
+                        return err(
+                            *line,
+                            format!(
+                                "`{b}` shadows another variable; rename it (not supported yet)"
+                            ),
+                        );
+                    }
+                    st.env.insert(b.clone(), elem.select(&last));
+                }
+                st.env.insert(name.clone(), Val::Arr { elem, len: last });
                 self.exec(rest, st, f)
             }
             Stmt::Assign { name, value, line } => {
@@ -458,6 +738,7 @@ impl<'m> Gen<'m> {
                     return err(*line, format!("assignment to unknown variable `{name}`"));
                 }
                 let v = self.eval(value, &mut st)?;
+                self.claim(name, value, &v, &mut st, *line)?;
                 st.env.insert(name.clone(), v);
                 self.exec(rest, st, f)
             }
@@ -480,6 +761,15 @@ impl<'m> Gen<'m> {
                     return err(
                         *line,
                         "the returned value does not have the declared return type (an object literal must have exactly the declared fields)",
+                    );
+                }
+                if let (Some(v), Some(e)) = (&v, value)
+                    && val_has_array(v)
+                    && !self.is_fresh(e, &st, true)
+                {
+                    return err(
+                        *line,
+                        "a returned array must be freshly built (an array you created, a call, or `xs.slice()`): returning a parameter would alias the caller's array",
                     );
                 }
                 self.check_ensures(f, &st, v, *line)
@@ -521,16 +811,8 @@ impl<'m> Gen<'m> {
                     // since they are all that is known about later iterations.
                     let int = matches!(old, Val::Int(_)) && states_integer(invariants, &name);
                     let ty = ty_of(old);
-                    let val = self.declare_val(
-                        &ty,
-                        &v,
-                        &name,
-                        &mut head.path,
-                        int,
-                        false,
-                        Some("arrays cannot be reassigned"),
-                        *line,
-                    )?;
+                    let val =
+                        self.declare_val(&ty, &v, &name, &mut head.path, int, false, *line)?;
                     head.env.insert(name, val);
                 }
                 let saved = std::mem::replace(&mut self.assume_mode, true);
@@ -661,7 +943,7 @@ impl<'m> Gen<'m> {
                     Some((_, v)) => v,
                     None => return err(line, "this object has no field `length`"),
                 },
-                _ => return err(line, "`.length` is only supported on number[] and string"),
+                _ => return err(line, "`.length` is only supported on arrays and string"),
             },
             ExprKind::Field(o, name) => match self.eval(o, st)? {
                 Val::Obj(fs) => match fs.into_iter().find(|(n, _)| n == name) {
@@ -673,23 +955,66 @@ impl<'m> Gen<'m> {
             ExprKind::Object(fields) => {
                 let mut out = Vec::new();
                 for (n, e) in fields {
-                    out.push((n.clone(), self.eval(e, st)?));
+                    let v = self.eval(e, st)?;
+                    if val_has_array(&v) && Self::aliases_owned(e, st) {
+                        return err(
+                            line,
+                            "storing a mutable local array in an object would alias it; use `xs.slice()`",
+                        );
+                    }
+                    out.push((n.clone(), v));
                 }
                 Val::Obj(out)
             }
             ExprKind::Method(o, name, args) => self.method(o, name, args, st, line)?,
+            ExprKind::ArrayLit(es, ty) => {
+                let mut vals = Vec::new();
+                for e in es {
+                    vals.push(self.eval(e, st)?);
+                }
+                let len = vals.len().to_string();
+                let mut elem = match (vals.first(), ty) {
+                    (Some(v), _) => self.col_filled(v, line)?,
+                    (None, Some(Ty::Array(t))) => self.col_default(t, line)?,
+                    _ => {
+                        return err(
+                            line,
+                            "the type of an empty array is unknown here: write `const xs: number[] = []`",
+                        );
+                    }
+                };
+                for (k, v) in vals.iter().enumerate() {
+                    elem = self.col_store(&elem, &k.to_string(), v, line)?;
+                }
+                Val::Arr { elem, len }
+            }
+            ExprKind::ArrayFill(n, v) => {
+                let n = self.eval_numeric(n, st)?;
+                let n = self.nat_arg(&n, "array length is a non-negative integer", st, line);
+                self.oblige(
+                    st,
+                    format!("(<= {n} 4294967295)"),
+                    "array length is below 2^32".into(),
+                    line,
+                );
+                let v = self.eval(v, st)?;
+                Val::Arr {
+                    elem: self.col_filled(&v, line)?,
+                    len: n,
+                }
+            }
             ExprKind::Index(a, i) => match self.eval(a, st)? {
-                Val::Arr { arr, len } => {
+                Val::Arr { elem, len } => {
                     let i = self.eval_numeric(i, st)?;
                     let i = self.checked_index(&i, &len, "array", st, line);
-                    Val::Num(format!("(select {arr} {i})"))
+                    elem.select(&i)
                 }
                 Val::Str(s) => {
                     let i = self.eval_numeric(i, st)?;
                     let i = self.checked_index(&i, &format!("(str.len {s})"), "string", st, line);
                     Val::Str(format!("(str.at {s} {i})"))
                 }
-                _ => return err(line, "indexing is only supported on number[] and string"),
+                _ => return err(line, "indexing is only supported on arrays and string"),
             },
             ExprKind::IsInteger(a) => match self.eval_numeric(a, st)? {
                 Val::Int(_) => Val::Bool("true".into()),
@@ -874,9 +1199,21 @@ impl<'m> Gen<'m> {
         st: &mut State,
         line: Line,
     ) -> R<Val> {
-        let Val::Str(s) = self.eval(obj, st)? else {
-            return err(line, format!("`.{name}(...)` is only supported on strings"));
+        let s = match self.eval(obj, st)? {
+            Val::Str(s) => s,
+            v @ Val::Arr { .. } if name == "slice" && args.is_empty() => return Ok(v),
+            _ => {
+                return err(
+                    line,
+                    format!(
+                        "`.{name}(...)` is only supported on strings (and `xs.slice()` with no arguments on arrays)"
+                    ),
+                );
+            }
         };
+        if name == "slice" && args.is_empty() {
+            return err(line, "string `slice` needs at least one argument");
+        }
         let len = format!("(str.len {s})");
         match name {
             "charAt" => {
@@ -1032,16 +1369,7 @@ impl<'m> Gen<'m> {
             Ty::Void => Val::Bool("true".into()),
             ty => {
                 let int = *ty == Ty::Number && !self.float && result_is_integer(&callee.ensures);
-                self.declare_val(
-                    ty,
-                    &r,
-                    "",
-                    &mut st.path,
-                    int,
-                    false,
-                    Some("functions returning arrays cannot be called yet"),
-                    line,
-                )?
+                self.declare_val(ty, &r, "", &mut st.path, int, false, line)?
             }
         };
         callee_st.result = Some(result.clone());
@@ -1098,8 +1426,7 @@ fn numt(float: bool, v: &Val) -> String {
         },
         Val::Int(t) => format!("(to_real {t})"),
         Val::Num(t) | Val::Bool(t) | Val::Str(t) => t.clone(),
-        Val::Arr { arr, .. } => arr.clone(),
-        Val::Obj(_) => String::new(),
+        Val::Arr { .. } | Val::Obj(_) => String::new(),
     }
 }
 
@@ -1140,7 +1467,10 @@ fn assigned(stmts: &[Stmt]) -> Vec<String> {
     let mut out = Vec::new();
     for s in stmts {
         match s {
-            Stmt::Assign { name, .. } => {
+            Stmt::Assign { name, .. }
+            | Stmt::Store { name, .. }
+            | Stmt::Push { name, .. }
+            | Stmt::Pop { name, .. } => {
                 if !out.contains(name) {
                     out.push(name.clone());
                 }
@@ -1580,5 +1910,91 @@ mod float_tests {
             "(fp #b0 #b01111111011 #b1001100110011001100110011001100110011001100110011010)"
         );
         assert_eq!(fp_literal(f64::NEG_INFINITY), "(_ -oo 11 53)");
+    }
+}
+
+#[cfg(test)]
+mod array_tests {
+    use super::*;
+
+    fn skipped(src: &str) -> String {
+        let m = shakeits_syntax::parse_module(src);
+        if let Some(e) = m.errors.first() {
+            return e.message.clone();
+        }
+        match plan(&m).remove(0).obligations {
+            Err(e) => e.message,
+            Ok(_) => panic!("expected the function to be skipped"),
+        }
+    }
+
+    fn ok(src: &str) {
+        let m = shakeits_syntax::parse_module(src);
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        for p in plan(&m) {
+            p.obligations.expect("not skipped");
+        }
+    }
+
+    #[test]
+    fn mutating_a_parameter_is_rejected() {
+        let e =
+            skipped("/** @verify */\nfunction f(xs: number[]): number { xs[0] = 1; return 0; }\n");
+        assert!(e.contains("parameter or an alias"), "{e}");
+        let e =
+            skipped("/** @verify */\nfunction f(xs: number[]): number { xs.push(1); return 0; }\n");
+        assert!(e.contains("parameter or an alias"), "{e}");
+    }
+
+    #[test]
+    fn aliasing_a_mutable_local_is_rejected() {
+        let e = skipped(
+            "/** @verify */\nfunction f(): number { const a = [1]; const b = a; b[0] = 2; return a[0]; }\n",
+        );
+        assert!(e.contains("two names"), "{e}");
+    }
+
+    #[test]
+    fn returning_a_parameter_is_rejected() {
+        let e = skipped("/** @verify */\nfunction f(xs: number[]): number[] { return xs; }\n");
+        assert!(e.contains("freshly built"), "{e}");
+    }
+
+    #[test]
+    fn field_assignment_is_rejected() {
+        let e =
+            skipped("/** @verify */\nfunction f(p: {x: number}): number { p.x = 1; return 0; }\n");
+        assert!(e.contains("immutable"), "{e}");
+    }
+
+    #[test]
+    fn element_types_and_mutation_plan() {
+        ok(
+            "/** @verify */\nfunction f(a: boolean[], b: string[], c: Array<{x: number}>): number { return a.length + b.length + c.length; }\n",
+        );
+        ok(
+            "/** @verify */\nfunction f(): number { const a: string[] = []; a.push(\"x\"); a[0] = \"y\"; const t = a.pop(); return a.length; }\n",
+        );
+    }
+
+    #[test]
+    fn pop_and_store_emit_obligations() {
+        let m = shakeits_syntax::parse_module(
+            "/** @verify */\nfunction f(): number { const a: number[] = []; a.pop(); return 0; }\n",
+        );
+        let o = plan(&m).remove(0).obligations.unwrap();
+        assert!(o.iter().any(|o| o.what.contains("non-empty")));
+    }
+
+    #[test]
+    fn new_sorts_do_not_crash_lean_export() {
+        let m = shakeits_syntax::parse_module(
+            "/** @verify */\nfunction f(a: boolean[], s: string[]): number { return a.length; }\n/** @verify */\nfunction g(a: boolean[], i: number): boolean { return a[i]; }\n",
+        );
+        for p in plan(&m) {
+            for (n, ob) in p.obligations.unwrap().iter().enumerate() {
+                let _ = to_lean(ob, &theorem_name(&p.name, n), "");
+            }
+        }
     }
 }

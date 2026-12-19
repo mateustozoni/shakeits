@@ -320,7 +320,7 @@ mod tests {
         assert_eq!(
             f.params,
             vec![
-                ("xs".to_string(), ir::Ty::NumberArray),
+                ("xs".to_string(), ir::Ty::Array(Box::new(ir::Ty::Number))),
                 ("i".to_string(), ir::Ty::Number)
             ]
         );
@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn context_tracked_outside_verifiable_subset() {
         let m = parse_module(
-            "@context Greets.\n@end\nfunction hi(name: string[]): string[] { return name; }\n",
+            "@context Greets.\n@end\nfunction hi(name: Date): Date { return name; }\n",
         );
         assert!(m.functions.is_empty());
         assert!(
@@ -460,7 +460,7 @@ mod tests {
             f.params[0].1,
             ir::Ty::Object(vec![
                 ("p".into(), p),
-                ("xs".into(), ir::Ty::NumberArray),
+                ("xs".into(), ir::Ty::Array(Box::new(ir::Ty::Number))),
                 ("ok".into(), ir::Ty::Boolean)
             ])
         );
@@ -471,7 +471,7 @@ mod tests {
         for ty in [
             "{ x?: number }",
             "{ f(): number }",
-            "{ xs: string[] }",
+            "{ xs: string[][] }",
             "Missing",
             "R",
         ] {

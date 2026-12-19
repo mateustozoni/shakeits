@@ -44,3 +44,12 @@ type Pt = { x: number; y: number };
 export function badCopy(p: Pt): Pt {
   return { x: p.y, y: p.x };
 }
+
+// Arrays: a store only replaces an existing element (JS would extend the
+// array), so the index must be in bounds.
+@requires xs.length > 0
+export function badStore(xs: readonly number[]): number[] {
+  const ys = xs.slice();
+  ys[ys.length] = 0; // off by one
+  return ys;
+}
