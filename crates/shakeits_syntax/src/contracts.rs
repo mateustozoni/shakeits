@@ -31,6 +31,8 @@ use oxc_ast::Comment;
 pub struct ContractText {
     pub requires: Vec<(String, u32)>,
     pub ensures: Vec<(String, u32)>,
+    /// `@invariant` clauses, for the loop that follows.
+    pub invariants: Vec<(String, u32)>,
     pub verify: bool,
     /// JSDoc `@param {type} name` (used for `.js` files, which have no annotations).
     pub param_types: Vec<(String, String)>,
@@ -94,7 +96,19 @@ const CONTEXT_END: [&str; 4] = ["@end", "@endcontext", "@endcomment", "@end-cont
 enum Open {
     Requires,
     Ensures,
+    Invariant,
     Context,
+}
+
+impl ContractText {
+    fn clause_list(&mut self, open: Open) -> Option<&mut Vec<(String, u32)>> {
+        match open {
+            Open::Requires => Some(&mut self.requires),
+            Open::Ensures => Some(&mut self.ensures),
+            Open::Invariant => Some(&mut self.invariants),
+            Open::Context => None,
+        }
+    }
 }
 
 /// The `/** ... */` comment that directly precedes `stmt_start`, if any,
@@ -137,6 +151,10 @@ pub fn parse_tags(comment: &str, first_line: u32) -> ContractText {
                     out.ensures.push((expr.trim().to_string(), line_no));
                     Some(Open::Ensures)
                 }
+                "invariant" => {
+                    out.invariants.push((expr.trim().to_string(), line_no));
+                    Some(Open::Invariant)
+                }
                 "context" => {
                     out.context = Some(ContextText::start(expr, line_no));
                     Some(Open::Context)
@@ -163,11 +181,9 @@ pub fn parse_tags(comment: &str, first_line: u32) -> ContractText {
                 c.push_line(line);
             }
         } else if !line.is_empty() {
-            let target = match current {
-                Some(Open::Requires) => out.requires.last_mut(),
-                Some(Open::Ensures) => out.ensures.last_mut(),
-                _ => None,
-            };
+            let target = current
+                .and_then(|o| out.clause_list(o))
+                .and_then(|l| l.last_mut());
             if let Some((text, _)) = target {
                 text.push(' ');
                 text.push_str(line);
@@ -175,6 +191,46 @@ pub fn parse_tags(comment: &str, first_line: u32) -> ContractText {
         }
     }
     out.verify |= !out.requires.is_empty() || !out.ensures.is_empty();
+    out
+}
+
+/// `@invariant` clauses written in the comments directly above a loop
+/// starting at `stmt_start`: `// @invariant ...` lines or a `/* */` block.
+pub fn invariants_before(
+    source: &str,
+    comments: &[Comment],
+    stmt_start: u32,
+    line_of: impl Fn(u32) -> u32,
+) -> Vec<(String, u32)> {
+    let mut texts = Vec::new();
+    let mut end = stmt_start;
+    for c in comments.iter().rev().filter(|c| c.span.end <= stmt_start) {
+        if !source[c.span.end as usize..end as usize].trim().is_empty() {
+            break;
+        }
+        texts.push(c);
+        end = c.span.start;
+    }
+    let mut out = Vec::new();
+    for c in texts.into_iter().rev() {
+        let raw = &source[c.span.start as usize..c.span.end as usize];
+        let line = line_of(c.span.start);
+        let (text, first) = if c.is_line() {
+            (
+                format!("/**\n{}\n*/", raw.trim_start_matches('/')),
+                line - 1,
+            )
+        } else {
+            (
+                format!(
+                    "/**{}",
+                    raw.trim_start_matches("/*").trim_start_matches('*')
+                ),
+                line,
+            )
+        };
+        out.extend(parse_tags(&text, first).invariants);
+    }
     out
 }
 
@@ -198,7 +254,15 @@ pub struct Stripped {
     pub contracts: HashMap<u32, ContractText>,
 }
 
-const TAGS: [&str; 6] = ["requires", "ensures", "pre", "post", "verify", "context"];
+const TAGS: [&str; 7] = [
+    "requires",
+    "ensures",
+    "pre",
+    "post",
+    "verify",
+    "context",
+    "invariant",
+];
 
 /// Find ShakeITS-syntax contract lines (outside comments), blank them out and
 /// attach each block to the next non-blank line.
@@ -219,7 +283,7 @@ pub fn strip_native(src: &str) -> Stripped {
     let mut has_pending = false;
     let mut in_block_comment = false;
     // Which list a continuing clause belongs to, while it continues.
-    let mut continuing: Option<bool> = None;
+    let mut continuing: Option<Open> = None;
 
     let mut offset = 0usize;
     for (i, line) in src.split_inclusive('\n').enumerate() {
@@ -252,12 +316,8 @@ pub fn strip_native(src: &str) -> Stripped {
             continue;
         }
 
-        if let Some(is_requires) = continuing {
-            let list = if is_requires {
-                &mut pending.requires
-            } else {
-                &mut pending.ensures
-            };
+        if let Some(open) = continuing {
+            let list = pending.clause_list(open).expect("only clauses continue");
             let (text, _) = list.last_mut().expect("continuing clause exists");
             text.push(' ');
             text.push_str(trimmed);
@@ -296,11 +356,15 @@ pub fn strip_native(src: &str) -> Stripped {
                         continue;
                     }
                     "requires" | "pre" => {
-                        continuing = clause_continues(&expr).then_some(true);
+                        continuing = clause_continues(&expr).then_some(Open::Requires);
                         pending.requires.push((expr, line_no));
                     }
+                    "invariant" => {
+                        continuing = clause_continues(&expr).then_some(Open::Invariant);
+                        pending.invariants.push((expr, line_no));
+                    }
                     _ => {
-                        continuing = clause_continues(&expr).then_some(false);
+                        continuing = clause_continues(&expr).then_some(Open::Ensures);
                         pending.ensures.push((expr, line_no));
                     }
                 }
@@ -375,6 +439,7 @@ impl ContractText {
     pub fn merge(&mut self, other: ContractText) {
         self.requires.extend(other.requires);
         self.ensures.extend(other.ensures);
+        self.invariants.extend(other.invariants);
         self.verify |= other.verify;
         if other.context.is_some() {
             self.context = other.context;
@@ -449,6 +514,35 @@ mod tests {
         assert_eq!(ctx.text, "Prices are in cents.\nNever negative.");
         assert_eq!((ctx.stamp, ctx.line), (None, 2));
         assert_eq!(c.requires.len(), 1);
+    }
+
+    #[test]
+    fn native_invariants_attach_to_the_loop() {
+        let src = "function f(n: number): number {\n  let i = 0;\n  @invariant i <= n &&\n    i >= 0\n  while (i < n) { i = i + 1; }\n  return i;\n}\n";
+        let s = strip_native(src);
+        let at = src.find("while").unwrap() as u32;
+        assert_eq!(
+            s.contracts[&at].invariants,
+            vec![("i <= n && i >= 0".to_string(), 3)]
+        );
+        assert!(!s.contracts[&at].verify);
+    }
+
+    #[test]
+    fn comment_invariants() {
+        let src = "// @invariant a > 0\n/* @invariant b > 0 */\nwhile (x) {}";
+        let at = src.find("while").unwrap() as u32;
+        let block = src.find("/*").unwrap() as u32;
+        let comments = [
+            Comment::new(0, 19, oxc_ast::CommentKind::Line),
+            Comment::new(block, block + 22, oxc_ast::CommentKind::SingleLineBlock),
+        ];
+        let lines = |o: u32| src[..o as usize].matches('\n').count() as u32 + 1;
+        let inv = invariants_before(src, &comments, at, lines);
+        assert_eq!(
+            inv,
+            vec![("a > 0".to_string(), 1), ("b > 0".to_string(), 2)]
+        );
     }
 
     #[test]

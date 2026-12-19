@@ -18,3 +18,15 @@ export function last(xs: number[]): number {
 export function badClamp(x: number, lo: number, hi: number): number {
   return x < lo ? lo : x; // forgot the upper bound
 }
+
+// Invariant not preserved: `i` can jump past xs.length.
+@requires xs.length > 0
+@ensures result >= 0
+export function badLoop(xs: readonly number[]): number {
+  let i = 0;
+  @invariant Number.isInteger(i) && 0 <= i && i <= xs.length
+  while (i < xs.length) {
+    i = i + 2;
+  }
+  return i;
+}

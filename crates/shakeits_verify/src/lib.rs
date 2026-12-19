@@ -74,6 +74,11 @@ fn err<T>(line: Line, message: impl Into<String>) -> R<T> {
 enum Val {
     /// An SMT term of sort Real.
     Num(String),
+    /// An SMT term of sort Int: a `number` known to be an integer (a literal,
+    /// a length, a counter whose invariant says `Number.isInteger`). Keeping
+    /// these as `Int` instead of `Real` + `is_int` matters: Z3 is much better
+    /// at pure integer arithmetic than at mixed integer/real problems.
+    Int(String),
     /// An SMT term of sort Bool.
     Bool(String),
     /// An array parameter: `(Array Int Real)` plus its length (sort Int).
@@ -87,6 +92,9 @@ struct State {
     path: Vec<String>,
     /// Value of `result` while checking `@ensures`.
     result: Option<Val>,
+    /// Parameter values on entry: what `@ensures` sees, since a reassigned
+    /// parameter is invisible to the caller.
+    entry: HashMap<String, Val>,
 }
 
 struct Gen<'m> {
@@ -120,6 +128,11 @@ impl<'m> Gen<'m> {
         for (name, ty) in &f.params {
             let smt = format!("p_{name}");
             let v = match ty {
+                Ty::Number if states_integer(&f.requires, name) => {
+                    self.decls.push(format!("(declare-const {smt} Int)"));
+                    self.watch.push((name.clone(), smt.clone()));
+                    Val::Int(smt)
+                }
                 Ty::Number => {
                     self.decls.push(format!("(declare-const {smt} Real)"));
                     self.watch.push((name.clone(), smt.clone()));
@@ -143,6 +156,7 @@ impl<'m> Gen<'m> {
             };
             st.env.insert(name.clone(), v);
         }
+        st.entry = st.env.clone();
         // Preconditions are checked for well-formedness left to right, then assumed.
         for req in &f.requires {
             let c = self.eval_bool(req, &mut st)?;
@@ -233,6 +247,90 @@ impl<'m> Gen<'m> {
                 st.path.push(c);
                 self.exec(rest, st, f)
             }
+            Stmt::While {
+                cond,
+                invariants,
+                body,
+                line,
+            } => {
+                // 1. The invariants hold when the loop is reached.
+                for inv in invariants {
+                    let mut probe = st.clone();
+                    let v = self.eval_bool(inv, &mut probe)?;
+                    self.oblige(
+                        &st,
+                        v,
+                        format!("loop invariant on line {} holds on entry", inv.line),
+                        *line,
+                    );
+                }
+                // 2. An arbitrary iteration: forget what the body changes,
+                //    keep only the invariants.
+                let mut head = st.clone();
+                for name in assigned(body) {
+                    let Some(old) = head.env.get(&name) else {
+                        continue;
+                    };
+                    self.fresh += 1;
+                    let v = format!("v{}_{name}", self.fresh);
+                    let val = match old {
+                        // Stays an integer only if the invariants say so, since
+                        // they are all that is known about later iterations.
+                        Val::Int(_) if states_integer(invariants, &name) => {
+                            self.decls.push(format!("(declare-const {v} Int)"));
+                            Val::Int(v)
+                        }
+                        Val::Num(_) | Val::Int(_) => {
+                            self.decls.push(format!("(declare-const {v} Real)"));
+                            Val::Num(v)
+                        }
+                        Val::Bool(_) => {
+                            self.decls.push(format!("(declare-const {v} Bool)"));
+                            Val::Bool(v)
+                        }
+                        Val::Arr { .. } => return err(*line, "arrays cannot be reassigned"),
+                    };
+                    head.env.insert(name, val);
+                }
+                let saved = std::mem::replace(&mut self.assume_mode, true);
+                for inv in invariants {
+                    let v = self.eval_bool(inv, &mut head);
+                    match v {
+                        Ok(v) => head.path.push(v),
+                        Err(e) => {
+                            self.assume_mode = saved;
+                            return Err(e);
+                        }
+                    }
+                }
+                self.assume_mode = saved;
+                let c = self.eval_bool(cond, &mut head)?;
+                // 3. The body preserves the invariants.
+                let mut iter = head.clone();
+                iter.path.push(c.clone());
+                let mut body_then_check = body.clone();
+                body_then_check.push(Stmt::InvariantCheck {
+                    invariants: invariants.clone(),
+                    line: *line,
+                });
+                self.exec(&body_then_check, iter, f)?;
+                // 4. After the loop: invariants and the negated condition.
+                head.path.push(format!("(not {c})"));
+                self.exec(rest, head, f)
+            }
+            Stmt::InvariantCheck { invariants, line } => {
+                for inv in invariants {
+                    let mut probe = st.clone();
+                    let v = self.eval_bool(inv, &mut probe)?;
+                    self.oblige(
+                        &st,
+                        v,
+                        format!("loop invariant on line {} is preserved", inv.line),
+                        *line,
+                    );
+                }
+                Ok(())
+            }
         }
     }
 
@@ -245,6 +343,7 @@ impl<'m> Gen<'m> {
     ) -> R<()> {
         for ens in &f.ensures {
             let mut st2 = st.clone();
+            st2.env = st.entry.clone();
             st2.result = result.clone();
             let goal = self.eval_bool(ens, &mut st2)?;
             self.oblige(
@@ -260,9 +359,10 @@ impl<'m> Gen<'m> {
         Ok(())
     }
 
-    fn eval_num(&mut self, e: &Expr, st: &mut State) -> R<String> {
+    /// A number, keeping Int when it is one.
+    fn eval_numeric(&mut self, e: &Expr, st: &mut State) -> R<Val> {
         match self.eval(e, st)? {
-            Val::Num(t) => Ok(t),
+            v @ (Val::Num(_) | Val::Int(_)) => Ok(v),
             _ => err(e.line, "expected a number"),
         }
     }
@@ -292,6 +392,9 @@ impl<'m> Gen<'m> {
     fn eval(&mut self, e: &Expr, st: &mut State) -> R<Val> {
         let line = e.line;
         Ok(match &e.kind {
+            ExprKind::Num(v) if v.fract() == 0.0 && v.abs() < 9.0e15 => {
+                Val::Int(format!("{}", *v as i64))
+            }
             ExprKind::Num(v) => Val::Num(real_literal(*v)),
             ExprKind::Bool(b) => Val::Bool(b.to_string()),
             ExprKind::Var(n) => match st.env.get(n) {
@@ -303,43 +406,84 @@ impl<'m> Gen<'m> {
                 None => return err(line, "`result` used where there is no return value"),
             },
             ExprKind::Length(a) => match self.eval(a, st)? {
-                Val::Arr { len, .. } => Val::Num(format!("(to_real {len})")),
+                Val::Arr { len, .. } => Val::Int(len),
                 _ => return err(line, "`.length` is only supported on number[]"),
             },
             ExprKind::Index(a, i) => {
                 let Val::Arr { arr, len } = self.eval(a, st)? else {
                     return err(line, "indexing is only supported on number[]");
                 };
-                let i = self.eval_num(i, st)?;
-                self.oblige(
-                    st,
-                    format!("(and (is_int {i}) (<= 0.0 {i}) (< {i} (to_real {len})))"),
-                    "array index is an integer within bounds".into(),
-                    line,
-                );
-                Val::Num(format!("(select {arr} (to_int {i}))"))
+                match self.eval_numeric(i, st)? {
+                    Val::Int(i) => {
+                        self.oblige(
+                            st,
+                            format!("(and (<= 0 {i}) (< {i} {len}))"),
+                            "array index is within bounds".into(),
+                            line,
+                        );
+                        Val::Num(format!("(select {arr} {i})"))
+                    }
+                    other => {
+                        let i = real(&other);
+                        self.oblige(
+                            st,
+                            format!("(and (is_int {i}) (<= 0.0 {i}) (< {i} (to_real {len})))"),
+                            "array index is an integer within bounds".into(),
+                            line,
+                        );
+                        Val::Num(format!("(select {arr} (to_int {i}))"))
+                    }
+                }
             }
-            ExprKind::IsInteger(a) => Val::Bool(format!("(is_int {})", self.eval_num(a, st)?)),
-            ExprKind::Unary(UnOp::Neg, a) => Val::Num(format!("(- {})", self.eval_num(a, st)?)),
+            ExprKind::IsInteger(a) => match self.eval_numeric(a, st)? {
+                Val::Int(_) => Val::Bool("true".into()),
+                v => Val::Bool(format!("(is_int {})", real(&v))),
+            },
+            ExprKind::Unary(UnOp::Neg, a) => match self.eval_numeric(a, st)? {
+                Val::Int(t) => Val::Int(format!("(- {t})")),
+                v => Val::Num(format!("(- {})", real(&v))),
+            },
             ExprKind::Unary(UnOp::Not, a) => Val::Bool(format!("(not {})", self.eval_bool(a, st)?)),
-            ExprKind::Binary(op @ (BinOp::And | BinOp::Or), l, r) => {
+            ExprKind::Binary(op @ (BinOp::And | BinOp::Or | BinOp::Implies), l, r) => {
                 let l = self.eval_bool(l, st)?;
-                let guard = if *op == BinOp::And {
-                    l.clone()
-                } else {
+                let guard = if *op == BinOp::Or {
                     format!("(not {l})")
+                } else {
+                    l.clone()
                 };
                 let Val::Bool(r) = self.eval_under(r, st, guard)? else {
                     return err(line, "expected a boolean");
                 };
-                let smt_op = if *op == BinOp::And { "and" } else { "or" };
+                let smt_op = match op {
+                    BinOp::And => "and",
+                    BinOp::Or => "or",
+                    _ => "=>",
+                };
                 Val::Bool(format!("({smt_op} {l} {r})"))
             }
             ExprKind::Binary(op, l, r) => {
                 let lv = self.eval(l, st)?;
                 let rv = self.eval(r, st)?;
+                let both_int = matches!((&lv, &rv), (Val::Int(_), Val::Int(_)));
+                let (lv, rv) = match (lv, rv) {
+                    (Val::Int(a), Val::Int(b)) => (Val::Int(a), Val::Int(b)),
+                    (a @ (Val::Int(_) | Val::Num(_)), b @ (Val::Int(_) | Val::Num(_))) => {
+                        (Val::Num(real(&a)), Val::Num(real(&b)))
+                    }
+                    other => other,
+                };
                 match (op, lv, rv) {
+                    (BinOp::Div, Val::Int(a), Val::Int(b)) => {
+                        self.oblige(
+                            st,
+                            format!("(not (= {b} 0))"),
+                            "no division by zero".into(),
+                            line,
+                        );
+                        Val::Num(format!("(/ (to_real {a}) (to_real {b}))"))
+                    }
                     (BinOp::Eq | BinOp::Ne, Val::Num(a), Val::Num(b))
+                    | (BinOp::Eq | BinOp::Ne, Val::Int(a), Val::Int(b))
                     | (BinOp::Eq | BinOp::Ne, Val::Bool(a), Val::Bool(b)) => {
                         let eq = format!("(= {a} {b})");
                         Val::Bool(if *op == BinOp::Eq {
@@ -348,7 +492,7 @@ impl<'m> Gen<'m> {
                             format!("(not {eq})")
                         })
                     }
-                    (_, Val::Num(a), Val::Num(b)) => {
+                    (_, Val::Num(a), Val::Num(b)) | (_, Val::Int(a), Val::Int(b)) => {
                         let smt_op = match op {
                             BinOp::Add => "+",
                             BinOp::Sub => "-",
@@ -369,7 +513,9 @@ impl<'m> Gen<'m> {
                             _ => unreachable!(),
                         };
                         let t = format!("({smt_op} {a} {b})");
-                        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+                        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) && both_int {
+                            Val::Int(t)
+                        } else if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
                             Val::Num(t)
                         } else {
                             Val::Bool(t)
@@ -383,13 +529,85 @@ impl<'m> Gen<'m> {
                 let a = self.eval_under(a, st, c.clone())?;
                 let b = self.eval_under(b, st, format!("(not {c})"))?;
                 match (a, b) {
-                    (Val::Num(a), Val::Num(b)) => Val::Num(format!("(ite {c} {a} {b})")),
+                    (Val::Int(a), Val::Int(b)) => Val::Int(format!("(ite {c} {a} {b})")),
+                    (a @ (Val::Int(_) | Val::Num(_)), b @ (Val::Int(_) | Val::Num(_))) => {
+                        Val::Num(format!("(ite {c} {} {})", real(&a), real(&b)))
+                    }
                     (Val::Bool(a), Val::Bool(b)) => Val::Bool(format!("(ite {c} {a} {b})")),
                     _ => return err(line, "both branches of `?:` must be number or boolean"),
                 }
             }
             ExprKind::Call(name, args) => self.call(name, args, st, line)?,
+            ExprKind::Quant {
+                forall,
+                var,
+                lo,
+                hi,
+                body,
+            } => self.quantifier(*forall, var, lo, hi, body, st, line)?,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn quantifier(
+        &mut self,
+        forall: bool,
+        var: &str,
+        lo: &Expr,
+        hi: &Expr,
+        body: &Expr,
+        st: &mut State,
+        line: Line,
+    ) -> R<Val> {
+        if st.env.contains_key(var) {
+            return err(
+                line,
+                format!("`{var}` already names a variable; pick another name"),
+            );
+        }
+        let lo = self.eval_numeric(lo, st)?;
+        let hi = self.eval_numeric(hi, st)?;
+        self.fresh += 1;
+        let n = self.fresh;
+        let bound_of = |v: &Val, k: &str| match v {
+            Val::Int(t) => (t.clone(), k.to_string()),
+            other => (real(other), format!("(to_real {k})")),
+        };
+        let range = |k: &str| {
+            let (l, kl) = bound_of(&lo, k);
+            let (h, kh) = bound_of(&hi, k);
+            format!("(and (<= {l} {kl}) (< {kh} {h}))")
+        };
+
+        // Well-formedness of the body (array bounds etc.) for an arbitrary k
+        // in range: proving it for a fresh constant proves it for all k.
+        let sk = format!("q{n}_{var}");
+        self.decls.push(format!("(declare-const {sk} Int)"));
+        let mut probe = st.clone();
+        probe.env.insert(var.to_string(), Val::Int(sk.clone()));
+        probe.path.push(range(&sk));
+        let before = probe.path.len();
+        self.eval_bool(body, &mut probe)?;
+        if probe.path.len() != before {
+            return err(
+                line,
+                "function calls are not allowed inside forall/exists yet",
+            );
+        }
+
+        // The formula itself, over a bound variable.
+        let bound = format!("b{n}_{var}");
+        let mut inner = st.clone();
+        inner.env.insert(var.to_string(), Val::Int(bound.clone()));
+        let saved = std::mem::replace(&mut self.assume_mode, true);
+        let b = self.eval_bool(body, &mut inner);
+        self.assume_mode = saved;
+        let b = b?;
+        Ok(Val::Bool(if forall {
+            format!("(forall (({bound} Int)) (=> {} {b}))", range(&bound))
+        } else {
+            format!("(exists (({bound} Int)) (and {} {b}))", range(&bound))
+        }))
     }
 
     fn call(&mut self, name: &str, args: &[Expr], st: &mut State, line: Line) -> R<Val> {
@@ -430,6 +648,10 @@ impl<'m> Gen<'m> {
         self.fresh += 1;
         let r = format!("r{}_{name}", self.fresh);
         let result = match callee.ret {
+            Ty::Number if result_is_integer(&callee.ensures) => {
+                self.decls.push(format!("(declare-const {r} Int)"));
+                Val::Int(r)
+            }
             Ty::Number => {
                 self.decls.push(format!("(declare-const {r} Real)"));
                 Val::Num(r)
@@ -456,6 +678,77 @@ impl<'m> Gen<'m> {
         self.assume_mode = saved;
         Ok(result)
     }
+}
+
+/// A number as a Real term.
+fn real(v: &Val) -> String {
+    match v {
+        Val::Int(t) => format!("(to_real {t})"),
+        Val::Num(t) | Val::Bool(t) => t.clone(),
+        Val::Arr { arr, .. } => arr.clone(),
+    }
+}
+
+/// The top-level `&&`-conjuncts of `clauses`.
+fn conjuncts(clauses: &[Expr]) -> Vec<&Expr> {
+    fn go<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match &e.kind {
+            ExprKind::Binary(BinOp::And, a, b) => {
+                go(a, out);
+                go(b, out);
+            }
+            _ => out.push(e),
+        }
+    }
+    let mut out = Vec::new();
+    for c in clauses {
+        go(c, &mut out);
+    }
+    out
+}
+
+/// Do `clauses` state `Number.isInteger(name)` as a top-level conjunct?
+fn states_integer(clauses: &[Expr], name: &str) -> bool {
+    conjuncts(clauses).iter().any(|e| {
+        matches!(&e.kind, ExprKind::IsInteger(a) if matches!(&a.kind, ExprKind::Var(v) if v == name))
+    })
+}
+
+/// Does a callee's `@ensures` state `Number.isInteger(result)`?
+fn result_is_integer(ensures: &[Expr]) -> bool {
+    conjuncts(ensures)
+        .iter()
+        .any(|e| matches!(&e.kind, ExprKind::IsInteger(a) if matches!(a.kind, ExprKind::Result)))
+}
+
+/// Local variables a loop body may assign.
+fn assigned(stmts: &[Stmt]) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in stmts {
+        match s {
+            Stmt::Assign { name, .. } => {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+            Stmt::If { then, els, .. } => {
+                for n in assigned(then).into_iter().chain(assigned(els)) {
+                    if !out.contains(&n) {
+                        out.push(n);
+                    }
+                }
+            }
+            Stmt::While { body, .. } => {
+                for n in assigned(body) {
+                    if !out.contains(&n) {
+                        out.push(n);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// An f64 literal as an SMT-LIB Real constant.
@@ -493,8 +786,8 @@ mod tests {
             "/** @ensures result >= 0 */\nfunction abs(x: number): number { if (x < 0) { return -x; } return x; }\n",
         );
         assert_eq!(o.len(), 2);
-        assert!(o[0].script.contains("(assert (< p_x 0.0))"));
-        assert!(o[1].script.contains("(assert (not (< p_x 0.0)))"));
+        assert!(o[0].script.contains("(assert (< p_x (to_real 0)))"));
+        assert!(o[1].script.contains("(assert (not (< p_x (to_real 0))))"));
     }
 
     #[test]
@@ -533,6 +826,87 @@ mod tests {
             .iter()
             .find(|o| o.what.starts_with("postcondition"))
             .unwrap();
-        assert!(post.script.contains("(assert (> r1_g 1.0))"));
+        assert!(post.script.contains("(assert (> r1_g (to_real 1)))"));
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+
+    fn plan_of(src: &str) -> Vec<Obligation> {
+        let m = shakeits_syntax::parse_module(src);
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        plan(&m).remove(0).obligations.expect("not skipped")
+    }
+
+    #[test]
+    fn loop_obligations_entry_preserve_and_exit() {
+        let o = plan_of(
+            "@requires Number.isInteger(n) && n >= 0\n@ensures result === n\nfunction f(n: number): number {\n  let i = 0;\n  @invariant Number.isInteger(i) && 0 <= i && i <= n\n  while (i < n) { i = i + 1; }\n  return i;\n}\n",
+        );
+        let whats: Vec<&str> = o.iter().map(|o| o.what.as_str()).collect();
+        assert!(
+            whats.iter().any(|w| w.contains("holds on entry")),
+            "{whats:?}"
+        );
+        assert!(
+            whats.iter().any(|w| w.contains("is preserved")),
+            "{whats:?}"
+        );
+        assert!(
+            whats.iter().any(|w| w.starts_with("postcondition")),
+            "{whats:?}"
+        );
+        // `n` is stated integer, so it is an Int; the counter is havocked as Int.
+        assert!(o[0].script.contains("(declare-const p_n Int)"));
+        let post = o
+            .iter()
+            .find(|o| o.what.starts_with("postcondition"))
+            .unwrap();
+        assert!(post.script.contains("(declare-const v1_i Int)"));
+    }
+
+    #[test]
+    fn counter_without_integer_invariant_is_real() {
+        let o = plan_of(
+            "@verify\nfunction f(n: number): number {\n  let i = 0;\n  @invariant 0 <= i\n  while (i < n) { i = i + 1; }\n  return i;\n}\n",
+        );
+        assert!(
+            o.iter()
+                .any(|o| o.script.contains("(declare-const v1_i Real)"))
+        );
+    }
+
+    #[test]
+    fn quantifier_uses_bound_int_variable() {
+        let o = plan_of(
+            "@ensures forall(0, xs.length, k => xs[k] >= 0)\nfunction f(xs: number[]): boolean { return true; }\n",
+        );
+        let post = o
+            .iter()
+            .find(|o| o.what.starts_with("postcondition"))
+            .unwrap();
+        assert!(
+            post.script.contains("(forall ((b1_k Int))"),
+            "{}",
+            post.script
+        );
+        let wf = o.iter().find(|o| o.what.contains("bounds")).unwrap();
+        assert!(wf.script.contains("(declare-const q1_k Int)"));
+    }
+
+    #[test]
+    fn ensures_sees_entry_value_of_parameters() {
+        let o = plan_of(
+            "@ensures result === x + 1\nfunction f(x: number): number {\n  x = x + 1;\n  return x;\n}\n",
+        );
+        // result is the new x (p_x + 1); the clause's x is the entry p_x.
+        assert!(
+            o[0].script
+                .contains("(= (+ p_x (to_real 1)) (+ p_x (to_real 1)))"),
+            "{}",
+            o[0].script
+        );
     }
 }

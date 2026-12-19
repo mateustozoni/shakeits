@@ -22,6 +22,8 @@ pub mod ir;
 mod lower;
 pub mod prompts;
 
+use std::cell::RefCell;
+
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Declaration, Statement};
 use oxc_parser::Parser;
@@ -129,7 +131,13 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
             requires: contract.requires.iter().map(|(t, _)| t.clone()).collect(),
             ensures: contract.ensures.iter().map(|(t, _)| t.clone()).collect(),
         });
-        match lower::lower_function(func, &contract, &lines) {
+        let loops = lower::LoopCtx {
+            native: RefCell::new(&mut native),
+            comments: &ret.program.comments,
+            source,
+        };
+        let lowered = lower::lower_function(func, &contract, &lines, &loops);
+        match lowered {
             Ok(f) => module.functions.push(f),
             // Functions that did not opt in may use any TypeScript at all.
             Err(e) if contract.verify => module.errors.push(e),
@@ -141,11 +149,17 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
             .requires
             .iter()
             .chain(&c.ensures)
+            .chain(&c.invariants)
             .map(|(_, l)| *l)
             .min()
             .unwrap_or_else(|| lines.line(offset));
+        let message = if c.requires.is_empty() && c.ensures.is_empty() && c.context.is_none() {
+            "@invariant must be directly above a `while` or `for` loop"
+        } else {
+            "contract is not followed by a top-level function declaration"
+        };
         module.errors.push(LowerError {
-            message: "contract is not followed by a top-level function declaration".into(),
+            message: message.into(),
             line,
         });
     }
@@ -384,7 +398,8 @@ mod tests {
 
     #[test]
     fn unsupported_body_is_reported_not_fatal() {
-        let m = parse_module("/** @verify */\nfunction f(x: number): number { while (true) {} }\n");
+        let m =
+            parse_module("/** @verify */\nfunction f(x: number): number { do {} while (true); }\n");
         assert!(m.functions[0].body.is_err());
     }
 

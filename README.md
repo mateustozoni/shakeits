@@ -100,6 +100,40 @@ $ shakeits check examples/context.sts
 `shakeits build` keeps each context as a `/** @context ... */` comment in the
 `.ts` output, so editors show it on hover.
 
+## Loops and quantifiers
+
+A loop needs an `@invariant`: what is true every time the loop condition is
+tested. In `.sts` it goes on the lines right above the `while` or `for`; in
+`.ts` and `.js`, in `// @invariant ...` comments there. Contracts can say
+things about whole ranges with `forall(lo, hi, k => ...)` and
+`exists(lo, hi, k => ...)` (integers `lo <= k < hi`) and `implies(a, b)`:
+
+```ts
+@requires xs.length > 0
+@ensures forall(0, xs.length, k => xs[k] <= result)
+@ensures exists(0, xs.length, k => xs[k] === result)
+export function max(xs: readonly number[]): number {
+  let m = xs[0];
+  @invariant Number.isInteger(i) && 1 <= i && i <= xs.length
+  @invariant forall(0, i, k => xs[k] <= m)
+  @invariant exists(0, i, k => xs[k] === m)
+  for (let i = 1; i < xs.length; i++) {
+    if (xs[i] > m) {
+      m = xs[i];
+    }
+  }
+  return m;
+}
+```
+
+ShakeITS checks that each invariant holds when the loop is reached and that
+one more iteration keeps it true; after the loop it knows only the invariants
+and that the condition is false. Say `Number.isInteger(i)` for counters: it
+lets the solver reason about them as integers, which is much faster.
+
+In `@ensures`, a parameter always means the value the caller passed, even if
+the body reassigns it.
+
 ## What gets checked
 
 For every function with a contract (or tagged `@verify`), ShakeITS proves:
@@ -182,7 +216,8 @@ v0 is a working skeleton, not a sound verifier for real code yet:
   wrong. IEEE 754 modelling is on the roadmap.
 - Only `number`, `boolean`, `number[]` / `readonly number[]` and `void`. No
   strings, objects, classes, generics or unions yet.
-- No loops yet (they need `@invariant`), no mutation of arrays, no `old(x)`.
+- Loops: `while` and `for (init; cond; update)` only, no `break`/`continue`,
+  no termination proof. No mutation of arrays yet.
 - The `.sts` contract lines are found by a line-based pre-pass, not by a real
   parser.
 - Types are not checked by ShakeITS itself: run `tsc` (or `tsc-rs`) too.
@@ -193,7 +228,6 @@ v0 is a working skeleton, not a sound verifier for real code yet:
 1. Move the front end to a fork of [tsc-rs](https://github.com/pingdotgg/ts-rust)
    so contracts are real syntax, type-checked like any expression, with an LSP.
 2. Strict mode that rejects `any`, casts and other holes in TypeScript's types.
-3. Loops with `@invariant`, `old(x)`, quantifiers (`forall`) in contracts.
 4. Strings, objects and immutable records; IEEE 754 numbers.
 5. Lean 4 back end for obligations Z3 can't do, with proofs written by agents.
 6. Agent Skills and an MCP server so Claude can write and fix proofs, and

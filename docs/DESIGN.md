@@ -81,6 +81,22 @@ lets recursion through, at the price of proving partial correctness only.
   is left to an LLM through `shakeits context --prompt`; ShakeITS itself
   calls no model.
 
+- **A12. Integers get their own sort.** A `number` that is known to be an
+  integer (integer literals, `.length`, parameters whose `@requires` says
+  `Number.isInteger(p)`, loop variables whose `@invariant` says it, callee
+  results whose `@ensures` says it) is an SMT `Int`; other numbers are
+  `Real`. Z3 times out on trivial facts like "`i < n` implies `i + 1 <= n`"
+  when integers are encoded as reals with `is_int`, but proves them
+  instantly over `Int`. The integer facts are only ever taken from
+  clauses that are themselves proved, so this does not weaken anything.
+- **A13. Loops are checked with their invariants only.** At the loop: the
+  invariants hold on entry; for an arbitrary iteration (every variable the
+  body assigns is forgotten, the invariants and condition are assumed) the
+  body re-establishes them; after the loop only the invariants and the
+  negated condition are known. No termination proof (partial correctness).
+- **A14. `@ensures` sees parameters as the caller passed them.** Reassigning
+  a parameter inside the body does not change what `@ensures` means.
+
 ## Open questions
 
 - Lean 4, Z3, or both in layers (Z3 first, Lean for what Z3 can't do)?
