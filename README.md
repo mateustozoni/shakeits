@@ -148,31 +148,74 @@ For every function with a contract (or tagged `@verify`), ShakeITS proves:
   never inlined, so each function is proved once, on its own;
 - every path returns a value.
 
-## Install and run
+## Install
 
-You need a Rust toolchain and the [Z3](https://github.com/Z3Prover/z3) solver
-on your `PATH` (`apt install z3`, `brew install z3` or `pip install z3-solver`).
+Pick one. Each puts `shakeits`, `shakeits-mcp` and (for the first two) a
+bundled [Z3](https://github.com/Z3Prover/z3) in place, so there is nothing else
+to set up.
 
 ```console
-$ cargo install --path crates/shakeits_cli
-$ shakeits check examples/safe_index.sts examples/safe_index.js
-$ shakeits build examples/safe_index.sts -o safe_index.ts   # plain TypeScript
+$ curl -fsSL https://raw.githubusercontent.com/mateustozoni/shakeits/main/install.sh | sh   # Linux, macOS
+$ irm https://raw.githubusercontent.com/mateustozoni/shakeits/main/install.ps1 | iex         # Windows (PowerShell)
+$ npm i -g shakeits                                                                         # or: npx shakeits check file.sts
+$ cargo install --git https://github.com/mateustozoni/shakeits shakeits_cli shakeits_mcp    # from source; needs z3 on PATH
+```
+
+The script installs into `~/.shakeits/bin` and tells you if that needs to be
+on your `PATH`. Set `SHAKEITS_VERSION=v0.1.0` to pick a version.
+
+Then:
+
+```console
+$ shakeits doctor            # version, z3 and config; says what is missing
+$ shakeits init my-project   # shakeits.toml, hello.sts, AGENTS.md, CLAUDE.md
+$ cd my-project && shakeits check hello.sts
+$ shakeits update            # later: replace the binary with the latest release
+$ shakeits update --version v0.1.0
 ```
 
 `shakeits build` blanks the contract lines out instead of deleting them, so line
 numbers in the `.ts` output match the `.sts` source and no source map is needed.
 
 Options for `check`: `--z3 <path>` (or `SHAKEITS_Z3`), `--timeout <seconds>`,
-and `--emit-smt <dir>` to keep each proof obligation as an SMT-LIB file.
+`--json` (machine-readable output for tools and agents) and `--emit-smt <dir>`
+to keep each proof obligation as an SMT-LIB file. They can also be set in
+`shakeits.toml` (found from the current directory upward):
+
+```toml
+[z3]
+path = "z3"        # default: $SHAKEITS_Z3, a z3 next to shakeits, then PATH
+timeout = 10
+
+[check]
+require_context = false
+```
+
+### Agent skill
+
+For Claude Code and other agents that read [Agent Skills](https://agentskills.io),
+install the skill in your project:
+
+```console
+$ shakeits init --skill        # writes .claude/skills/shakeits/
+```
+
+or copy it by hand: `cp -r skills/shakeits <your project>/.claude/skills/`
+(use `~/.claude/skills/` for all projects). It teaches the write-check-fix
+loop, how to read counterexamples and how to keep `@context` current. Re-run
+`shakeits init --skill` after `shakeits update` to refresh it. `AGENTS.md` in
+this repo and the one `shakeits init` creates point agents to it.
 
 ## Use with Claude Code / MCP clients
 
 `shakeits-mcp` is a Model Context Protocol server (stdio) that lets an agent
 check, build and maintain `@context` without shelling out:
 
+The install methods above already include it:
+
 ```console
-$ cargo install --path crates/shakeits_mcp
 $ claude mcp add shakeits -- shakeits-mcp
+$ claude mcp add shakeits -- npx -y -p shakeits shakeits-mcp   # npm, without a global install
 ```
 
 Other MCP clients take the same command in their JSON config:
@@ -189,8 +232,8 @@ Tools (each takes `path`, or `source` plus `lang` of `sts`, `ts` or `js`):
 `shakeits_check` (verdict, line, description and counterexample per
 obligation, plus `@context` staleness; optional `z3` and `timeout`),
 `shakeits_build`, `shakeits_context_status`, `shakeits_context_prompt`, and
-`shakeits_stamp` (`path` only; rewrites the file). Z3 must be on `PATH` (or
-set `SHAKEITS_Z3`).
+`shakeits_stamp` (`path` only; rewrites the file). It finds the bundled Z3, or
+one on `PATH` (or set `SHAKEITS_Z3`).
 
 ## How it works
 
@@ -232,7 +275,7 @@ v0 is a working skeleton, not a sound verifier for real code yet:
 5. Lean 4 back end for obligations Z3 can't do, with proofs written by agents.
 6. Agent Skills and an MCP server so Claude can write and fix proofs, and
    fill in stale `@context` blocks during `shakeits build`.
-7. `npm` package with prebuilt binaries.
+7. ~~`npm` package with prebuilt binaries.~~ Done: see [Install](#install).
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the reasoning and the open questions.
 

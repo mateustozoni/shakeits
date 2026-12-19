@@ -50,15 +50,44 @@ $ shakeits context --stamp arquivo.sts    # depois de revisar, grava o carimbo n
 $ shakeits check --require-context ...    # no CI: contexto faltando ou velho quebra o build
 ```
 
-## Como rodar
+## Instalação
 
-Precisa de Rust e do [Z3](https://github.com/Z3Prover/z3) no `PATH`.
+Escolha uma. Todas já trazem o `shakeits`, o `shakeits-mcp` e (as duas
+primeiras) o [Z3](https://github.com/Z3Prover/z3), sem mais nada para instalar.
 
 ```console
-$ cargo install --path crates/shakeits_cli
-$ shakeits check examples/*.sts examples/*.js
-$ shakeits build examples/safe_index.sts -o safe_index.ts
+$ curl -fsSL https://raw.githubusercontent.com/mateustozoni/shakeits/main/install.sh | sh   # Linux, macOS
+$ irm https://raw.githubusercontent.com/mateustozoni/shakeits/main/install.ps1 | iex         # Windows (PowerShell)
+$ npm i -g shakeits
+$ cargo install --git https://github.com/mateustozoni/shakeits shakeits_cli shakeits_mcp    # do código; precisa do z3 no PATH
 ```
+
+O script instala em `~/.shakeits/bin` e avisa se precisar pôr isso no `PATH`.
+Use `SHAKEITS_VERSION=v0.1.0` para escolher a versão.
+
+Depois:
+
+```console
+$ shakeits doctor            # versão, z3 e configuração; diz o que falta
+$ shakeits init meu-projeto  # shakeits.toml, hello.sts, AGENTS.md, CLAUDE.md
+$ cd meu-projeto && shakeits check hello.sts
+$ shakeits update            # depois: troca o binário pela última versão
+$ shakeits check --json hello.sts   # saída para ferramentas e agentes
+```
+
+Configurações opcionais ficam em `shakeits.toml` (procurado a partir da pasta
+atual para cima).
+
+### Skill para agentes e servidor MCP
+
+```console
+$ shakeits init --skill      # grava .claude/skills/shakeits/ (ou: cp -r skills/shakeits .claude/skills/)
+$ claude mcp add shakeits -- shakeits-mcp
+```
+
+A skill ensina o ciclo escrever, checar e corrigir, a ler contraexemplos e a
+manter o `@context` em dia. O servidor MCP expõe `check`, `build` e `@context`
+como ferramentas.
 
 ## Licença
 
