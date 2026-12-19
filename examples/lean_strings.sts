@@ -1,0 +1,21 @@
+// Export with --lean-all --emit-lean. These small goals cover the code-unit
+// representation, a lone surrogate, concatenation and the first-match search.
+@ensures result === 2
+export function emojiWidth(): number {
+  return "😀".length;
+}
+
+@ensures result === "\uD83D"
+export function leadingUnit(): string {
+  return "😀".charAt(0);
+}
+
+@ensures result === s + "!"
+export function exclaim(s: string): string {
+  return s + "!";
+}
+
+@ensures result === 2
+export function firstMatch(): number {
+  return "😀a😀a".indexOf("a");
+}

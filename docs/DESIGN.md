@@ -188,10 +188,23 @@ lets recursion through, at the price of proving partial correctness only.
   on untouched exported placeholders and stages the replacement only after
   the same checks pass. It skips hand-written proofs and refuses exports marked
   refuted. The normal check still consults Lean only for Z3's unknowns.
-  Obligations that mention strings (A16) are not translated: SMT
-  strings are UTF-16 code units and Lean's `String` is Unicode scalar values,
-  so `length` and indices differ for non-BMP text; `--emit-lean` warns and
-  skips them.
+  String terms (A16) become `List ℕ`. Every element stands for one UTF-16
+  code unit, including a lone surrogate. The SMT range assertion becomes
+  `∀ c ∈ s, 0 ≤ c ∧ c ≤ 65535`. The exporter preserves the actual bounds,
+  so the same translation handles the ASCII test. It rejects quantified
+  string binders because an unrestricted list can contain larger numbers.
+  String literals are decoded directly into code units. A scalar outside
+  the BMP in an SMT escape is rejected because expanding it would change
+  the length of that SMT literal.
+  Equality, concatenation, length, indexing, substrings, prefix and suffix
+  tests, containment and first-match search are expressed directly in
+  the regenerated statement. This keeps the semantics covered by the
+  proof checker even when users edit their proof files. `str.substr`
+  returns the empty list on a negative start and otherwise takes the
+  requested count after dropping the start. Negative counts become zero.
+  `str.at` takes one unit. `str.indexof` scans indices from the requested
+  start through the length inclusive so an empty needle can match the
+  final boundary. Negative starts and missing matches return `-1`.
 
 - **A20. Opt-in IEEE 754 mode (`--float`, `[check] float`, MCP `float`).** It
   is one switch per run, not a per-function tag, so a file is never half in one
@@ -377,8 +390,11 @@ lets recursion through, at the price of proving partial correctness only.
   - `split` is rejected: its result array has no quantifier-free, bounded
     encoding that stays sound; use `indexOf`/`slice`. Regular expressions,
     `localeCompare`, `normalize` and non-ASCII case mapping are not modelled.
-  - The lean export does not translate strings (A19) and still refuses these
-    obligations with an error instead of a bad theorem.
+  - Lean export supports the list operations in A19, including obligations
+    where `repeat` has been unrolled to concatenation. Unsupported operators
+    in a hypothesis or goal prevent export of the whole obligation. These
+    include replacements, integer-to-string conversion, string ordering,
+    and regexes other than a repeated code-unit range.
 
 - **A29. Class methods are functions over an immutable `this` object.**
   A method of a `class` declaration (also `export class`) is verified like a
