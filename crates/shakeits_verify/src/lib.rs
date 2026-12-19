@@ -12,6 +12,7 @@
 //! `@ensures` about a fresh result value. The callee's body is never inlined.
 
 mod lean;
+mod leancheck;
 mod smt;
 
 use std::collections::HashMap;
@@ -20,6 +21,9 @@ use shakeits_syntax::ir::*;
 
 pub use lean::{
     Sexp, ident, parse_sexps, project_files, theorem_name, to_lean, write_project, write_theorem,
+};
+pub use leancheck::{
+    ProofChecker, ProofStatus, check_proof_text, forbidden_tokens, lake_available, statement_of,
 };
 pub use smt::{Verdict, check};
 

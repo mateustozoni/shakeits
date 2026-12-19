@@ -374,8 +374,37 @@ files whose statement did not change, so finished proofs survive.
 The MCP tool `shakeits_check` takes `lean: true` (and `lean_all: true`) and
 returns the theorems in `structuredContent.lean`.
 
-ShakeITS does not check Lean proofs back yet: the translation is trusted, and a
-clean `lake build` with no `sorry` is your evidence, not ShakeITS's output.
+### Checking the proofs back
+
+```sh
+shakeits lean check lean/ src/mathy.sts          # report per obligation
+shakeits lean check --require-lean --json lean/ src/mathy.sts
+shakeits check --lean-proofs lean/ src/mathy.sts # Lean-proved obligations count as proved
+```
+
+Pass the same source files you exported from. For each obligation `lean check`:
+
+1. regenerates the theorem and requires `Obligations/<name>.lean` to state
+   exactly that (the text from `theorem NAME` to `:=`, comments and whitespace
+   ignored), so a proof of a different statement is rejected;
+2. rejects `sorry`, `admit`, `axiom`, `unsafe`, `native_decide`,
+   `implemented_by` and similar (a textual scan of the file minus comments:
+   a guard against mistakes, not against an adversary);
+3. if `lake` is on `PATH`, runs `lake env lean` on the file inside `lean/` and
+   `#print axioms`: only `propext`, `Classical.choice` and `Quot.sound` are
+   allowed. Without `lake` the textual checks still run, nothing counts as
+   proved, and `--require-lean` turns that into a non-zero exit.
+
+Each obligation is reported as proved in Lean, still `sorry`, statement
+mismatch, forbidden, Lean error, or no proof file. The exit code is 1 on a
+mismatch, forbidden construct or Lean error. With `--lean-proofs`, an obligation
+Z3 left `unknown` becomes proved when its Lean proof passes (JSON:
+`"proved_by": "lean"`); refuted obligations are never overridden. The MCP tool
+`shakeits_lean_check` (`path` or `source`, `dir`) does the same. Obligations that
+mention strings are not exported (SMT strings are UTF-16 code units, Lean's
+`String` is Unicode scalars, so the semantics differ).
+
+The SMT-to-Lean translation itself is still trusted (DESIGN.md, A19).
 
 ## How it works
 

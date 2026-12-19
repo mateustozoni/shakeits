@@ -52,7 +52,8 @@ theorem max_8
    `nlinarith [sq_nonneg (x - y), ...]` (reals), `positivity`, `field_simp`
    then `ring` (division), `simp` / `norm_num`, `exact?` to search.
 3. `if` in a statement: `split_ifs`. Floors: `Int.floor_le`, `Int.lt_floor_add_one`.
-4. Check often: `lake env lean Obligations/<name>.lean`.
+4. Check often: `lake env lean Obligations/<name>.lean`, or let ShakeITS do it
+   (below).
 
 ## Rules
 
@@ -67,8 +68,25 @@ theorem max_8
 - Done means: `lake build` succeeds with no `declaration uses 'sorry'` warning
   and `grep -rn sorry Obligations/` is empty.
 
+## Checking back with ShakeITS
+
+```sh
+shakeits lean check lean/ path/to/file.sts     # per obligation, same files as the export
+shakeits check --lean-proofs lean/ path/to/file.sts
+```
+
+`lean check` regenerates each statement and requires your file to state exactly
+it, rejects `sorry`/`admit`/`axiom`/`unsafe`/`native_decide`/`implemented_by`,
+and runs Lean (needs `lake` on PATH; `--require-lean` fails without it) allowing
+only the axioms `propext`, `Classical.choice`, `Quot.sound`. Statuses: proved,
+sorry, statement-mismatch, forbidden, lean-error, missing. A mismatch means you
+changed the statement: restore it. `check --lean-proofs` counts a passing proof
+as proved (`"proved_by": "lean"` in JSON). Through MCP: `shakeits_lean_check`
+with `path` or `source` and `dir`.
+
 ## What ShakeITS does and does not guarantee
 
-ShakeITS does not run Lean or check the proofs; the SMT-to-Lean translation is
-trusted (DESIGN.md, A19). Say in your report which theorems you proved, and
-that the evidence is `lake build`.
+The Lean proof is checked back against the regenerated statement, but the
+SMT-to-Lean translation is trusted (DESIGN.md, A19). Obligations with strings
+are not exported. Say in your report which theorems `shakeits lean check`
+marks proved.

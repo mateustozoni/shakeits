@@ -4,6 +4,7 @@ mod config;
 mod doctor;
 mod init;
 mod jsonout;
+mod leancmd;
 mod update;
 
 use std::path::PathBuf;
@@ -13,7 +14,7 @@ use shakeits_syntax::ir::ContextStatus;
 use shakeits_syntax::prompts::context_prompt;
 use shakeits_syntax::strict::strict_findings;
 use shakeits_syntax::{Lang, build, parse_module_as, stamp_contexts};
-use shakeits_verify::{Verdict, check, plan_with};
+use shakeits_verify::{ProofStatus, Verdict, check, plan_with};
 
 const USAGE: &str = "\
 shakeits: prove TypeScript/JavaScript functions meet their contracts (research preview)
@@ -25,6 +26,9 @@ USAGE:
                                         fresh, or stale (code changed since it was written)
     shakeits build <FILE.sts> [-o OUT]  turn a .sts file into plain .ts (contract lines
                                         blanked out, line numbers kept); stdout without -o
+    shakeits lean check [--require-lean] [--json] <DIR> <FILE>...
+                                        check finished Lean proofs of exported obligations
+                                        (see README, \"Hard obligations: Lean 4\")
     shakeits init [--skill] [DIR]       start a project: shakeits.toml, hello.sts, AGENTS.md
                                         (--skill also installs the agent skill in .claude/skills)
     shakeits doctor                     show version, z3 and config, and what is missing
@@ -37,6 +41,8 @@ OPTIONS (check):
     --emit-lean <DIR>    write each obligation Z3 did not prove (refuted ones too, marked)
                          as a Lean 4 theorem with `sorry` into a Lake project in DIR
     --lean-all           with --emit-lean, export proved obligations as well
+    --lean-proofs <DIR>  obligations Z3 could not decide count as proved when DIR holds a
+                         Lean proof Lean accepts for exactly that statement (needs `lake`)
     --json               print one JSON document instead of text (for tools and agents)
     --require-context    fail when a verified function's @context is missing or stale
     --strict             also fail on TypeScript holes: any, `as` casts, non-null `!`,
@@ -59,6 +65,7 @@ fn main() -> ExitCode {
         Some("check") => run_check(&args[1..]),
         Some("build") => run_build(&args[1..]),
         Some("context") => run_context(&args[1..]),
+        Some("lean") => leancmd::run(&args[1..]),
         Some("init") => init::run(&args[1..]),
         Some("doctor") => doctor::run(&args[1..]),
         Some("update") => update::run(&args[1..]),
@@ -180,6 +187,7 @@ fn run_check(args: &[String]) -> ExitCode {
     let mut emit_smt: Option<PathBuf> = None;
     let mut emit_lean: Option<PathBuf> = None;
     let mut lean_all = false;
+    let mut lean_proofs: Option<PathBuf> = None;
     let mut lean_names = std::collections::HashSet::new();
     let mut require_context = cfg.require_context.unwrap_or(false);
     let mut strict = cfg.strict.unwrap_or(false);
@@ -194,6 +202,7 @@ fn run_check(args: &[String]) -> ExitCode {
             "--emit-smt" => emit_smt = it.next().map(PathBuf::from),
             "--emit-lean" => emit_lean = it.next().map(PathBuf::from),
             "--lean-all" => lean_all = true,
+            "--lean-proofs" => lean_proofs = it.next().map(PathBuf::from),
             "--require-context" => require_context = true,
             "--strict" => strict = true,
             "--float" => float = true,
@@ -211,6 +220,14 @@ fn run_check(args: &[String]) -> ExitCode {
         ($($t:tt)*) => { if !json { println!($($t)*); } };
     }
 
+    let mut proof_checker = lean_proofs
+        .as_deref()
+        .map(shakeits_verify::ProofChecker::new);
+    if let Some(c) = &proof_checker
+        && !c.lean_available()
+    {
+        eprintln!("warning: --lean-proofs: `lake` not found on PATH; Lean proofs are not checked");
+    }
     let (mut proved, mut failed, mut unknown, mut skipped) = (0, 0, 0, 0);
     let mut stale_elsewhere = 0;
     let mut json_files = Vec::new();
@@ -282,14 +299,38 @@ fn run_check(args: &[String]) -> ExitCode {
                     let _ =
                         std::fs::write(dir.join(format!("{}_{}.smt2", f.name, n + 1)), &ob.script);
                 }
-                let verdict = check(ob, &z3, timeout);
+                let mut verdict = check(ob, &z3, timeout);
+                let mut by_lean = false;
+                if let (Some(c), Verdict::Unknown(why)) = (&mut proof_checker, &verdict) {
+                    let status = c.check(&f.name, n, ob);
+                    if status == ProofStatus::Proved {
+                        by_lean = true;
+                        verdict = Verdict::Proved;
+                    } else if !matches!(status, ProofStatus::Missing | ProofStatus::Sorry) {
+                        verdict = Verdict::Unknown(format!(
+                            "{why}; Lean proof rejected: {}",
+                            status.describe()
+                        ));
+                    }
+                }
+                if by_lean {
+                    jfn.by_lean.push(n);
+                }
                 jfn.obligations
                     .push((ob.line as u64, ob.what.clone(), verdict.clone()));
                 if let Some(dir) = &emit_lean {
                     export_lean(dir, &mut lean_names, &f.name, n, ob, &verdict, lean_all);
                 }
                 match verdict {
-                    Verdict::Proved => proved += 1,
+                    Verdict::Proved => {
+                        proved += 1;
+                        if by_lean {
+                            lines.push(format!(
+                                "      ✓ {file}:{}: {} — proved in Lean",
+                                ob.line, ob.what
+                            ));
+                        }
+                    }
                     Verdict::Refuted(model) => {
                         ok = false;
                         failed += 1;
