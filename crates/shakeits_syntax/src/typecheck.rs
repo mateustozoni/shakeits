@@ -1,155 +1,343 @@
-//! Type-checking contracts as TypeScript expressions.
-//!
-//! [`synthesize`] appends one throwaway function per `@requires` / `@ensures`
-//! clause to the file, whose parameters are the contracted function's
-//! parameters (and, for `@ensures`, a `result` of its return type):
-//!
-//! ```text
-//! function __shakeits_requires_0_0(xs: number[]) { void (
-//! xs.lenght > 0
-//! ); }
-//! ```
-//!
-//! Any TypeScript checker can then check the whole file (tsc, tsgo, tsc-rs,
-//! see `docs/tsc-rs.md`). [`map_diagnostics`] keeps only the errors that land
-//! inside the appended code and maps them back to the clause. Errors in the
-//! user's own code are left to their own `tsc`.
+//! Check contracts with an ordinary TypeScript checker. In a temporary copy,
+//! inject uncalled, boolean-returning arrows where the parameters, generics,
+//! this and loop variables already have their real types. Nothing is emitted
+//! or executed. Only errors inside a clause are diagnostics for the user.
 
 use crate::Lang;
-use crate::sites::contract_sites;
+use crate::sites::{ContractSite, InvariantSite, Position, contract_sites};
+use std::ops::Range;
 
-/// A type error inside a contract clause.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContractDiagnostic {
-    /// 1-based line in the original file.
+    /// 1-based line and UTF-16 column in the original file.
     pub line: u32,
-    /// `requires` or `ensures`.
+    pub column: u32,
     pub clause_kind: &'static str,
     pub clause: String,
     pub function: String,
-    /// TypeScript error code, e.g. 2551.
     pub code: u32,
     pub message: String,
 }
 
 #[derive(Clone, Debug)]
 struct Region {
-    /// 1-based lines of the clause expression in the synthetic file.
-    first_line: u32,
-    last_line: u32,
+    lines: Range<u32>,
     orig_line: u32,
+    /// Padding before each clause line (indentation, JSDoc stars, tag).
+    offsets: Vec<u32>,
     kind: &'static str,
     clause: String,
     function: String,
 }
 
-/// The TypeScript file to type-check, and where each clause sits in it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Synthetic {
     pub source: String,
     regions: Vec<Region>,
+    generated: Vec<Range<u32>>,
+    line: u32,
 }
 
 impl Synthetic {
     pub fn is_empty(&self) -> bool {
         self.regions.is_empty()
     }
-}
 
-/// The contract-only functions as ambient
-/// declarations, so that clauses using them type-check.
-const PRELUDE: &str =
-    "declare function forall(lo: number, hi: number, p: (k: number) => boolean): boolean;
-declare function exists(lo: number, hi: number, p: (k: number) => boolean): boolean;
-declare function implies(a: boolean, b: boolean): boolean;
-declare function isAscii(s: string): boolean;
-";
-
-pub fn synthesize(source: &str, lang: Lang) -> Synthetic {
-    let sites = contract_sites(source, lang);
-    let mut out = sites.ts_source;
-    if !out.ends_with('\n') {
-        out.push('\n');
+    fn push(&mut self, text: &str) {
+        self.line += text.matches('\n').count() as u32;
+        self.source.push_str(text);
     }
-    out.push_str(PRELUDE);
-    let mut line = out.matches('\n').count() as u32 + 1;
-    let mut regions = Vec::new();
-    for (n, s) in sites.sites.iter().enumerate() {
-        let ret = s
-            .ret
-            .clone()
-            .unwrap_or_else(|| format!("ReturnType<typeof {}>", s.name));
-        let clauses = s
-            .requires
-            .iter()
-            .map(|c| ("requires", c))
-            .chain(s.ensures.iter().map(|c| ("ensures", c)));
-        for (k, (kind, (text, orig_line))) in clauses.enumerate() {
-            let result = if kind == "ensures" {
-                format!(" const result = undefined as unknown as ({ret}); void result;")
-            } else {
-                String::new()
+
+    fn predicate(
+        &mut self,
+        original: &[&str],
+        js: bool,
+        name: &str,
+        kind: &'static str,
+        (text, line): &(String, u32),
+        result: Option<&str>,
+    ) {
+        let prefix = match (kind, js, result) {
+            ("requires", _, _) => "__shakeits_requires((\n".to_owned(),
+            (_, false, None) => "void ((): boolean => (\n".to_owned(),
+            (_, false, Some(ty)) => format!("void ((result: {ty}): boolean => (\n"),
+            (_, true, None) => "void (/** @returns {boolean} */ () => (\n".to_owned(),
+            (_, true, Some(ty)) => {
+                format!("void (/** @param {{{ty}}} result @returns {{boolean}} */ (result) => (\n")
+            }
+        };
+        self.push(&prefix);
+        let first = self.line;
+        let rows = original
+            .get(line.saturating_sub(1) as usize..)
+            .unwrap_or_default();
+        let source_text = clause_text(text, rows);
+        let offsets = source_text
+            .split('\n')
+            .enumerate()
+            .map(|(i, row)| {
+                let raw = rows.get(i).copied().unwrap_or("");
+                let start = raw.rfind(row.trim_end_matches('\r')).unwrap_or(0);
+                raw[..start].encode_utf16().count() as u32
+            })
+            .collect();
+        self.push(&source_text);
+        self.regions.push(Region {
+            lines: first..self.line + 1,
+            orig_line: *line,
+            offsets,
+            kind,
+            clause: text.clone(),
+            function: name.to_owned(),
+        });
+        // Always end a line comment in the last row of the clause.
+        self.push("\n))");
+    }
+
+    /// A positive control. A successful no-op command, a file suppressed by
+    /// @ts-nocheck or a checker skipping semantic analysis cannot certify a file.
+    pub fn checker_input(&self) -> String {
+        format!("{}(0).__shakeits_typecheck_probe;\n", self.source)
+    }
+
+    /// Validate the complete plain-text checker response, including the
+    /// deliberate TS2339 at the very end of the temporary file.
+    pub fn checked_diagnostics(
+        &self,
+        filename: &str,
+        output: &str,
+    ) -> Result<Vec<ContractDiagnostic>, String> {
+        let mut probe = false;
+        let mut diagnostics = Vec::new();
+        for row in output.lines() {
+            let Some(d) = parse_line(row.trim_start()) else {
+                if row.trim().is_empty()
+                    || (row.starts_with(char::is_whitespace)
+                        && !row.trim_start().starts_with("error TS"))
+                {
+                    continue; // Indented continuation of a diagnostic.
+                }
+                return Err(row.to_owned());
             };
-            out.push_str(&format!(
-                "function __shakeits_{kind}_{n}_{k}{}({}) {{{result} void (\n",
-                s.type_params, s.params
-            ));
-            let first_line = line + 1;
-            out.push_str(text);
-            out.push('\n');
-            let last_line = first_line + text.matches('\n').count() as u32;
-            out.push_str("); }\n");
-            line = last_line + 2;
-            regions.push(Region {
-                first_line,
-                last_line,
-                orig_line: *orig_line,
-                kind,
-                clause: text.clone(),
-                function: s.name.clone(),
-            });
+            if d.path.rsplit(['/', '\\']).next() != Some(filename) {
+                return Err(row.to_owned());
+            }
+            if d.line == self.line
+                && d.code == 2339
+                && d.message.contains("__shakeits_typecheck_probe")
+            {
+                probe = true;
+            } else if let Some(mapped) = self.map(&d) {
+                diagnostics.push(mapped);
+            } else if self.generated.iter().any(|r| r.contains(&d.line)) || d.line >= self.line {
+                return Err(format!("error in generated contract checks: {row}"));
+            }
+            // Other errors are in the original program. Leave them to tsc.
         }
+        if !probe {
+            return Err(
+                "no type-check probe diagnostic (check the checker and @ts-nocheck)".into(),
+            );
+        }
+        Ok(diagnostics)
     }
-    Synthetic {
-        source: out,
-        regions,
-    }
-}
 
-/// `file(12,5): error TS2551: message` -> (line, code, message)
-fn parse_line(l: &str) -> Option<(u32, u32, String)> {
-    let rest = l.split_once('(')?.1;
-    let (pos, rest) = rest.split_once("): error TS")?;
-    let line = pos.split(',').next()?.parse().ok()?;
-    let (code, msg) = rest.split_once(": ")?;
-    Some((line, code.parse().ok()?, msg.to_string()))
-}
-
-/// Keep the plain-text `tsc` diagnostics (`file(line,col): error TSnnnn: ...`)
-/// that fall inside a contract clause.
-pub fn map_diagnostics(synthetic: &Synthetic, tsc_output: &str) -> Vec<ContractDiagnostic> {
-    let mut diags = Vec::new();
-    for l in tsc_output.lines() {
-        let Some((line, code, message)) = parse_line(l) else {
-            continue;
-        };
-        let Some(r) = synthetic
-            .regions
-            .iter()
-            .find(|r| (r.first_line..=r.last_line).contains(&line))
-        else {
-            continue;
-        };
-        diags.push(ContractDiagnostic {
-            line: r.orig_line + (line - r.first_line),
+    fn map(&self, d: &Diagnostic<'_>) -> Option<ContractDiagnostic> {
+        let r = self.regions.iter().find(|r| r.lines.contains(&d.line))?;
+        let i = d.line - r.lines.start;
+        Some(ContractDiagnostic {
+            line: r.orig_line + i,
+            column: r.offsets[i as usize].saturating_add(d.column),
             clause_kind: r.kind,
             clause: r.clause.clone(),
             function: r.function.clone(),
-            code,
-            message,
-        });
+            code: d.code,
+            message: d.message.to_owned(),
+        })
     }
-    diags
+}
+
+// Some tag parsers join continuation lines with spaces. Reconstruct the
+// boundaries only if every source fragment matches the parsed text exactly.
+fn clause_text<'a>(text: &'a str, rows: &[&str]) -> std::borrow::Cow<'a, str> {
+    if text.contains('\n') || rows.first().is_none_or(|row| row.contains(text)) {
+        return text.into();
+    }
+    let mut rest = text.trim_start();
+    let mut parts = Vec::new();
+    for (i, raw) in rows.iter().enumerate() {
+        let row = raw.trim().trim_end_matches("*/").trim_end();
+        let fragment = if i == 0 {
+            row.split_once('@')
+                .and_then(|(_, tag)| tag.split_once(char::is_whitespace))
+                .map_or("", |(_, expr)| expr.trim())
+        } else if rest.starts_with(row) {
+            row
+        } else {
+            row.trim_start_matches('*').trim_start()
+        };
+        let Some(tail) = rest.strip_prefix(fragment) else {
+            break;
+        };
+        parts.push(fragment);
+        rest = tail.trim_start();
+        if rest.is_empty() {
+            return parts.join("\n").into();
+        }
+    }
+    text.into()
+}
+
+const TYPESCRIPT: &str = "declare function __shakeits_requires(p: boolean): asserts p;
+declare function isAscii(s: string): boolean;
+declare function forall(lo: number, hi: number, p: (k: number) => boolean): boolean;
+declare function exists(lo: number, hi: number, p: (k: number) => boolean): boolean;
+declare function implies(a: boolean, b: boolean): boolean;
+";
+
+const JAVASCRIPT: &str = "/** @param {boolean} p @returns {asserts p} */
+function __shakeits_requires(p) {}
+/** @param {string} s */
+function isAscii(s) { return true; }
+/** @param {number} lo @param {number} hi @param {(k: number) => boolean} p */
+function forall(lo, hi, p) { return true; }
+/** @param {number} lo @param {number} hi @param {(k: number) => boolean} p */
+function exists(lo, hi, p) { return true; }
+/** @param {boolean} a @param {boolean} b */
+function implies(a, b) { return true; }
+";
+
+enum Site<'a> {
+    Function(&'a ContractSite),
+    Invariant(&'a InvariantSite),
+}
+
+pub fn synthesize(source: &str, lang: Lang) -> Synthetic {
+    let sites = contract_sites(source, lang);
+    let src = &sites.ts_source;
+    let original: Vec<_> = source.lines().collect();
+    let js = lang == Lang::JavaScript;
+    let mut out = Synthetic {
+        line: 1,
+        ..Default::default()
+    };
+    let mut edits = Vec::new();
+    let offset = |pos: Position| match pos {
+        Position::Block(at) | Position::Class(at) => at,
+        Position::Expression(span) => span.start,
+        Position::Ambient => src.len() as u32,
+    };
+    for f in &sites.sites {
+        edits.push((offset(f.position), f.position, Site::Function(f)));
+    }
+    for inv in &sites.invariants {
+        edits.push((offset(inv.position), inv.position, Site::Invariant(inv)));
+    }
+    edits.sort_by_key(|(start, ..)| *start);
+    let mut cursor = 0;
+    for (index, (start, pos, site)) in edits.into_iter().enumerate() {
+        out.push(&src[cursor..start as usize]);
+        cursor = start as usize;
+        if matches!(pos, Position::Expression(_)) {
+            out.push("(");
+        }
+        out.push("\n");
+        let first = out.line;
+        let separator = if matches!(pos, Position::Expression(_)) {
+            ",\n"
+        } else {
+            ";\n"
+        };
+        match site {
+            Site::Function(f) => {
+                if matches!(pos, Position::Ambient) {
+                    out.push(&format!(
+                        "function __shakeits_{index}{}({}) {{\n",
+                        f.type_params, f.params
+                    ));
+                }
+                let ret = f.ret.as_deref().unwrap_or(&f.inferred_return);
+                // Narrow later clauses with earlier preconditions, without
+                // altering flow analysis in the implementation itself.
+                out.push("void (() => {\n");
+                for clause in &f.requires {
+                    out.predicate(&original, js, &f.name, "requires", clause, None);
+                    out.push(";\n");
+                }
+                for clause in &f.ensures {
+                    out.predicate(&original, js, &f.name, "ensures", clause, Some(ret));
+                    out.push(";\n");
+                }
+                out.push("})");
+                out.push(separator);
+                if matches!(pos, Position::Ambient) {
+                    out.push("}\n");
+                }
+            }
+            Site::Invariant(inv) => {
+                // Check a class invariant once, in a fresh instance scope so
+                // constructor parameters and method locals cannot leak in.
+                if matches!(pos, Position::Class(_)) {
+                    out.push(&format!("#__shakeits_invariant_{index}() {{\n"));
+                }
+                for clause in &inv.invariants {
+                    out.predicate(&original, js, &inv.name, "invariant", clause, None);
+                    out.push(separator);
+                }
+                if matches!(pos, Position::Class(_)) {
+                    out.push("}\n");
+                }
+            }
+        }
+        out.generated.push(first..out.line);
+        if let Position::Expression(span) = pos {
+            out.push(&src[cursor..span.end as usize]);
+            out.push(")");
+            cursor = span.end as usize;
+        }
+    }
+    out.push(&src[cursor..]);
+    out.push("\n");
+    let first = out.line;
+    out.push(if js { JAVASCRIPT } else { TYPESCRIPT });
+    out.generated.push(first..out.line);
+    out
+}
+
+struct Diagnostic<'a> {
+    path: &'a str,
+    line: u32,
+    column: u32,
+    code: u32,
+    message: &'a str,
+}
+
+fn parse_line(row: &str) -> Option<Diagnostic<'_>> {
+    let (prefix, rest) = row.split_once("): error TS")?;
+    let (path, pos) = prefix.rsplit_once('(')?;
+    let (line, col) = pos.split_once(',')?;
+    let (code, message) = rest.split_once(": ")?;
+    let line = line.parse().ok()?;
+    let column = col.parse().ok()?;
+    if line == 0 || column == 0 {
+        return None;
+    }
+    Some(Diagnostic {
+        path,
+        line,
+        column,
+        code: code.parse().ok()?,
+        message,
+    })
+}
+
+/// Map diagnostics from a direct check of Synthetic::source (without probe).
+pub fn map_diagnostics(synthetic: &Synthetic, tsc_output: &str) -> Vec<ContractDiagnostic> {
+    tsc_output
+        .lines()
+        .filter_map(parse_line)
+        .filter_map(|d| synthetic.map(&d))
+        .collect()
 }
 
 #[cfg(test)]
@@ -157,26 +345,189 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maps_errors_back_to_the_clause() {
-        let src = "/**\n * @requires xs.length > 0\n * @ensures result >= 0 &&\n *   xs.lenght > 0\n */\nfunction f(xs: number[]): number { return 1; }\n";
+    fn maps_errors_only_inside_contracts_in_utf16_even_after_multiline_signatures() {
+        let src = "/** @requires xs.length > 0\n * @ensures result === '😀' && xs.lenght > 0 */\nexport function f(\n xs: string[]\n): string { return xs[0]; }";
         let s = synthesize(src, Lang::TypeScript);
-        assert!(
-            s.source
-                .contains("function __shakeits_requires_0_0(xs: number[])")
+        let line = s
+            .source
+            .lines()
+            .position(|l| l.contains("xs.lenght") && !l.contains("@ensures"))
+            .unwrap()
+            + 1;
+        let output = format!(
+            "C:\\test (1)\\contracts.ts({line},23): error TS2551: typo\ncontracts.ts(1,1): error TS1: unrelated"
         );
-        assert!(
-            s.source
-                .contains("const result = undefined as unknown as (number)")
-        );
-        // Pretend tsc reported the typo in the ensures clause (joined onto one line).
-        let ens = s.regions.iter().find(|r| r.kind == "ensures").unwrap();
-        let out = format!(
-            "c.ts({},9): error TS2551: Property 'lenght' does not exist.\nc.ts(1,1): error TS1: user code\n",
-            ens.first_line
-        );
-        let d = map_diagnostics(&s, &out);
+        let d = map_diagnostics(&s, &output);
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].code, 2551);
-        assert_eq!(d[0].line, ens.orig_line);
+        assert_eq!(d[0].line, 2);
+        assert_eq!(d[0].column, 35);
+        assert_eq!(d[0].function, "f");
+    }
+
+    #[test]
+    fn maps_each_line_of_a_clause_independently() {
+        for (src, lang, column) in [
+            (
+                "/** @ensures result &&\r\n *    xs.lenght */\r\nfunction g(xs) { return true; }",
+                Lang::JavaScript,
+                10,
+            ),
+            (
+                "@ensures result &&\n    xs.lenght\nfunction g(xs:number[]):boolean { return true; }",
+                Lang::ShakeTs,
+                8,
+            ),
+        ] {
+            let s = synthesize(src, lang);
+            let row = s.regions[0].lines.start + 1;
+            let col = s
+                .source
+                .lines()
+                .nth(row as usize - 1)
+                .unwrap()
+                .find("lenght")
+                .unwrap()
+                + 1;
+            let d = map_diagnostics(
+                &s,
+                &format!("contracts.ts({row},{col}): error TS2551: typo"),
+            );
+            assert_eq!((d[0].line, d[0].column), (2, column));
+        }
+    }
+
+    #[test]
+    fn checks_the_response_even_if_original_code_has_errors() {
+        let s = synthesize("@requires x > 0\nfunction f(x: number) {}", Lang::ShakeTs);
+        let probe = format!(
+            "contracts.ts({},5): error TS2339: Property '__shakeits_typecheck_probe' does not exist on type '0'.",
+            s.line
+        );
+        let unrelated = "contracts.ts(2,2): error TS1234: in user code";
+        assert!(
+            s.checked_diagnostics("contracts.ts", &format!("{unrelated}\n{probe}"))
+                .unwrap()
+                .is_empty()
+        );
+        for output in [
+            String::new(),
+            unrelated.to_owned(),
+            format!("error TS6044: bad argument\n{probe}"),
+            format!("contracts.ts(0,1): error TS1234: invalid position\n{probe}"),
+            format!("other.ts(1,2): error TS1234: other file\n{probe}"),
+            format!(
+                "contracts.ts({},1): error TS2304: broken helper\n{probe}",
+                s.generated[0].start
+            ),
+        ] {
+            assert!(
+                s.checked_diagnostics("contracts.ts", &output).is_err(),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn checks_in_scope_instead_of_copying_the_parameters() {
+        let src = r#"
+/** @ensures result.x > 0 */
+export const id = <T extends { x: number }>(x:T) => x;
+class C {
+    /** @requires x > this.limit */
+    method(x:number) { return x; }
+    /** @ensures result > 0 */
+    field = (x:number) => { return x; };
+}
+/** @ensures result === 0 */
+export default function zero(result: string): number {
+  // @invariant i >= 0
+  for (let i=0; i<1; i++) {}
+  return 0;
+}
+"#;
+        let s = synthesize(src, Lang::TypeScript);
+        assert!(s.source.contains("ReturnType<typeof id<T>>"));
+        assert!(s.source.contains("(result: number): boolean"));
+        assert_eq!(
+            s.regions
+                .iter()
+                .map(|r| r.function.as_str())
+                .collect::<Vec<_>>(),
+            ["id", "C.method", "C.field", "zero", "zero"]
+        );
+        assert_eq!(s.regions.last().unwrap().kind, "invariant");
+    }
+
+    #[test]
+    fn keeps_class_invariants_separate_from_method_and_constructor_contracts() {
+        let src = r#"@invariant this.count >= 0
+export class Counter {
+    count: number;
+    @requires n >= 0
+    @ensures this.count === n && result.count === n
+    constructor(n: number) { this.count = n; }
+    @ensures result === this.count
+    read(): number { return this.count; }
+    @requires n >= 0
+    static twice(n: number): number { return n + n; }
+}"#;
+        let s = synthesize(src, Lang::ShakeTs);
+        assert_eq!(
+            s.regions
+                .iter()
+                .map(|r| (r.function.as_str(), r.kind))
+                .collect::<Vec<_>>(),
+            [
+                ("Counter", "invariant"),
+                ("Counter.constructor", "requires"),
+                ("Counter.constructor", "ensures"),
+                ("Counter.read", "ensures"),
+                ("Counter.twice", "requires")
+            ]
+        );
+        assert!(s.source.contains("(result: this): boolean"));
+        assert!(
+            crate::parse_module_as(&s.source, Lang::TypeScript)
+                .errors
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn preserves_templates_and_comments_and_skips_invalid_syntax() {
+        let src = "// @requires ignored\n@ensures result === `hello ${name}` // text\nfunction greet(name: string): string { return `hello ${name}`; }";
+        let s = synthesize(src, Lang::ShakeTs);
+        assert_eq!(s.regions.len(), 1);
+        assert_eq!(s.source.matches("`hello ${name}`").count(), 2);
+        assert!(
+            crate::parse_module_as(&s.source, Lang::TypeScript)
+                .errors
+                .is_empty()
+        );
+
+        let malformed = "/** @requires x */\nconst broken = (x: number) =>";
+        assert!(
+            !crate::parse_module_as(malformed, Lang::TypeScript)
+                .errors
+                .is_empty()
+        );
+        assert!(synthesize(malformed, Lang::TypeScript).is_empty());
+    }
+
+    #[test]
+    fn javascript_keeps_jsdoc_and_emits_no_ts_syntax() {
+        let src = "/** @param {number} x\n * @returns {number}\n * @ensures result > x */\nfunction next(x) { return x + 1; }";
+        let s = synthesize(src, Lang::JavaScript);
+        assert!(
+            s.source
+                .contains("@param {ReturnType<typeof next>} result @returns {boolean}")
+        );
+        assert!(!s.source.contains("declare function"));
+        assert!(
+            crate::parse_module_as(&s.source, Lang::JavaScript)
+                .errors
+                .is_empty()
+        );
     }
 }

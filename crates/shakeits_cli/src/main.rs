@@ -62,8 +62,8 @@ OPTIONS (check):
     --strict             also fail on TypeScript holes: any, `as` casts, non-null `!`,
                          @ts-ignore, eval, declare (see README, \"Strict mode\")
     --typecheck-contracts
-                         type-check @requires/@ensures as TypeScript expressions in the
-                         function's scope (experimental, needs `shakeits-tsc`; see docs/tsc-rs.md)
+                         require boolean @requires/@ensures/@invariant in TS or JS
+                         (experimental, needs `shakeits-tsc`; see docs/tsc-rs.md)
     --float              model `number` as an IEEE 754 double (NaN, Infinity, rounding)
                          instead of a real (see README, \"Floating point\")
 
@@ -422,7 +422,7 @@ fn run_check(args: &[String]) -> ExitCode {
         let mut jfile = jsonout::FileReport::new(file);
         for e in &module.errors {
             say!("  ! {file}:{}: {}", e.line, e.message);
-            jfile.errors.push((e.line as u64, e.message.clone()));
+            jfile.errors.push((e.line as u64, None, e.message.clone()));
             failed += 1;
         }
         if typecheck_contracts {
@@ -433,8 +433,8 @@ fn run_check(args: &[String]) -> ExitCode {
                             "@{} of {}: TS{}: {} (in `{}`)",
                             d.clause_kind, d.function, d.code, d.message, d.clause
                         );
-                        say!("  ✗ {file}:{}: {msg}", d.line);
-                        jfile.errors.push((d.line as u64, msg));
+                        say!("  ✗ {file}:{}:{}: {msg}", d.line, d.column);
+                        jfile.errors.push((d.line as u64, Some(d.column), msg));
                         failed += 1;
                     }
                 }

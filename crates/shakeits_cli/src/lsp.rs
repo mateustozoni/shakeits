@@ -80,6 +80,8 @@ pub enum Severity {
 pub struct Diag {
     /// 1-based line.
     pub line: u32,
+    /// 1-based UTF-16 column, if the checker reported one.
+    pub column: Option<u32>,
     pub severity: Severity,
     pub code: String,
     pub message: String,
@@ -141,6 +143,7 @@ impl Settings {
 fn diag(line: u32, severity: Severity, code: &str, message: String) -> Diag {
     Diag {
         line,
+        column: None,
         severity,
         code: code.to_string(),
         message,
@@ -228,11 +231,11 @@ pub fn analyze(src: &str, lang: Lang, s: &Settings, cancelled: &dyn Fn() -> bool
             e.message.clone(),
         ));
     }
-    if s.typecheck && lang != Lang::JavaScript {
+    if s.typecheck && !cancelled() {
         match crate::typecheck::check_contracts(src, lang) {
             Ok(diags) => {
                 for d in diags {
-                    a.diags.push(diag(
+                    let mut finding = diag(
                         d.line,
                         Severity::Error,
                         "contract-type",
@@ -240,10 +243,14 @@ pub fn analyze(src: &str, lang: Lang, s: &Settings, cancelled: &dyn Fn() -> bool
                             "@{} of {}: TS{}: {} (in `{}`)",
                             d.clause_kind, d.function, d.code, d.message, d.clause
                         ),
-                    ));
+                    );
+                    finding.column = Some(d.column);
+                    a.diags.push(finding);
                 }
             }
-            Err(e) => a.notes.push(format!("contract type-check skipped: {e}")),
+            Err(e) => a
+                .diags
+                .push(diag(1, Severity::Error, "contract-checker", e)),
         }
     }
     if s.strict {
@@ -330,7 +337,7 @@ pub fn to_lsp_diagnostics(diags: &[Diag], text: &str) -> Value {
             .iter()
             .map(|d| {
                 json!({
-                    "range": line_range(text, d.line),
+                    "range": diagnostic_range(text, d),
                     "severity": d.severity as u8,
                     "code": d.code,
                     "source": "shakeits",
@@ -342,6 +349,31 @@ pub fn to_lsp_diagnostics(diags: &[Diag], text: &str) -> Value {
 }
 
 // ------------------------------------------------------------ small utils
+
+fn diagnostic_range(text: &str, d: &Diag) -> Value {
+    let Some(column) = d.column else {
+        return line_range(text, d.line);
+    };
+    let line = d.line.saturating_sub(1);
+    let content = text.lines().nth(line as usize).unwrap_or("");
+    let mut start = 0;
+    let mut chars = content.chars();
+    while start < column.saturating_sub(1) {
+        let Some(ch) = chars.next() else { break };
+        start += ch.len_utf16() as u32;
+    }
+    let mut end = start;
+    for ch in chars {
+        if !ch.is_alphanumeric() && !matches!(ch, '_' | '$') {
+            if end == start {
+                end += ch.len_utf16() as u32;
+            }
+            break;
+        }
+        end += ch.len_utf16() as u32;
+    }
+    json!({"start": {"line": line, "character": start}, "end": {"line": line, "character": end}})
+}
 
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
@@ -891,6 +923,15 @@ mod tests {
         assert_eq!(r["end"], json!({"line": 1, "character": 7}));
         let blank = line_range("a\n", 5);
         assert_eq!(blank["start"]["line"], 4);
+    }
+
+    #[test]
+    fn contract_ranges_use_the_utf16_column_and_identifier_width() {
+        let mut d = diag(2, Severity::Error, "contract-type", "typo".into());
+        d.column = Some(8);
+        let ds = to_lsp_diagnostics(&[d], "x\n😀  xs.lenght > 0");
+        assert_eq!(ds[0]["range"]["start"], json!({"line": 1, "character": 7}));
+        assert_eq!(ds[0]["range"]["end"], json!({"line": 1, "character": 13}));
     }
 
     #[test]

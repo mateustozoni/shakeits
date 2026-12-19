@@ -38,51 +38,57 @@ Linux x86-64, 4 cores, rust 1.97, `cargo build --release`, no jemalloc
 | Type-checking one small file | about 0.08 s, including the TypeScript lib `.d.ts` files |
 | Default ShakeITS build (oxc) for comparison | about 15 s cold for the parser crate (debug) |
 
-## The prototype
+## Checking contracts
 
-The question: can `@requires` / `@ensures` be type-checked as ordinary
-TypeScript expressions in the scope of the function's parameters, with
-`result` bound to the return type?
+`shakeits check --typecheck-contracts FILE` asks a TypeScript compiler whether
+each `@requires`, `@ensures` and class or loop `@invariant` expression is assignable to
+`boolean`. For example, `@requires xs.length` fails because it is numeric.
+Use `@requires xs.length > 0` to express a nonempty array.
 
-Yes, and it works today without touching tsc-rs. Design:
-
-1. `shakeits_syntax::sites` (oxc) finds each function with contracts and
-   slices out its type parameters, parameter list and return type exactly as
-   written.
-2. `shakeits_syntax::typecheck::synthesize` appends one throwaway function per
-   clause to the file (`.sts` contract lines are blanked first, so offsets
-   stay):
-
-   ```ts
-   function __shakeits_requires_0_0(xs: number[]) { void (
-   xs.lenght > 0
-   ); }
-   function __shakeits_ensures_0_1(xs: number[]) { const result = undefined as unknown as (number); void result; void (
-   result >= 0 && result < xs.length
-   ); }
-   ```
-
-   plus ambient declarations for `forall`, `exists` and `implies`.
-3. A TypeScript checker checks the file. `map_diagnostics` keeps only errors
-   inside the appended functions and maps them back to the clause's line.
-   Errors in the user's own code are ignored (they have `tsc` for that).
-4. `shakeits check --typecheck-contracts` runs the checker as a subprocess:
-   `$SHAKEITS_TSC` if set (any `tsc`-compatible command: `tsc`, `tsgo`,
-   `tsc-rs`), else `shakeits-tsc` next to the binary or on PATH.
-
-`crates/shakeits_tscheck` builds `shakeits-tsc`, a small wrapper that runs
-tsc-rs in-process (big-stack worker thread, plain-text diagnostics).
+The checker also understands named functions exported by default, top-level
+variables initialized with an arrow or function expression, and identifier-named
+class methods, constructors and function fields. A well-typed clause can still be false.
+Only the separate verification pass generates proof obligations, and only
+for functions in its supported subset.
 
 ```
 $ shakeits check --typecheck-contracts examples/typo_contract.ts
-  ✗ examples/typo_contract.ts:6: @requires of pick: TS2551: Property 'lenght'
+  ✗ examples/typo_contract.ts:6:17: @requires of pick: TS2551: Property 'lenght'
     does not exist on type 'number[]'. Did you mean 'length'? (in `xs.lenght > 0`)
 ```
 
-All existing examples (`.sts` and `.ts`) type-check clean once the ambient
-declarations for `forall`/`exists`/`implies` are added. `scripts/check-examples.sh`
-runs the type-check examples only when a checker is available, so CI does not
-need the submodule.
+Set `typecheck_contracts = true` under `[check]` in `shakeits.toml` for the CLI
+and `shakeits lsp`. The CLI and JSON use one-based lines and UTF-16 columns.
+Editor diagnostics use zero-based UTF-16 positions. Missing or broken checkers
+produce an error in the editor and exit status 2 on the CLI.
+
+### How it works
+
+1. Oxc finds the clauses in each file. The type checker gets a temporary
+   copy. Native `.sts` annotations are blanked, and JavaScript files stay
+   JavaScript so `--allowJs --checkJs` can read their JSDoc.
+2. ShakeITS inserts uncalled arrows at function entry or in a loop test,
+   preserving the types of parameters, generic variables, `this` and loop
+   counters. In the temporary checks, a precondition acts as a TypeScript
+   assertion for later clauses. Each postcondition binds `result` in its own
+   scope using the return annotation, `ReturnType`, or the constructed instance
+   type. Each class invariant is checked once in its own instance scope,
+   away from constructor parameters and method locals. The copy also supplies
+   signatures for `forall`, `exists`, `implies` and `isAscii`.
+3. ShakeITS runs `$SHAKEITS_TSC` if set, or looks for `shakeits-tsc` beside
+   the CLI and on PATH. A command such as `tsc` should accept standard
+   TypeScript flags and print plain-text diagnostics. The compiler runs
+   with `--strict --noEmit` and the ES2022 library.
+4. The copy ends with a deliberately missing property on a number. ShakeITS
+   requires the corresponding TS2339 diagnostic as evidence that the checker
+   ran and checked the file. It hides that diagnostic, maps clause errors back
+   to the original source, and reports errors in generated helpers or checker
+   options. A no-op command or a file suppressed by `@ts-nocheck` fails this
+   check. The temporary code never runs.
+
+`scripts/check-examples.sh` runs the type-check examples when a checker
+is available. `crates/shakeits_tscheck` builds the optional `shakeits-tsc`
+wrapper around tsc-rs.
 
 ### Why a separate binary, not a library dependency
 
@@ -103,26 +109,26 @@ cargo build --release --manifest-path crates/shakeits_tscheck/Cargo.toml
 cp crates/shakeits_tscheck/target/release/shakeits-tsc ~/.local/bin/   # or set SHAKEITS_TSC
 ```
 
-### Limits of the prototype
+### Limits
 
-- Top-level function declarations only (same as the verifier). Methods,
-  arrow functions and closures are not found.
-- JavaScript files are rejected: it would need `checkJs` and JSDoc types.
-- The clause must merely type-check; it is not required to be `boolean`.
-- A multi-line clause is joined onto one line by the contract parser, so
-  errors point to the clause's first line, not the exact column.
-- A parameter named `result` collides with the bound `result` in `@ensures`.
-- `old(x)` and other future contract-only forms need more ambient
-  declarations (or real syntax, below).
-- The synthetic functions re-use the parameter text, so default values and
-  destructuring are re-checked; harmless, but the cost grows with the number
-  of clauses.
+- Run the project's own `tsc` too. The copy is checked in an isolated
+  directory without the project's tsconfig. Imported types may be unavailable.
+  Diagnostics in the original implementation are outside this check.
+- TypeScript permits `any` where a boolean is expected. Use ShakeITS
+  `--strict` to catch explicit uses of `any` and other escape hatches.
+- Nested closures, multiple bindings in a single variable declaration,
+  computed properties and accessors are outside site discovery.
+  Loop invariants are checked on `while` and `for` loops with a test expression.
+  The verifier checks `@decreases` separately.
+- The compiler can see additional names in the surrounding TypeScript
+  scope. The verifier enforces its own rules on names, including entry
+  values and references to local variables.
 
 ## Options
 
 | Option | Contracts are real syntax | Type-checked | LSP | Cost / risk |
 | --- | --- | --- | --- | --- |
-| A. Stay on oxc, use tsc-rs (or `tsc`/`tsgo`) only to type-check contracts (this spike) | no, still doc comments and the line-based `.sts` pre-pass | yes | no | Low. Optional 42 MB helper; any checker works |
+| A. Stay on oxc, use tsc-rs (or `tsc`/`tsgo`) to type-check contracts | doc comments and the `.sts` pre-pass | yes | contract diagnostics in `shakeits lsp` | Low. Optional helper or compatible checker |
 | B. Depend on tsc-rs as a library | no | yes | no | High. 862k-line pinned port with no stable API; the dependency pins conflict with oxc, so oxc would have to go too |
 | C. Fork tsc-rs, add contract nodes to the scanner/parser/checker | yes | yes | yes, inherited | Highest. We would own a 17k-line parser inside an 862k-line machine-written port that rebases onto TypeScript every few weeks; verification then needs a new lowering from the Go-style AST (`ast`, `astdata`) instead of oxc's |
 | D. Fork or extend oxc's parser for contracts | yes | no (still needs A) | no | Medium. Parser is small and Rust-native, but oxc has no checker |
@@ -154,17 +160,13 @@ checking.** Concretely:
    `install.sh` / `install.ps1`) puts it next to `shakeits`, and `shakeits doctor`
    reports whether it is found. Stripped and with LTO it is 29.8 MB (was 42 MB).
    Open: build it on a schedule against upstream to notice breakage early.
-2. Find methods, arrow functions and class members in `sites.rs`; support
-   JavaScript with `checkJs` and the JSDoc types.
-3. Require clauses to be boolean (or `boolean`-coercible with a clear
-   message) and report columns for multi-line clauses.
-4. Editor support without a fork: an LSP shim (`shakeits lsp`) that forwards
-   to `tsc-rs --lsp` for TypeScript and adds contract diagnostics from this
-   check on save. Measure latency first (about 80 ms per small file now).
-5. Ask upstream (pingdotgg/ts-rust) whether a stable embedding API and
+2. Resolve imported types using the project's module resolution settings.
+3. Measure latency for repeated checks from the editor before considering a
+   persistent TypeScript language service.
+4. Ask upstream (pingdotgg/ts-rust) whether a stable embedding API and
    relaxed dependency pins are planned; both would turn option B into a
    realistic path.
-6. Track upstream: re-run the spike when tsc-rs reaches 1.0 or when TypeScript
+5. Track upstream: re-run the spike when tsc-rs reaches 1.0 or when TypeScript
    gets a native contracts/assertions proposal.
 
 ## Risks

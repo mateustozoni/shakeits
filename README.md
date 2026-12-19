@@ -512,9 +512,14 @@ $ shakeits update --version v0.1.0
 $ shakeits update --with-tsc # also install the optional shakeits-tsc helper (about 10 MB)
 ```
 
-`shakeits-tsc` is only needed for the experimental `check --typecheck-contracts`
-([docs/tsc-rs.md](docs/tsc-rs.md)). The installers take `SHAKEITS_WITH_TSC=1`
-for the same. It is built best effort in CI, so a release may lack it.
+`shakeits check --typecheck-contracts FILE` checks that `@requires`,
+`@ensures` and class or loop `@invariant` expressions are assignable to `boolean`.
+It uses TypeScript annotations or JavaScript JSDoc and reports the line and
+column of each error. Set `[check] typecheck_contracts = true` to enable it
+in the CLI and editor. This experimental check needs `shakeits-tsc`
+(`SHAKEITS_WITH_TSC=1` during installation) or a compatible command such as
+`SHAKEITS_TSC=tsc`. A release may lack the optional helper. See
+[how this differs from verification](docs/tsc-rs.md#checking-contracts).
 
 `shakeits build` blanks the contract lines out instead of deleting them, so line
 numbers in the `.ts` output match the `.sts` source and no source map is needed.

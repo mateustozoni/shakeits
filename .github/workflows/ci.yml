@@ -46,4 +46,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: Exercise contract diagnostics with TypeScript
+        run: |
+          npm install --prefix "$RUNNER_TEMP/tsc" --ignore-scripts --no-audit --no-fund typescript@5.9.3
+          echo "SHAKEITS_TSC=$RUNNER_TEMP/tsc/node_modules/.bin/tsc" >> "$GITHUB_ENV"
       - run: ./scripts/check-examples.sh
