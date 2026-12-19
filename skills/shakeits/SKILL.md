@@ -6,6 +6,9 @@ license: Apache-2.0
 
 # Writing and proving with ShakeITS
 
+ShakeITS is a research preview: experimental, unsound in known ways (see
+docs/DESIGN.md), and its syntax and APIs may change.
+
 ShakeITS proves that a function meets its contract. You write `@requires`
 (what callers must guarantee) and `@ensures` (what the function promises), and
 `shakeits check` asks Z3 to prove it for every input. A failed proof comes with

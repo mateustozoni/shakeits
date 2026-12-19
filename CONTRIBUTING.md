@@ -1,7 +1,9 @@
 # Contributing to ShakeITS
 
-Thanks for helping! ShakeITS is early, so issues that describe a TypeScript
-pattern you want to verify are as useful as code.
+Thanks for helping! ShakeITS is a research preview: experimental, with known
+unsound corners (see [docs/DESIGN.md](docs/DESIGN.md)), and its syntax and
+APIs may still change. Issues that describe a TypeScript pattern you want to
+verify are as useful as code.
 
 ## Development
 

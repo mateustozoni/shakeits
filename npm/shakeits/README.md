@@ -1,5 +1,9 @@
 # shakeits
 
+> **Research preview.** Experimental and unsound in known ways (see
+> [docs/DESIGN.md](https://github.com/mateustozoni/shakeits/blob/main/docs/DESIGN.md)).
+> Syntax and APIs may change; not for production assurance.
+
 Machine-checked contracts for TypeScript and JavaScript. Write `@requires` /
 `@ensures` above a function; `shakeits check` proves the code meets them with
 Z3 and prints a counterexample when it doesn't.
