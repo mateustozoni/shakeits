@@ -1,22 +1,31 @@
-# ShakeITS - Rattle but TypeScript ready
+# ShakeITS
+
+**Machine-checked contracts for TypeScript and JavaScript.** Write down what a
+function requires and what it must return. ShakeITS turns those claims into
+proof obligations and asks Z3 to prove them or find a counterexample.
 
 > [!WARNING]
-> **ShakeITS is a research preview.** It is experimental and unsound in known
-> ways (listed in [docs/DESIGN.md](docs/DESIGN.md)). Proofs can be wrong, APIs
-> and syntax may change without notice, and it is not for production assurance.
+> **Research preview.** Known modelling gaps can lead to incorrect proofs.
+> Syntax and APIs may change. Read the [limits](#limits) and
+> [assumptions](docs/DESIGN.md) before relying on a result.
 
-**Machine-checked contracts for TypeScript and JavaScript, with a core in Rust.**
+[Leia em português](README.pt-BR.md) · [Latest release](https://github.com/mateustozoni/shakeits/releases/latest) · [Changelog](CHANGELOG.md)
 
-ShakeITS brings the idea behind Anthropic's [Rattle](https://github.com/anthropics/rattle)
-to TypeScript: every function carries a contract (`@requires` / `@ensures`),
-a human reviews the contract, and a machine proves the code meets it. It is
-meant for code written by AI agents, where reading every line is not
-realistic but reading the contracts is.
+## Try it
 
-> **Status: v0.1, research preview.** It proves small, pure functions over
-> `number`, `boolean`, `string`, arrays of those (or of immutable objects) and immutable objects. See [what it can't do yet](#limits) and
-> [docs/DESIGN.md](docs/DESIGN.md) for the assumptions behind it.
-> [Leia em português](README.pt-BR.md).
+```sh
+npx --yes @gadoscript/shakeits init shakeits-demo
+npx --yes @gadoscript/shakeits check shakeits-demo/hello.sts
+```
+
+The first run downloads the CLI, MCP server and Z3 for your platform. The npm
+launcher checks the archive against the SHA-256 digest shipped in the package.
+In `hello.sts`, change `return low > hi ? hi : low;` to `return low;` and run the
+second command again. The verifier finds a value above the upper bound.
+
+Inspired by [Rattle](https://github.com/anthropics/rattle), ShakeITS is
+designed for reviewing code written by people and agents. Review the contract
+itself first. A proof only covers what that contract asks for.
 
 ```ts
 // get.sts
@@ -515,7 +524,7 @@ $ cargo install --git https://github.com/mateustozoni/shakeits shakeits_cli shak
 ```
 
 The script installs into `~/.shakeits/bin` and tells you if that needs to be
-on your `PATH`. Set `SHAKEITS_VERSION=v0.1.0` to pick a version.
+on your `PATH`. Set `SHAKEITS_VERSION=v0.5.0` to pick a version.
 
 Then:
 
@@ -524,7 +533,7 @@ $ shakeits doctor            # version, z3 and config; says what is missing
 $ shakeits init my-project   # shakeits.toml, hello.sts, AGENTS.md, CLAUDE.md
 $ cd my-project && shakeits check hello.sts
 $ shakeits update            # later: replace the binary with the latest release
-$ shakeits update --version v0.1.0
+$ shakeits update --version v0.5.0
 $ shakeits update --with-tsc # also install the optional shakeits-tsc helper (about 10 MB)
 ```
 
@@ -763,9 +772,13 @@ mismatch, forbidden, Lean error, or no proof file. The exit code is 1 on a
 mismatch, forbidden construct or Lean error. With `--lean-proofs`, an obligation
 Z3 left `unknown` becomes proved when its Lean proof passes (JSON:
 `"proved_by": "lean"`); refuted obligations are never overridden. The MCP tool
-`shakeits_lean_check` (`path` or `source`, `dir`) does the same. Obligations that
-mention strings are not exported (SMT strings are UTF-16 code units, Lean's
-`String` is Unicode scalars, so the semantics differ).
+`shakeits_lean_check` (`path` or `source`, `dir`) does the same.
+
+For [string examples](examples/lean_strings.sts), each Lean list element
+represents one JavaScript UTF-16 code unit. This preserves emoji indexing
+and lone surrogates. The exporter supports concatenation, length, indexing,
+substrings and first-match search. It rejects unsupported terms, including
+string replacement and arbitrary regular expressions.
 
 The SMT-to-Lean translation itself is still trusted (DESIGN.md, A19).
 
@@ -786,7 +799,7 @@ The SMT-to-Lean translation itself is still trusted (DESIGN.md, A19).
 
 ## Limits
 
-v0 is a working skeleton, not a sound verifier for real code yet:
+Check these assumptions when reviewing a proof.
 
 - **`number` is modelled as a mathematical real** unless you pass `--float`.
   In the default mode floating-point rounding, `NaN`, `Infinity` and `-0` are
@@ -814,17 +827,20 @@ v0 is a working skeleton, not a sound verifier for real code yet:
 - Start each `.sts` tag on its own line. [The oxc pre-pass](docs/DESIGN.md)
   follows multiline expressions and ignores tag text in strings, template
   literals and comments. `build` rejects malformed or misplaced annotations.
-- Types are not checked by ShakeITS itself: run `tsc` (or `tsc-rs`) too.
-- Without `@decreases`, only partial correctness is proved: the postcondition holds *if* the function returns.
+- Run the TypeScript compiler on your project too. The optional
+  `--typecheck-contracts` checks predicates in a separate file.
+- A skipped function makes the check fail. A helper that handles arrays or
+  objects must also opt in so the verifier can check for aliasing and mutation.
+- Without `@decreases`, the postcondition holds *if* the function returns.
+  Use `--require-termination` to require a termination proof.
 
 ## Roadmap
 
-1. Move the front end to a fork of [tsc-rs](https://github.com/pingdotgg/ts-rust)
-   so contracts are real syntax, type-checked like any expression. The LSP
-   part is done without the fork: see [Editor (LSP)](#editor-lsp).
-   Spike done: contracts can already be type-checked with tsc-rs
-   (`shakeits check --typecheck-contracts`, experimental); the verdict on
-   forking is in [docs/tsc-rs.md](docs/tsc-rs.md).
+1. Bring more compiler type information into verification. The
+   [editor integration](#editor-lsp) and experimental `--typecheck-contracts`
+   already support function, class and loop predicates. The
+   [front-end evaluation](docs/tsc-rs.md) explains the current split between
+   oxc and the optional tsc-rs checker.
 2. ~~Strict mode that rejects `any`, casts and other holes in TypeScript's types.~~
    Done: see [Strict mode](#strict-mode).
 3. ~~Strings, objects and immutable records; IEEE 754 numbers.~~ Done: see
