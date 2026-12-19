@@ -71,7 +71,7 @@ grep -q "theorem max_8" "$lean/Obligations/max_8.lean"
 # Lean check-back (no lake needed): a sorry file is "still sorry", a changed statement is rejected.
 out=$($bin lean check "$lean" examples/loops.sts)
 echo "$out" | grep -q "max obligation 8.*still sorry" || { echo "lean check: sorry file should be reported"; exit 1; }
-sed -i 's/^    : ((0 ≤ v4_i) ∧ (v4_i < p_xs__len)) := by/    : True := by/; s/^  sorry/  trivial/' "$lean/Obligations/max_8.lean"
+sed -i 's/^    : .* := by$/    : True := by/; s/^  sorry/  trivial/' "$lean/Obligations/max_8.lean"
 out=$($bin lean check "$lean" examples/loops.sts || true)
 echo "$out" | grep -q "max obligation 8.*statement mismatch" || { echo "lean check: changed statement should be rejected"; exit 1; }
 if $bin lean check "$lean" examples/loops.sts > /dev/null; then echo "lean check: mismatch should exit non-zero"; exit 1; fi
