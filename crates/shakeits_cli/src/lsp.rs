@@ -274,7 +274,7 @@ pub fn analyze(src: &str, lang: Lang, s: &Settings, cancelled: &dyn Fn() -> bool
             Err(e) => {
                 a.diags.push(diag(
                     e.line,
-                    Severity::Information,
+                    Severity::Error,
                     "skipped",
                     format!("`{}` skipped: {}", f.name, e.message),
                 ));
@@ -923,6 +923,18 @@ mod tests {
             require_context: false,
             typecheck: false,
         }
+    }
+
+    #[test]
+    fn unverified_contract_is_an_editor_error() {
+        let src = "@verify\nfunction f(): number { throw 1; }";
+        let a = analyze(src, Lang::ShakeTs, &settings(), &|| false);
+        assert!(
+            a.diags
+                .iter()
+                .any(|d| d.code == "skipped" && d.severity == Severity::Error)
+        );
+        assert!(a.lenses.is_empty());
     }
 
     #[test]

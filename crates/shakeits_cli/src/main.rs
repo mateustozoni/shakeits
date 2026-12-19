@@ -607,7 +607,9 @@ fn run_check(args: &[String]) -> ExitCode {
         say!("\n{stale_elsewhere} other function(s) have a stale @context: see `shakeits context`");
     }
     say!("\n{proved} proved, {failed} failed, {unknown} unknown, {skipped} functions skipped");
-    let success = failed == 0 && unknown == 0;
+    // The plan only contains functions that opted into verification.
+    // An unsupported body is a distinct outcome, never a successful check.
+    let success = failed == 0 && unknown == 0 && skipped == 0;
     if json {
         let summary = jsonout::Summary {
             proved,
