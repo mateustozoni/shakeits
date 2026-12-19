@@ -18,7 +18,8 @@ Or run it without installing: `npx @gadoscript/shakeits check file.sts`.
 
 This package is a thin launcher. On first run it downloads the release archive
 for your platform (Linux, macOS, Windows x86_64; Linux and macOS arm64) from
-GitHub. The archive contains `shakeits`, `shakeits-mcp` and the official Z3
+GitHub. It checks the archive against the SHA-256 digest shipped in this
+npm package before extracting it. The archive contains `shakeits`, `shakeits-mcp` and the official Z3
 binary, so there is nothing else to install. It needs `curl` and `tar`, which
 ship with current Linux, macOS and Windows 10+.
 
@@ -29,8 +30,9 @@ Commands:
   `claude mcp add shakeits -- npx -y -p @gadoscript/shakeits shakeits-mcp`, or with a global
   install, `claude mcp add shakeits -- shakeits-mcp`.
 
-Offline or air-gapped: unpack a release archive yourself and set
-`SHAKEITS_BINARY_DIR` to the folder.
+For offline use, unpack a trusted release archive yourself and set
+`SHAKEITS_BINARY_DIR` to the folder. This explicitly bypasses the download
+and its checksum check.
 
 The package version matches the ShakeITS release it downloads. To update, run
 `npm i -g @gadoscript/shakeits@latest` (`shakeits update` also works for a binary installed
