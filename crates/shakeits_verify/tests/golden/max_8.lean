@@ -4,7 +4,7 @@ open Classical
 
 set_option linter.unusedVariables false
 
-/-- `max` (line 16): array index is within bounds.
+/-- `max` (line 20): array index is within bounds.
 
 Z3 could not decide this obligation.
 -/

@@ -38,6 +38,8 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    /// JavaScript `%`: the sign of the result follows the dividend.
+    Rem,
     Eq,
     Ne,
     Lt,
@@ -48,6 +50,32 @@ pub enum BinOp {
     Or,
     /// `implies(a, b)`
     Implies,
+}
+
+/// `Math.abs`, `Math.min`, ... (docs/DESIGN.md A23).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MathFn {
+    Abs,
+    /// Two or more arguments.
+    Min,
+    /// Two or more arguments.
+    Max,
+    Floor,
+    Ceil,
+    Trunc,
+}
+
+impl MathFn {
+    pub fn name(self) -> &'static str {
+        match self {
+            MathFn::Abs => "abs",
+            MathFn::Min => "min",
+            MathFn::Max => "max",
+            MathFn::Floor => "floor",
+            MathFn::Ceil => "ceil",
+            MathFn::Trunc => "trunc",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +115,8 @@ pub enum ExprKind {
     IsNaN(Box<Expr>),
     /// `Number.isFinite(e)`
     IsFinite(Box<Expr>),
+    /// `Math.abs(e)`, `Math.min(a, b, ...)`, ...
+    Math(MathFn, Vec<Expr>),
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     /// `c ? a : b`
@@ -158,7 +188,21 @@ pub enum Stmt {
     While {
         cond: Expr,
         invariants: Vec<Expr>,
+        /// `@decreases`: a measure that is `>= 0` while the loop runs and
+        /// strictly decreases every iteration (termination).
+        decreases: Option<Expr>,
         body: Vec<Stmt>,
+        /// A `for` loop's update clause: runs after `body` and after every
+        /// `continue`.
+        step: Vec<Stmt>,
+        line: Line,
+    },
+    /// `break`: leave the innermost loop.
+    Break {
+        line: Line,
+    },
+    /// `continue`: go to the next iteration of the innermost loop.
+    Continue {
         line: Line,
     },
     /// Internal to the verifier: end of one loop iteration, where the

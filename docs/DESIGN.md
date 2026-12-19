@@ -92,7 +92,8 @@ lets recursion through, at the price of proving partial correctness only.
   invariants hold on entry; for an arbitrary iteration (every variable the
   body assigns is forgotten, the invariants and condition are assumed) the
   body re-establishes them; after the loop only the invariants and the
-  negated condition are known. No termination proof (partial correctness).
+  negated condition are known. `break` and `continue` (A23) refine this. Without
+  `@decreases` there is no termination proof (partial correctness, A24).
 - **A14. `@ensures` sees parameters as the caller passed them.** Reassigning
   a parameter inside the body does not change what `@ensures` means.
 - **A15. Strict mode checks the file, not the program.** `--strict` (or
@@ -188,13 +189,13 @@ lets recursion through, at the price of proving partial correctness only.
   Indexing with a double requires proving it is an integer in `[0, length)`
   (`fp.roundToIntegral` equals itself, not infinite), then uses
   `to_int(fp.to_real x)`. `forall`/`exists` ranges compare doubles to the Int
-  bound variable. Not modelled: `Math.*`, `%`, `**`, `toFixed`, `parseFloat`,
+  bound variable. `Math.*` and `%` are covered by A23 (only the subset listed
+  there). Not modelled: `**`, `toFixed`, `parseFloat`,
   number-to-string conversion, `Object.is`, NaN payloads, and anything outside
   doubles (x87 extended precision, `float32` via `Math.fround`). Z3's
   bit-blasting makes `fp.mul`/`fp.div` goals slow (`x * 0.1 * 10 === x`
   times out at 10 s), so keep contracts bounded and small. Lean export is not
   implemented for `FloatingPoint`.
-
 - **A22. Arrays are values; only unaliased local arrays are mutated.** An
   array is one SMT `(Array Int sort)` per scalar leaf of its element type plus
   one shared `Int` length; an array of objects has one column per field (A18).
@@ -216,6 +217,50 @@ lets recursion through, at the price of proving partial correctness only.
   and keep only the `@invariant`s. Object fields remain immutable. Lean
   export reports an unsupported sort for `Bool`/object/string columns and for
   `store`/constant arrays instead of translating them.
+- **A23. `break`, `continue`, `%` and `Math.*`.**
+  *Control flow.* `continue` runs the `for` update (kept apart from the body in
+  the IR for this reason) and then must re-establish every invariant, exactly
+  like falling off the end of the body. `break` ends the path with the state it
+  has: the negated loop condition is *not* assumed, and the invariants are not
+  assumed either (they may be broken mid-iteration); what follows the loop is
+  checked once for the normal exit and once per `break`. Variables declared in
+  the loop go out of scope on `break`. Labels are rejected; `break` and
+  `continue` bind to the innermost loop.
+  *`%`.* JavaScript remainder: the sign follows the dividend,
+  `a % b = a >= 0 ? mod(a, b) : -mod(-a, b)` with SMT-LIB `mod` (which is
+  non-negative for either sign of `b`). It is an obligation that `b` is not 0
+  (as for `/`). In Real mode `%` is only modelled on integers: an operand
+  that is not already an `Int` gets an obligation `is_int` ("left/right operand
+  of `%` is an integer"), so state `Number.isInteger(x)` in the contract; a
+  fractional remainder (`5.5 % 2`) is out of scope. The result is an `Int`.
+  In float mode both operands must already be exact integers (literals,
+  lengths, counters); `x % 0` is NaN and a zero remainder of a negative
+  dividend is `-0`. A general double remainder (an `fmod`) is rejected
+  (`fp.rem` is the IEEE remainder, which differs).
+  *`Math`.* `abs`, `min`, `max` (two or more arguments), `floor`, `ceil`,
+  `trunc`. Real mode: `abs`/`min`/`max` are `ite` terms (Int when all operands
+  are), `floor = to_int`, `ceil = -to_int(-x)`, `trunc` by sign; the last
+  three give an `Int`. Float mode: `abs` is `fp.abs`; `min`/`max` are `ite`
+  chains with JS semantics (NaN if any operand is NaN; `-0 < +0`), because
+  `fp.min`/`fp.max` differ on both; `floor`/`ceil`/`trunc` are
+  `fp.roundToIntegral` with RTN/RTP/RTZ (NaN, infinities and `-0` come out as
+  in JS). Other `Math.*` functions are rejected. Lean export translates `mod`
+  (to `%`, `Int.emod`) and `to_int`; float obligations are still not exported.
+- **A24. Termination is opt-in, via `@decreases`.** A loop may carry one
+  `@decreases EXPR` (above the loop beside `@invariant`; a `// @decreases`
+  comment in `.ts`/`.js`). `EXPR` must be an `Int` (no Real-valued measure:
+  state `Number.isInteger` for the variables it uses). Obligations, assuming
+  the invariants and the loop condition at the start of an arbitrary iteration
+  with measure `m0`: `m0 >= 0`, and at every way of reaching the next iteration
+  (end of body, each `continue`, after the `for` update) `m1 < m0`. Together
+  with the integer sort this is a well-founded argument; `break` and `return`
+  need nothing. A function is reported as `terminates` only if every loop has
+  `@decreases`, it is not recursive (no call-graph cycle), and everything it
+  calls is likewise terminating and, if it has loops, verified. Calls are still
+  checked modularly, so the claim is "given the callees' contracts". Loops
+  without `@decreases` stay partial correctness. `shakeits check
+  --require-termination` (`[check] require_termination`) fails functions that
+  cannot be reported as terminating. Recursion has no `@decreases` yet.
 
 ## Open questions
 

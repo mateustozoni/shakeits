@@ -397,6 +397,7 @@ fn set_line(e: &mut Expr, line: Line) {
             set_line(a, line);
             set_line(b, line);
         }
+        ExprKind::Math(_, args) => args.iter_mut().for_each(|a| set_line(a, line)),
         ExprKind::Cond(a, b, c) => {
             set_line(a, line);
             set_line(b, line);
@@ -468,16 +469,18 @@ impl<'t> Lower<'_, '_, 't> {
             }),
             Statement::ExpressionStatement(e) => self.expr_stmt(&e.expression, line, out)?,
             Statement::WhileStatement(w) => {
-                let invariants = self.invariants(w.span.start, line)?;
+                let (invariants, decreases) = self.loop_clauses(w.span.start, line)?;
                 out.push(Stmt::While {
                     cond: self.expr(&w.test)?,
                     invariants,
+                    decreases,
                     body: self.block(&w.body)?,
+                    step: Vec::new(),
                     line,
                 });
             }
             Statement::ForStatement(f) => {
-                let invariants = self.invariants(f.span.start, line)?;
+                let (invariants, decreases) = self.loop_clauses(f.span.start, line)?;
                 match &f.init {
                     None => {}
                     Some(ForStatementInit::VariableDeclaration(v)) => {
@@ -491,14 +494,17 @@ impl<'t> Lower<'_, '_, 't> {
                 let Some(test) = &f.test else {
                     return err(line, "a for loop needs a condition");
                 };
-                let mut body = self.block(&f.body)?;
+                let body = self.block(&f.body)?;
+                let mut step = Vec::new();
                 if let Some(u) = &f.update {
-                    self.expr_stmt(u, line, &mut body)?;
+                    self.expr_stmt(u, line, &mut step)?;
                 }
                 out.push(Stmt::While {
                     cond: self.expr(test)?,
                     invariants,
+                    decreases,
                     body,
+                    step,
                     line,
                 });
             }
@@ -510,8 +516,17 @@ impl<'t> Lower<'_, '_, 't> {
                     "only `while` and `for (init; cond; update)` loops are supported",
                 );
             }
-            Statement::BreakStatement(_) | Statement::ContinueStatement(_) => {
-                return err(line, "`break` and `continue` are not supported yet");
+            Statement::BreakStatement(b) => {
+                if b.label.is_some() {
+                    return err(line, "labelled `break` is not supported");
+                }
+                out.push(Stmt::Break { line });
+            }
+            Statement::ContinueStatement(c) => {
+                if c.label.is_some() {
+                    return err(line, "labelled `continue` is not supported");
+                }
+                out.push(Stmt::Continue { line });
             }
             _ => return err(line, "statement not supported in v0"),
         }
@@ -637,6 +652,7 @@ impl<'t> Lower<'_, '_, 't> {
                     AssignmentOperator::Subtraction => Some(BinOp::Sub),
                     AssignmentOperator::Multiplication => Some(BinOp::Mul),
                     AssignmentOperator::Division => Some(BinOp::Div),
+                    AssignmentOperator::Remainder => Some(BinOp::Rem),
                     _ => return err(line, "this compound assignment is not supported"),
                 };
                 let value = match op {
@@ -719,26 +735,40 @@ impl<'t> Lower<'_, '_, 't> {
     }
 
     /// The `@invariant` clauses written above the loop starting at `start`.
-    fn invariants(&self, start: u32, line: Line) -> R<Vec<Expr>> {
+    fn loop_clauses(&self, start: u32, line: Line) -> R<(Vec<Expr>, Option<Expr>)> {
         let Some(ctx) = self.loops else {
             return err(line, "loops are not allowed here");
         };
-        let mut clauses = ctx
-            .native
-            .borrow_mut()
-            .remove(&start)
-            .map(|c| c.invariants)
-            .unwrap_or_default();
-        clauses.extend(crate::contracts::invariants_before(
-            ctx.source,
-            ctx.comments,
-            start,
-            |o| self.lines.line(o),
-        ));
-        clauses
+        let native = ctx.native.borrow_mut().remove(&start).unwrap_or_default();
+        let mut clauses = native.invariants;
+        let mut decreases = native.decreases;
+        let (inv, dec) =
+            crate::contracts::loop_clauses_before(ctx.source, ctx.comments, start, |o| {
+                self.lines.line(o)
+            });
+        clauses.extend(inv);
+        decreases.extend(dec);
+        if decreases.len() > 1 {
+            return err(
+                decreases[1].1,
+                "a loop takes at most one `@decreases` measure",
+            );
+        }
+        let invariants = clauses
             .iter()
             .map(|(text, l)| lower_contract_expr(text, *l, false))
-            .collect()
+            .collect::<R<Vec<_>>>()?;
+        let decreases = decreases
+            .first()
+            .map(|(text, l)| {
+                if text.is_empty() {
+                    err(*l, "`@decreases` needs an expression")
+                } else {
+                    lower_contract_expr(text, *l, false)
+                }
+            })
+            .transpose()?;
+        Ok((invariants, decreases))
     }
 
     /// `forall(lo, hi, k => body)` and `exists(lo, hi, k => body)`.
@@ -941,6 +971,7 @@ impl<'t> Lower<'_, '_, 't> {
                     BinaryOperator::Subtraction => BinOp::Sub,
                     BinaryOperator::Multiplication => BinOp::Mul,
                     BinaryOperator::Division => BinOp::Div,
+                    BinaryOperator::Remainder => BinOp::Rem,
                     BinaryOperator::StrictEquality => BinOp::Eq,
                     BinaryOperator::StrictInequality => BinOp::Ne,
                     BinaryOperator::LessThan => BinOp::Lt,
@@ -991,6 +1022,39 @@ impl<'t> Lower<'_, '_, 't> {
                         Some(a) => args.push(self.expr(a)?),
                         None => return err(line, "spread arguments are not supported"),
                     }
+                }
+                if let Expression::StaticMemberExpression(m) = &c.callee
+                    && matches!(&m.object, Expression::Identifier(id) if id.name == "Math")
+                {
+                    let (f, arity) = match m.property.name.as_str() {
+                        "abs" => (MathFn::Abs, 1..=1),
+                        "min" => (MathFn::Min, 2..=usize::MAX),
+                        "max" => (MathFn::Max, 2..=usize::MAX),
+                        "floor" => (MathFn::Floor, 1..=1),
+                        "ceil" => (MathFn::Ceil, 1..=1),
+                        "trunc" => (MathFn::Trunc, 1..=1),
+                        other => {
+                            return err(
+                                line,
+                                format!(
+                                    "`Math.{other}` is not supported (abs, min, max, floor, ceil, trunc are)"
+                                ),
+                            );
+                        }
+                    };
+                    if !arity.contains(&args.len()) {
+                        return err(
+                            line,
+                            format!(
+                                "wrong number of arguments to `Math.{}` (min and max need at least two)",
+                                f.name()
+                            ),
+                        );
+                    }
+                    return Ok(Expr {
+                        kind: ExprKind::Math(f, args),
+                        line,
+                    });
                 }
                 let number_pred = ["isInteger", "isNaN", "isFinite"]
                     .into_iter()

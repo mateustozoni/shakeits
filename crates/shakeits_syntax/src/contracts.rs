@@ -27,12 +27,17 @@ use std::collections::HashMap;
 
 use oxc_ast::Comment;
 
+/// Contract clauses with the line each starts on.
+pub type Clauses = Vec<(String, u32)>;
+
 #[derive(Clone, Debug, Default)]
 pub struct ContractText {
     pub requires: Vec<(String, u32)>,
     pub ensures: Vec<(String, u32)>,
     /// `@invariant` clauses, for the loop that follows.
     pub invariants: Vec<(String, u32)>,
+    /// `@decreases` clauses, for the loop that follows (at most one is allowed).
+    pub decreases: Vec<(String, u32)>,
     pub verify: bool,
     /// JSDoc `@param {type} name` (used for `.js` files, which have no annotations).
     pub param_types: Vec<(String, String)>,
@@ -97,6 +102,7 @@ enum Open {
     Requires,
     Ensures,
     Invariant,
+    Decreases,
     Context,
 }
 
@@ -106,6 +112,7 @@ impl ContractText {
             Open::Requires => Some(&mut self.requires),
             Open::Ensures => Some(&mut self.ensures),
             Open::Invariant => Some(&mut self.invariants),
+            Open::Decreases => Some(&mut self.decreases),
             Open::Context => None,
         }
     }
@@ -155,6 +162,10 @@ pub fn parse_tags(comment: &str, first_line: u32) -> ContractText {
                     out.invariants.push((expr.trim().to_string(), line_no));
                     Some(Open::Invariant)
                 }
+                "decreases" => {
+                    out.decreases.push((expr.trim().to_string(), line_no));
+                    Some(Open::Decreases)
+                }
                 "context" => {
                     out.context = Some(ContextText::start(expr, line_no));
                     Some(Open::Context)
@@ -194,14 +205,15 @@ pub fn parse_tags(comment: &str, first_line: u32) -> ContractText {
     out
 }
 
-/// `@invariant` clauses written in the comments directly above a loop
-/// starting at `stmt_start`: `// @invariant ...` lines or a `/* */` block.
-pub fn invariants_before(
+/// `@invariant` and `@decreases` clauses written in the comments directly
+/// above a loop starting at `stmt_start`: `// @invariant ...` lines or a
+/// `/* */` block.
+pub fn loop_clauses_before(
     source: &str,
     comments: &[Comment],
     stmt_start: u32,
     line_of: impl Fn(u32) -> u32,
-) -> Vec<(String, u32)> {
+) -> (Clauses, Clauses) {
     let mut texts = Vec::new();
     let mut end = stmt_start;
     for c in comments.iter().rev().filter(|c| c.span.end <= stmt_start) {
@@ -212,6 +224,7 @@ pub fn invariants_before(
         end = c.span.start;
     }
     let mut out = Vec::new();
+    let mut decreases = Vec::new();
     for c in texts.into_iter().rev() {
         let raw = &source[c.span.start as usize..c.span.end as usize];
         let line = line_of(c.span.start);
@@ -229,9 +242,11 @@ pub fn invariants_before(
                 line,
             )
         };
-        out.extend(parse_tags(&text, first).invariants);
+        let tags = parse_tags(&text, first);
+        out.extend(tags.invariants);
+        decreases.extend(tags.decreases);
     }
-    out
+    (out, decreases)
 }
 
 /// `{number} x - doc` → ("number", "x - doc")
@@ -268,7 +283,7 @@ pub struct Stripped {
     pub contracts: HashMap<u32, ContractText>,
 }
 
-const TAGS: [&str; 7] = [
+const TAGS: [&str; 8] = [
     "requires",
     "ensures",
     "pre",
@@ -276,6 +291,7 @@ const TAGS: [&str; 7] = [
     "verify",
     "context",
     "invariant",
+    "decreases",
 ];
 
 /// Find ShakeITS-syntax contract lines (outside comments), blank them out and
@@ -377,6 +393,10 @@ pub fn strip_native(src: &str) -> Stripped {
                         continuing = clause_continues(&expr).then_some(Open::Invariant);
                         pending.invariants.push((expr, line_no));
                     }
+                    "decreases" => {
+                        continuing = clause_continues(&expr).then_some(Open::Decreases);
+                        pending.decreases.push((expr, line_no));
+                    }
                     _ => {
                         continuing = clause_continues(&expr).then_some(Open::Ensures);
                         pending.ensures.push((expr, line_no));
@@ -454,6 +474,7 @@ impl ContractText {
         self.requires.extend(other.requires);
         self.ensures.extend(other.ensures);
         self.invariants.extend(other.invariants);
+        self.decreases.extend(other.decreases);
         self.verify |= other.verify;
         if other.context.is_some() {
             self.context = other.context;
@@ -552,7 +573,7 @@ mod tests {
             Comment::new(block, block + 22, oxc_ast::CommentKind::SingleLineBlock),
         ];
         let lines = |o: u32| src[..o as usize].matches('\n').count() as u32 + 1;
-        let inv = invariants_before(src, &comments, at, lines);
+        let (inv, _) = loop_clauses_before(src, &comments, at, lines);
         assert_eq!(
             inv,
             vec![("a > 0".to_string(), 1), ("b > 0".to_string(), 2)]

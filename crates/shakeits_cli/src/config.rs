@@ -16,6 +16,8 @@ pub struct Config {
     pub timeout: Option<u32>,
     /// `[check] require_context`.
     pub require_context: Option<bool>,
+    /// `[check] require_termination`.
+    pub require_termination: Option<bool>,
     /// `[check] strict`: report TypeScript holes (see `shakeits check --strict`).
     pub strict: Option<bool>,
     /// `[check] float`: model `number` as an IEEE 754 double (see `shakeits check --float`).
@@ -57,6 +59,10 @@ pub fn parse(text: &str) -> Result<Config, String> {
             }
             ("check", "require_context") => {
                 cfg.require_context =
+                    Some(parse_bool(value).ok_or_else(|| at("expected true or false"))?)
+            }
+            ("check", "require_termination") => {
+                cfg.require_termination =
                     Some(parse_bool(value).ok_or_else(|| at("expected true or false"))?)
             }
             ("check", "strict") => {
@@ -186,6 +192,8 @@ timeout = 10
 [check]
 # Fail when a verified function's @context is missing, unstamped or stale.
 require_context = false
+# Fail when a verified function has a loop without @decreases, or may recurse forever.
+require_termination = false
 # Also fail on TypeScript holes: any, casts, non-null `!`, @ts-ignore, eval, declare.
 strict = false
 

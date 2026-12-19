@@ -175,11 +175,12 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
             .iter()
             .chain(&c.ensures)
             .chain(&c.invariants)
+            .chain(&c.decreases)
             .map(|(_, l)| *l)
             .min()
             .unwrap_or_else(|| lines.line(offset));
         let message = if c.requires.is_empty() && c.ensures.is_empty() && c.context.is_none() {
-            "@invariant must be directly above a `while` or `for` loop"
+            "@invariant and @decreases must be directly above a `while` or `for` loop"
         } else {
             "contract is not followed by a top-level function declaration"
         };
@@ -285,6 +286,46 @@ impl LineIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn first_loop(m: &Module) -> (&Option<ir::Expr>, usize, usize) {
+        let body = m.functions[0].body.as_ref().expect("lowered");
+        for s in body {
+            if let ir::Stmt::While {
+                decreases,
+                body,
+                step,
+                ..
+            } = s
+            {
+                return (decreases, body.len(), step.len());
+            }
+        }
+        panic!("no loop");
+    }
+
+    #[test]
+    fn decreases_in_native_and_comment_syntax() {
+        let native = "@verify\nfunction f(n: number): number {\n  let i = 0;\n  @invariant Number.isInteger(i)\n  @decreases n -\n    i\n  while (i < n) { i = i + 1; }\n  return i;\n}\n";
+        let m = parse_module(native);
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        assert!(first_loop(&m).0.is_some());
+        let ts = "/** @verify */\nfunction f(n: number): number {\n  let i = 0;\n  // @invariant Number.isInteger(i)\n  // @decreases n - i\n  for (; i < n; i++) { continue; }\n  return i;\n}\n";
+        let m = parse_module(ts);
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        let (d, body, step) = first_loop(&m);
+        assert!(d.is_some());
+        assert_eq!((body, step), (1, 1));
+        let two = native.replace(
+            "  @decreases n -\n    i\n",
+            "  @decreases n\n  @decreases i\n",
+        );
+        let m = parse_module(&two);
+        assert!(
+            m.functions.is_empty()
+                || m.errors.iter().any(|e| e.message.contains("at most one"))
+                || m.functions[0].body.is_err()
+        );
+    }
 
     #[test]
     fn lowers_contracted_function() {

@@ -53,6 +53,9 @@ OPTIONS (check):
                          Lean proof Lean accepts for exactly that statement (needs `lake`)
     --json               print one JSON document instead of text (for tools and agents)
     --require-context    fail when a verified function's @context is missing or stale
+    --require-termination
+                         fail when a verified function has a loop without @decreases, or
+                         is recursive or calls something that may not terminate
     --strict             also fail on TypeScript holes: any, `as` casts, non-null `!`,
                          @ts-ignore, eval, declare (see README, \"Strict mode\")
     --typecheck-contracts
@@ -354,6 +357,7 @@ fn run_check(args: &[String]) -> ExitCode {
     let mut lean_proofs: Option<PathBuf> = None;
     let mut lean_names = std::collections::HashSet::new();
     let mut require_context = cfg.require_context.unwrap_or(false);
+    let mut require_termination = cfg.require_termination.unwrap_or(false);
     let mut strict = cfg.strict.unwrap_or(false);
     let mut float = cfg.float.unwrap_or(false);
     let mut typecheck_contracts = cfg.typecheck_contracts.unwrap_or(false);
@@ -369,6 +373,7 @@ fn run_check(args: &[String]) -> ExitCode {
             "--lean-all" => lean_all = true,
             "--lean-proofs" => lean_proofs = it.next().map(PathBuf::from),
             "--require-context" => require_context = true,
+            "--require-termination" => require_termination = true,
             "--strict" => strict = true,
             "--float" => float = true,
             "--typecheck-contracts" => typecheck_contracts = true,
@@ -567,8 +572,25 @@ fn run_check(args: &[String]) -> ExitCode {
                     ContextStatus::Missing | ContextStatus::Unstamped => {}
                 }
             }
+            if require_termination && !f.terminates {
+                ok = false;
+                failed += 1;
+                let (l, why) = f.termination_gap.clone().unwrap_or_default();
+                lines.push(format!(
+                    "      ✗ {file}:{l}: may not terminate: {why} (--require-termination)"
+                ));
+            }
+            // "terminates" is a claim about loops: only made for functions
+            // that have some, and only when every obligation was proved.
+            let terminates = ok && f.loops > 0 && f.terminates;
+            jfn.terminates = terminates;
             let mark = if ok { "✓" } else { "✗" };
-            say!("  {mark} {} ({} obligations)", f.name, obligations.len());
+            let tag = if terminates { ", terminates" } else { "" };
+            say!(
+                "  {mark} {} ({} obligations{tag})",
+                f.name,
+                obligations.len()
+            );
             for l in lines {
                 say!("{l}");
             }
