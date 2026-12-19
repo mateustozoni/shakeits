@@ -187,6 +187,38 @@ verificadas. `===` em objetos é igualdade de referência em JS, então é
 rejeitado: compare os campos. Atribuir a um campo também é rejeitado: crie um
 objeto novo.
 
+## Classes
+
+Os métodos de uma `class` recebem contratos como as funções (também em
+`export class`). Dentro de um método de instância, `this.campo` é um parâmetro
+de objeto imutável cujos campos são as propriedades declaradas da classe
+(`x: number;` em TS, `/** @type {number} */ x;` em JS), ao lado dos parâmetros e
+de `result`. Métodos `static` não têm `this`. A função aparece como
+`Classe.metodo`.
+
+```ts
+@invariant this.lo <= this.hi
+export class Range {
+  lo: number;
+  hi: number;
+
+  @requires lo <= hi
+  constructor(lo: number, hi: number) { this.lo = lo; this.hi = hi; }
+
+  @ensures result >= 0
+  width(): number { return this.hi - this.lo; }
+}
+```
+
+Um `@invariant` na classe é assumido na entrada e verificado na saída de todo
+método de instância, e verificado no fim do construtor (que só pode declarar
+variáveis locais e atribuir cada campo uma vez, `this.f = e;`). Com invariante,
+todo método de instância é verificado, mesmo sem contrato. Não há suporte (e é
+um erro, nunca um descarte silencioso, quando há contrato) para chamadas entre
+métodos, atribuição a campos fora do construtor, `extends`, classes genéricas,
+getters/setters e campos privados `#x`. Veja `examples/classes.sts`, `.ts` e
+`.js`, `examples/bad_classes.sts` e [DESIGN A29](docs/DESIGN.md).
+
 ## Laços e quantificadores
 
 Um laço precisa de um `@invariant`: o que é verdade toda vez que a condição do
@@ -439,7 +471,7 @@ A v0 é um esqueleto funcional, não um verificador sólido para código real ai
   flutuante, `NaN`, `Infinity` e `-0` são ignorados, então uma prova sobre
   `0.1 + 0.2` pode estar errada. A modelagem IEEE 754 está no roteiro.
 - Só `number`, `boolean`, `string`, `number[]` / `readonly number[]`, `void` e
-  objetos imutáveis desses tipos. Sem classes, genéricos, uniões, campos
+  objetos imutáveis desses tipos. Classes só as simples (veja acima), sem herança, genéricos, uniões, campos
   opcionais, arrays de strings ou de objetos, nem igualdade de objetos.
 - Strings: sem `split`, expressões regulares, `localeCompare`, conversão de
   caixa não ASCII, padrões `$` em `replace`, `repeat` simbólico nem conversão de

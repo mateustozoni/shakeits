@@ -126,6 +126,33 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
     }
 
     for stmt in &ret.program.body {
+        let class = match stmt {
+            Statement::ClassDeclaration(c) => Some(c),
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                Declaration::ClassDeclaration(c) => Some(c),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(class) = class {
+            let doc =
+                contracts::doc_comment_before(source, &ret.program.comments, stmt.span().start);
+            let mut contract = doc
+                .map(|(text, start)| contracts::parse_tags(text, lines.line(start)))
+                .unwrap_or_default();
+            if let Some(c) = native.remove(&stmt.span().start) {
+                contract.merge(c);
+            }
+            let loops = lower::LoopCtx {
+                native: RefCell::new(&mut native),
+                comments: &ret.program.comments,
+                source,
+            };
+            let (fns, errs) = lower::lower_class(class, &contract, &lines, &loops, &types);
+            module.functions.extend(fns);
+            module.errors.extend(errs);
+            continue;
+        }
         let func = match stmt {
             Statement::FunctionDeclaration(f) => f,
             Statement::ExportDeclaration(e) => match &e.declaration {
@@ -161,7 +188,15 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
             comments: &ret.program.comments,
             source,
         };
-        let lowered = lower::lower_function(func, &contract, &lines, &loops, &types);
+        let lowered = lower::lower_function(
+            func,
+            &contract,
+            &lines,
+            &loops,
+            &types,
+            &lower::Site::Function,
+            None,
+        );
         match lowered {
             Ok(f) => module.functions.push(f),
             // Functions that did not opt in may use any TypeScript at all.
@@ -604,5 +639,75 @@ mod tests {
         // Unterminated trailing clause.
         let m = parse_module("function f(): number { return 1; }\n@ensures result === (1\n");
         assert!(!m.errors.is_empty());
+    }
+
+    const CLASS: &str = "@invariant this.n >= 0\nclass C {\n  n: number;\n  @requires n >= 0\n  constructor(n: number) { this.n = n; }\n  @ensures result >= this.n\n  up(d: number): number { return this.n + (d > 0 ? d : 0); }\n  @ensures result === a\n  static id(a: number): number { return a; }\n}\n";
+
+    #[test]
+    fn class_methods_lower_to_functions_with_a_this_parameter() {
+        let m = parse_module(CLASS);
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        let names: Vec<_> = m.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["C.constructor", "C.up", "C.id"]);
+        let fields = vec![("n".to_string(), ir::Ty::Number)];
+        assert_eq!(m.functions[0].ret, ir::Ty::Object(fields.clone()));
+        assert_eq!(
+            m.functions[1].params[0],
+            ("this".into(), ir::Ty::Object(fields))
+        );
+        // The invariant is assumed on entry and checked on exit.
+        assert_eq!(m.functions[1].requires.len(), 1);
+        assert_eq!(m.functions[1].ensures.len(), 2);
+        assert!(m.functions[2].params.iter().all(|(n, _)| n != "this"));
+        assert!(m.functions.iter().all(|f| f.verify));
+    }
+
+    fn class_errors(src: &str) -> String {
+        let m = parse_module(src);
+        let mut msgs: Vec<String> = m.errors.iter().map(|e| e.message.clone()).collect();
+        msgs.extend(
+            m.functions
+                .iter()
+                .filter_map(|f| f.body.as_ref().err().map(|e| e.message.clone())),
+        );
+        assert!(!msgs.is_empty(), "expected an error");
+        msgs.join(" | ")
+    }
+
+    #[test]
+    fn class_features_that_are_not_modelled_are_errors() {
+        let calls = class_errors(
+            "class C { n: number;\n @ensures result >= 0\n f(): number { return this.g(); }\n g(): number { return 1; } }\n",
+        );
+        assert!(calls.contains("calls between class methods"), "{calls}");
+        let mutate = class_errors(
+            "class C { n: number;\n @ensures result === 1\n f(): number { this.n = 1; return 1; } }\n",
+        );
+        assert!(mutate.contains("immutable"), "{mutate}");
+        let ext = class_errors(
+            "class B {}\nclass C extends B {\n @ensures result === 1\n f(): number { return 1; } }\n",
+        );
+        assert!(ext.contains("extends"), "{ext}");
+        let no_ctor = class_errors("@invariant this.n >= 0\nclass C { n: number; }\n");
+        assert!(no_ctor.contains("explicit constructor"), "{no_ctor}");
+        let this_static = class_errors(
+            "class C { n: number;\n @ensures result === this.n\n static f(): number { return 1; } }\n",
+        );
+        assert!(this_static.contains("`this`"), "{this_static}");
+        let setter = class_errors(
+            "@invariant this.n >= 0\nclass C { n: number; constructor(n: number) { this.n = n; }\n set v(x: number) { this.n = x; } }\n",
+        );
+        assert!(setter.contains("getters and setters"), "{setter}");
+        let ctor_body = class_errors(
+            "class C { n: number;\n @requires n > 0\n constructor(n: number) { console.assert(n > 0); } }\n",
+        );
+        assert!(ctor_body.contains("constructor"), "{ctor_body}");
+    }
+
+    #[test]
+    fn classes_without_contracts_are_left_alone() {
+        let m =
+            parse_module("class C { x = 1; f(): number { return this.g(); } g() { return 1; } }\n");
+        assert!(m.errors.is_empty() && m.functions.is_empty());
     }
 }

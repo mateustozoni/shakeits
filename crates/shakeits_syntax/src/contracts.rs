@@ -351,6 +351,8 @@ pub fn strip_native(src: &str) -> Stripped {
         if continuing.is_some()
             && ([
                 "function ",
+                "class ",
+                "static ",
                 "export ",
                 "async ",
                 "type ",

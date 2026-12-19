@@ -199,6 +199,38 @@ work, and an object can be passed to and returned from other verified
 functions. `===` on objects is reference equality in JS, so it is rejected:
 compare fields. Assigning to a field is rejected: build a new object.
 
+## Classes
+
+Methods of a `class` declaration take contracts like functions (`export class`
+too). Inside an instance method, `this.field` is an immutable object
+parameter whose fields are the class's declared properties (`x: number;` in
+TS, `/** @type {number} */ x;` in JS), next to the parameters and `result`.
+Static methods have no `this`. A function is reported as `Class.method`.
+
+```ts
+@invariant this.lo <= this.hi
+export class Range {
+  lo: number;
+  hi: number;
+
+  @requires lo <= hi
+  constructor(lo: number, hi: number) { this.lo = lo; this.hi = hi; }
+
+  @ensures result >= 0
+  width(): number { return this.hi - this.lo; }
+}
+```
+
+A class-level `@invariant` is assumed on entry and checked on exit of every
+instance method and checked at the end of the constructor (which may only
+declare locals and assign each field once, `this.f = e;`). With an invariant,
+every instance method is verified, even without a contract. Not supported
+(and an error, never a silent skip, when a contract is present): calls between
+methods, assigning to a field outside the constructor, `extends`, generic
+classes, getters/setters, private `#x` fields. See `examples/classes.sts`,
+`.ts` and `.js`, `examples/bad_classes.sts`, and
+[DESIGN A29](docs/DESIGN.md).
+
 ## Unions and optional values
 
 Three of the most common TypeScript type shapes beyond records, all in `.sts`,
@@ -708,7 +740,7 @@ v0 is a working skeleton, not a sound verifier for real code yet:
 - Only `number`, `boolean`, `string`, arrays of those or of immutable
   objects, `void`, immutable objects, `T | undefined` / `T | null` (and
   optional fields), string/integer literal unions and discriminated unions of
-  objects. No classes, generics, other unions (`number | string`), arrays of
+  objects, and the methods of simple classes (above). No inheritance, generics, other unions (`number | string`), arrays of
   arrays or of optional/union elements, or object/array equality. `null` and
   `undefined` are not told apart, optional chaining works on fields only
   (no `f?.()` or `xs?.[i]`), and `switch` cases cannot fall through.

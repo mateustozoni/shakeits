@@ -2,6 +2,15 @@
 
 ShakeITS is a research preview: expect breaking changes between minor versions.
 
+## Unreleased
+
+- Contracts on class methods, instance and static (DESIGN A29): `this.field`
+  in contracts (fields typed by the class's declared properties), params and
+  `result`; an optional class-level `@invariant`, assumed on entry and checked
+  on exit of every instance method and at the end of the constructor. Calls
+  between methods, field assignment, `extends`, generics, accessors and private
+  fields are rejected with an error.
+
 ## 0.4.0
 
 - Recursive and mutually recursive functions can prove termination with a
