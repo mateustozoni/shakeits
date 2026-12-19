@@ -24,7 +24,8 @@ USAGE:
                                         fresh, or stale (code changed since it was written)
     shakeits build <FILE.sts> [-o OUT]  turn a .sts file into plain .ts (contract lines
                                         blanked out, line numbers kept); stdout without -o
-    shakeits init [DIR]                 start a project: shakeits.toml, hello.sts, AGENTS.md
+    shakeits init [--skill] [DIR]       start a project: shakeits.toml, hello.sts, AGENTS.md
+                                        (--skill also installs the agent skill in .claude/skills)
     shakeits doctor                     show version, z3 and config, and what is missing
     shakeits update [--version vX.Y.Z]  replace this binary with a GitHub release
 

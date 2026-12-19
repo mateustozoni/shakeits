@@ -67,15 +67,57 @@ pub fn scaffold(dir: &Path) -> std::io::Result<(Vec<&'static str>, Vec<&'static 
     Ok((created, skipped))
 }
 
+/// The agent skill, embedded so `init --skill` works offline.
+const SKILL_FILES: [(&str, &str); 3] = [
+    (
+        "SKILL.md",
+        include_str!("../../../skills/shakeits/SKILL.md"),
+    ),
+    (
+        "references/errors.md",
+        include_str!("../../../skills/shakeits/references/errors.md"),
+    ),
+    (
+        "references/context.md",
+        include_str!("../../../skills/shakeits/references/context.md"),
+    ),
+];
+
+/// Write the skill into `<dir>/.claude/skills/shakeits`, replacing older copies.
+pub fn install_skill(dir: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let root = dir.join(".claude/skills/shakeits");
+    let mut written = Vec::new();
+    for (name, body) in SKILL_FILES {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().expect("has parent"))?;
+        std::fs::write(&path, body)?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
 pub fn run(args: &[String]) -> ExitCode {
-    let dir = match args {
+    let skill = args.iter().any(|a| a == "--skill");
+    let rest: Vec<&String> = args.iter().filter(|a| *a != "--skill").collect();
+    let dir = match rest.as_slice() {
         [] => ".",
         [d] if !d.starts_with('-') => d.as_str(),
         _ => {
-            eprintln!("usage: shakeits init [DIR]");
+            eprintln!("usage: shakeits init [--skill] [DIR]");
             return ExitCode::from(2);
         }
     };
+    if skill {
+        match install_skill(Path::new(dir)) {
+            Ok(files) => files
+                .iter()
+                .for_each(|p| println!("wrote   {}", p.display())),
+            Err(e) => {
+                eprintln!("error: {dir}: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
     match scaffold(Path::new(dir)) {
         Ok((created, skipped)) => {
             for n in &created {
@@ -124,6 +166,16 @@ mod tests {
         );
         let cfg = std::fs::read_to_string(dir.join(config::FILE_NAME)).unwrap();
         assert!(config::parse(&cfg).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn skill_installs() {
+        let dir = std::env::temp_dir().join(format!("shakeits-skill-{}", std::process::id()));
+        let files = install_skill(&dir).unwrap();
+        assert_eq!(files.len(), 3);
+        let skill = std::fs::read_to_string(dir.join(".claude/skills/shakeits/SKILL.md")).unwrap();
+        assert!(skill.starts_with("---\nname: shakeits"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
