@@ -556,6 +556,7 @@ dependencies = [
 name = "shakeits_cli"
 version = "0.0.1"
 dependencies = [
+ "serde_json",
  "shakeits_syntax",
  "shakeits_verify",
 ]

@@ -1,0 +1,186 @@
+//! `shakeits.toml`: a tiny reader for the few settings the CLI has.
+//!
+//! Only what we need is supported: `[section]` headers, `key = value` lines,
+//! quoted strings, integers, booleans and `#` comments. That keeps the binary
+//! free of a TOML dependency.
+
+use std::path::{Path, PathBuf};
+
+pub const FILE_NAME: &str = "shakeits.toml";
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Config {
+    /// `[z3] path`: solver binary.
+    pub z3_path: Option<String>,
+    /// `[z3] timeout`: per-obligation timeout in seconds.
+    pub timeout: Option<u32>,
+    /// `[check] require_context`.
+    pub require_context: Option<bool>,
+}
+
+pub fn parse(text: &str) -> Result<Config, String> {
+    let mut cfg = Config::default();
+    let mut section = String::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let at = |msg: &str| format!("line {}: {msg}", n + 1);
+        if let Some(rest) = line.strip_prefix('[') {
+            let name = rest
+                .strip_suffix(']')
+                .ok_or_else(|| at("unterminated section header"))?;
+            section = name.trim().to_string();
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| at("expected `key = value`"))?;
+        let (key, value) = (key.trim(), value.trim());
+        match (section.as_str(), key) {
+            ("z3", "path") => {
+                cfg.z3_path = Some(string(value).ok_or_else(|| at("expected a string"))?)
+            }
+            ("z3", "timeout") => {
+                cfg.timeout = Some(value.parse().map_err(|_| at("expected a whole number"))?)
+            }
+            ("check", "require_context") => {
+                cfg.require_context = Some(match value {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(at("expected true or false")),
+                })
+            }
+            // Unknown keys are ignored so newer config files still load.
+            _ => {}
+        }
+    }
+    Ok(cfg)
+}
+
+/// Remove a trailing `# comment`, ignoring `#` inside a quoted string.
+fn strip_comment(line: &str) -> &str {
+    let mut in_str = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => in_str = !in_str,
+            '#' if !in_str => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn string(v: &str) -> Option<String> {
+    let inner = v.strip_prefix('"')?.strip_suffix('"')?;
+    Some(inner.replace("\\\\", "\\").replace("\\\"", "\""))
+}
+
+/// Find `shakeits.toml` in `start` or any parent directory.
+pub fn find(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .map(|d| d.join(FILE_NAME))
+        .find(|p| p.is_file())
+}
+
+/// Load the nearest config from the current directory upward.
+/// Returns the path it came from (if any) and the settings.
+pub fn load() -> Result<(Option<PathBuf>, Config), String> {
+    let Ok(cwd) = std::env::current_dir() else {
+        return Ok((None, Config::default()));
+    };
+    match find(&cwd) {
+        None => Ok((None, Config::default())),
+        Some(p) => {
+            let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            let cfg = parse(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+            Ok((Some(p), cfg))
+        }
+    }
+}
+
+/// Pick the solver: `--z3`, `$SHAKEITS_Z3`, config, a `z3` next to the
+/// running binary (the release archives bundle one), then `z3` on `PATH`.
+pub fn resolve_z3(flag: Option<&str>, cfg: &Config) -> PathBuf {
+    if let Some(f) = flag {
+        return PathBuf::from(f);
+    }
+    if let Ok(v) = std::env::var("SHAKEITS_Z3") {
+        return PathBuf::from(v);
+    }
+    if let Some(p) = &cfg.z3_path {
+        return PathBuf::from(p);
+    }
+    if let Some(p) = bundled_z3() {
+        return p;
+    }
+    PathBuf::from("z3")
+}
+
+pub fn bundled_z3() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let name = if cfg!(windows) { "z3.exe" } else { "z3" };
+    [dir.join(name), dir.join("bin").join(name)]
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+pub const STARTER: &str = "\
+# ShakeITS project settings. Every line is optional.
+
+[z3]
+# Solver binary. Default: $SHAKEITS_Z3, a z3 next to shakeits, then `z3` on PATH.
+path = \"z3\"
+# Seconds the solver may spend on one obligation.
+timeout = 10
+
+[check]
+# Fail when a verified function's @context is missing, unstamped or stale.
+require_context = false
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_starter_file() {
+        let c = parse(STARTER).unwrap();
+        assert_eq!(c.z3_path.as_deref(), Some("z3"));
+        assert_eq!(c.timeout, Some(10));
+        assert_eq!(c.require_context, Some(false));
+    }
+
+    #[test]
+    fn comments_and_unknown_keys() {
+        let c =
+            parse("[z3]\npath = \"/opt/z#3\" # trailing\nfuture = 1\n[other]\nx = y\n").unwrap();
+        assert_eq!(c.z3_path.as_deref(), Some("/opt/z#3"));
+        assert_eq!(c.timeout, None);
+    }
+
+    #[test]
+    fn errors_name_the_line() {
+        assert!(
+            parse("[z3]\ntimeout = soon\n")
+                .unwrap_err()
+                .starts_with("line 2")
+        );
+        assert!(parse("[z3\n").unwrap_err().starts_with("line 1"));
+        assert!(parse("just words\n").is_err());
+        assert!(parse("[check]\nrequire_context = yes\n").is_err());
+    }
+
+    #[test]
+    fn finds_config_in_parent_dirs() {
+        let dir = std::env::temp_dir().join(format!("shakeits-cfg-{}", std::process::id()));
+        let sub = dir.join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.join(FILE_NAME), "[z3]\ntimeout = 3\n").unwrap();
+        assert_eq!(find(&sub), Some(dir.join(FILE_NAME)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
