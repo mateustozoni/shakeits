@@ -61,6 +61,45 @@ export function get(xs, index) {
 
 All three become the same internal representation and the same proofs.
 
+## `@context`: the "why", kept in sync with the code
+
+Contracts say *what* a function guarantees. A `@context` block says *why* it
+exists and what it relies on, for the next person or model that changes it:
+
+```ts
+@context #67e33ddc
+Discounts are in percent (0..100), never as a fraction. Checkout calls this
+after the coupon was validated, so `percent` is already in range.
+@end
+@requires price >= 0 && percent >= 0 && percent <= 100
+@ensures result >= 0 && result <= price
+export function applyDiscount(price: number, percent: number): number { ... }
+```
+
+In `.ts` and `.js` files the same block goes in the doc comment
+(`@context` ... `@end`, or until the next tag). It works on any function,
+even one outside the subset ShakeITS can prove.
+
+The `#67e33ddc` stamp is a fingerprint of the function's code and contracts
+(whitespace changes don't count). When the code changes and the context
+doesn't, the stamp stops matching and the context is **stale**:
+
+```console
+$ shakeits check examples/context.sts
+  ✓ applyDiscount (2 obligations)
+      ⚠ examples/context.sts:4: @context is stale (stamped #67e33ddc, code is now #6a0361fd): update it, then `shakeits context --stamp examples/context.sts`
+```
+
+| Command | What it does |
+| --- | --- |
+| `shakeits context FILE...` | Lists each function's context as missing, unstamped, fresh or stale; exits non-zero if any is missing or stale |
+| `shakeits context --prompt FILE...` | Prints a ready-to-send prompt per missing or stale function (code, contracts and old context) asking an LLM to write the new block |
+| `shakeits context --stamp FILE...` | After you (or the agent) reviewed the text, records the current fingerprint |
+| `shakeits check --require-context` | Makes a missing, unstamped or stale context fail the build, for CI |
+
+`shakeits build` keeps each context as a `/** @context ... */` comment in the
+`.ts` output, so editors show it on hover.
+
 ## What gets checked
 
 For every function with a contract (or tagged `@verify`), ShakeITS proves:
@@ -129,7 +168,8 @@ v0 is a working skeleton, not a sound verifier for real code yet:
 3. Loops with `@invariant`, `old(x)`, quantifiers (`forall`) in contracts.
 4. Strings, objects and immutable records; IEEE 754 numbers.
 5. Lean 4 back end for obligations Z3 can't do, with proofs written by agents.
-6. Agent Skills and an MCP server so Claude can write and fix proofs.
+6. Agent Skills and an MCP server so Claude can write and fix proofs, and
+   fill in stale `@context` blocks during `shakeits build`.
 7. `npm` package with prebuilt binaries.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the reasoning and the open questions.

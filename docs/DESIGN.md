@@ -73,9 +73,19 @@ lets recursion through, at the price of proving partial correctness only.
   `@ensures` or `@verify` are verified, so the tool can run on an existing
   codebase without noise.
 
+- **A11. `@context` staleness is detected, not judged.** The stamp is an
+  FNV-1a fingerprint (32 bits) of the function's source, whitespace
+  collapsed, plus its contract clauses. ShakeITS can tell that the code moved
+  since the context was reviewed; it cannot tell whether the text is still
+  true. `--stamp` means "a person or agent reviewed it". Generating the text
+  is left to an LLM through `shakeits context --prompt`; ShakeITS itself
+  calls no model.
+
 ## Open questions
 
 - Lean 4, Z3, or both in layers (Z3 first, Lean for what Z3 can't do)?
 - Compete or collaborate with [LemmaScript](https://github.com/midspiral/LemmaScript)?
 - Fork tsc-rs or tsrs for the front end?
 - Integers: a branded `int` type, or always `Number.isInteger` in contracts?
+- Should `shakeits build` call an LLM itself to refresh stale contexts, or
+  leave that to an agent through the MCP server?

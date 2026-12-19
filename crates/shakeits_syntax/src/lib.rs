@@ -113,9 +113,26 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
         if let Some(c) = native.remove(&stmt.span().start) {
             contract.merge(c);
         }
+        let span = stmt.span();
+        let code = &source[span.start as usize..span.end as usize];
+        module.docs.push(ir::FunctionDoc {
+            name: func
+                .id
+                .as_ref()
+                .map(|id| id.name.to_string())
+                .unwrap_or_default(),
+            line: lines.line(func.span.start),
+            context: contract.context.clone(),
+            fingerprint: fingerprint(code, &contract),
+            source: code.to_string(),
+            requires: contract.requires.iter().map(|(t, _)| t.clone()).collect(),
+            ensures: contract.ensures.iter().map(|(t, _)| t.clone()).collect(),
+        });
         match lower::lower_function(func, &contract, &lines) {
             Ok(f) => module.functions.push(f),
-            Err(e) => module.errors.push(e),
+            // Functions that did not opt in may use any TypeScript at all.
+            Err(e) if contract.verify => module.errors.push(e),
+            Err(_) => {}
         }
     }
     for (offset, c) in native {
@@ -136,8 +153,69 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
 
 /// `.sts` → `.ts`: the source with ShakeITS contract lines blanked out, so
 /// line numbers and offsets stay the same (no source map needed).
+/// `@context` blocks are kept, as `/** ... */` comments.
 pub fn build(source: &str) -> String {
-    contracts::strip_native(source).source
+    contracts::strip_native(source).built
+}
+
+/// FNV-1a over the function's code and contract clauses, folded to 32 bits.
+/// Whitespace runs are collapsed, so reformatting alone does not make a
+/// context stale.
+fn fingerprint(code: &str, contract: &contracts::ContractText) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let clauses = contract
+        .requires
+        .iter()
+        .chain(&contract.ensures)
+        .map(|(t, _)| t.as_str());
+    for part in std::iter::once(code).chain(clauses) {
+        for word in part.split_whitespace().chain(["\u{1}"]) {
+            for b in word.bytes().chain(std::iter::once(b' ')) {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    format!("{:08x}", (h ^ (h >> 32)) as u32)
+}
+
+/// Rewrite the `@context` line of every function whose stamp differs from
+/// its current fingerprint. Returns the new source and the names stamped.
+///
+/// Stamping means "I reviewed this context against the current code", so it
+/// should follow an edit of the context text, not replace one.
+pub fn stamp_contexts(source: &str, module: &Module) -> (String, Vec<String>) {
+    let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_string).collect();
+    let mut stamped = Vec::new();
+    for f in &module.docs {
+        let Some(ctx) = &f.context else { continue };
+        if ctx.stamp.as_deref() == Some(f.fingerprint.as_str()) {
+            continue;
+        }
+        let Some(line) = lines.get_mut(ctx.line as usize - 1) else {
+            continue;
+        };
+        let Some(at) = line.find("@context") else {
+            continue;
+        };
+        let after = at + "@context".len();
+        let rest = &line[after..];
+        let ws = rest.len() - rest.trim_start().len();
+        let old_stamp_len = if rest.trim_start().starts_with('#') {
+            ws + rest
+                .trim_start()
+                .find(char::is_whitespace)
+                .unwrap_or(rest.trim_start().len())
+        } else {
+            0
+        };
+        line.replace_range(
+            after..after + old_stamp_len,
+            &format!(" #{}", f.fingerprint),
+        );
+        stamped.push(f.name.clone());
+    }
+    (lines.concat(), stamped)
 }
 
 /// Byte offset → 1-based line number.
@@ -236,6 +314,65 @@ mod tests {
         assert_eq!(Lang::from_path("a.sts"), Lang::ShakeTs);
         assert_eq!(Lang::from_path("a.ts"), Lang::TypeScript);
         assert_eq!(Lang::from_path("a.mjs"), Lang::JavaScript);
+    }
+
+    #[test]
+    fn context_fingerprint_and_stamping() {
+        let src = "@context Adds one.\n@end\n@ensures result > x\nfunction inc(x: number): number { return x + 1; }\n";
+        let m = parse_module(src);
+        let f = &m.docs[0];
+        assert_eq!(f.context_status(), ir::ContextStatus::Unstamped);
+        assert_eq!(f.fingerprint.len(), 8);
+
+        let (stamped, names) = stamp_contexts(src, &m);
+        assert_eq!(names, vec!["inc".to_string()]);
+        assert!(stamped.starts_with(&format!("@context #{} Adds one.\n", f.fingerprint)));
+        let m2 = parse_module(&stamped);
+        assert_eq!(m2.docs[0].context_status(), ir::ContextStatus::Fresh);
+        // Stamping again changes nothing.
+        assert!(stamp_contexts(&stamped, &m2).1.is_empty());
+
+        // Reformatting keeps the fingerprint; changing the code does not.
+        let reformatted =
+            parse_module(&stamped.replace("{ return x + 1; }", "{\n  return x + 1;\n}"));
+        assert_eq!(
+            reformatted.docs[0].context_status(),
+            ir::ContextStatus::Fresh
+        );
+        let changed = parse_module(&stamped.replace("x + 1", "x + 2"));
+        assert!(matches!(
+            changed.docs[0].context_status(),
+            ir::ContextStatus::Stale { .. }
+        ));
+        // So does changing a contract.
+        let changed = parse_module(&stamped.replace("result > x", "result >= x"));
+        assert!(matches!(
+            changed.docs[0].context_status(),
+            ir::ContextStatus::Stale { .. }
+        ));
+    }
+
+    #[test]
+    fn context_only_block_does_not_opt_in() {
+        let m = parse_module(
+            "@context Just docs.\n@end\nfunction f(x: number): number { return x; }\n",
+        );
+        assert!(!m.functions[0].verify);
+        assert_eq!(m.docs[0].context_status(), ir::ContextStatus::Unstamped);
+    }
+
+    #[test]
+    fn context_tracked_outside_verifiable_subset() {
+        let m = parse_module(
+            "@context Greets.\n@end\nfunction hi(name: string): string { return name; }\n",
+        );
+        assert!(m.functions.is_empty());
+        assert!(
+            m.errors.is_empty(),
+            "not opted in, so no error: {:?}",
+            m.errors
+        );
+        assert_eq!(m.docs[0].name, "hi");
     }
 
     #[test]

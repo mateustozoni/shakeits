@@ -134,4 +134,49 @@ pub struct Module {
     pub functions: Vec<Function>,
     /// Problems that stop a whole function (or the file) from being lowered.
     pub errors: Vec<LowerError>,
+    /// Every top-level function, verifiable or not, for `@context` tracking.
+    pub docs: Vec<FunctionDoc>,
+}
+
+/// What `@context` tracking needs to know about a function. Kept apart from
+/// [`Function`] so that functions outside the verifiable subset still get it.
+#[derive(Clone, Debug)]
+pub struct FunctionDoc {
+    pub name: String,
+    pub line: Line,
+    /// The `@context` block, if any.
+    pub context: Option<crate::contracts::ContextText>,
+    /// Fingerprint of the function's code and contracts (8 hex digits). A
+    /// `@context` stamp that differs from it means the context is stale.
+    pub fingerprint: String,
+    /// The function's source text (contract lines blanked out).
+    pub source: String,
+    /// Contract clauses as written, for prompts.
+    pub requires: Vec<String>,
+    pub ensures: Vec<String>,
+}
+
+impl FunctionDoc {
+    pub fn context_status(&self) -> ContextStatus {
+        match &self.context {
+            None => ContextStatus::Missing,
+            Some(c) => match &c.stamp {
+                None => ContextStatus::Unstamped,
+                Some(s) if *s == self.fingerprint => ContextStatus::Fresh,
+                Some(s) => ContextStatus::Stale { stamp: s.clone() },
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextStatus {
+    Missing,
+    /// Has a context but it was never stamped against the code.
+    Unstamped,
+    Fresh,
+    /// The code or contracts changed since the context was stamped.
+    Stale {
+        stamp: String,
+    },
 }

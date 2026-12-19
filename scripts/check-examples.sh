@@ -16,5 +16,15 @@ out=$($bin check examples/safe_index_jsdoc.ts || true)
 echo "$out" | grep -q "✓ at " || { echo "safe_index_jsdoc.ts: at should prove"; exit 1; }
 echo "$out" | grep -q "✗ atMissingIntegerCheck" || { echo "safe_index_jsdoc.ts: missing integer check should fail"; exit 1; }
 
+# @context: stamp a copy, edit the code, and the context must turn stale.
+tmp=$(mktemp -d)
+cp examples/context.sts "$tmp/ctx.sts"
+$bin context --stamp "$tmp/ctx.sts" > /dev/null
+$bin check --require-context "$tmp/ctx.sts" > /dev/null
+sed -i 's#/ 100;#/ 100 + 0;#' "$tmp/ctx.sts"
+if $bin check --require-context "$tmp/ctx.sts" > /dev/null; then echo "edited code should make @context stale"; exit 1; fi
+$bin context --prompt "$tmp/ctx.sts" | grep -q "applyDiscount" || { echo "prompt should cover the stale function"; exit 1; }
+rm -rf "$tmp"
+
 $bin build examples/safe_index.sts > /dev/null
 echo "examples OK"

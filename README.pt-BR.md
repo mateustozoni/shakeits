@@ -35,6 +35,21 @@ get.sts
 | `.ts` | as mesmas tags dentro de um comentário `/** ... */` | Sim, bom para adotar aos poucos |
 | `.js` / `.mjs` | comentário JSDoc, tipos via `@param {T}` / `@returns {T}` | Sim, roda direto em Node, Bun ou Deno |
 
+## `@context`: o "porquê", sempre atualizado
+
+Além dos contratos, um bloco `@context` ... `@end` explica por que a função
+existe e do que ela depende, para a próxima pessoa ou modelo que mexer nela.
+Ele leva um carimbo (`@context #67e33ddc`) com a impressão digital do código e
+dos contratos. Se o código muda e o contexto não, o `shakeits check` avisa
+que o contexto está desatualizado.
+
+```console
+$ shakeits context arquivo.sts            # lista: faltando, sem carimbo, ok, desatualizado
+$ shakeits context --prompt arquivo.sts   # gera o prompt para a LLM reescrever o contexto
+$ shakeits context --stamp arquivo.sts    # depois de revisar, grava o carimbo novo
+$ shakeits check --require-context ...    # no CI: contexto faltando ou velho quebra o build
+```
+
 ## Como rodar
 
 Precisa de Rust e do [Z3](https://github.com/Z3Prover/z3) no `PATH`.

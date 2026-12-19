@@ -1,0 +1,21 @@
+// @context keeps the "why" next to the code, and `shakeits check` warns
+// when the code changes but the context does not.
+
+@context
+Discounts are in percent (0..100), never as a fraction. Checkout calls this
+after the coupon was validated, so `percent` is already in range; the
+contract still says so, because the next caller may not be checkout.
+@end
+@requires price >= 0 && percent >= 0 && percent <= 100
+@ensures result >= 0 && result <= price
+export function applyDiscount(price: number, percent: number): number {
+  return price - (price * percent) / 100;
+}
+
+@context
+Plain helper with no contract: @context works on any function, even
+outside the subset ShakeITS can prove.
+@end
+export function label(name: string): string {
+  return `Hello, ${name}`;
+}

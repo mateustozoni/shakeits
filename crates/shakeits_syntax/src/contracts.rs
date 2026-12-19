@@ -36,6 +36,65 @@ pub struct ContractText {
     pub param_types: Vec<(String, String)>,
     /// JSDoc `@returns {type}`.
     pub return_type: Option<String>,
+    /// Free-text `@context` block.
+    pub context: Option<ContextText>,
+}
+
+/// A `@context` block: prose for the next person or model that changes the
+/// function (why it exists, what it assumes, who relies on it).
+///
+/// ```text
+/// @context #3f2a91c0
+/// Prices are in cents. Called by checkout after the cart is locked, so
+/// the list never changes while we read it.
+/// @end
+/// ```
+///
+/// `#3f2a91c0` is a stamp: the fingerprint of the function's code and
+/// contracts when the context was last reviewed. When the code changes, the
+/// stamp no longer matches and `shakeits check` reports the context as stale,
+/// which pushes whoever changed the code to update the explanation too.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContextText {
+    pub text: String,
+    pub stamp: Option<String>,
+    /// Line of the `@context` tag.
+    pub line: u32,
+}
+
+impl ContextText {
+    fn start(rest: &str, line: u32) -> ContextText {
+        let rest = rest.trim();
+        let (stamp, text) = match rest.strip_prefix('#') {
+            Some(r) => {
+                let (s, t) = r.split_once(char::is_whitespace).unwrap_or((r, ""));
+                (Some(s.to_string()), t.trim())
+            }
+            None => (None, rest),
+        };
+        ContextText {
+            text: text.to_string(),
+            stamp,
+            line,
+        }
+    }
+
+    fn push_line(&mut self, line: &str) {
+        if !self.text.is_empty() {
+            self.text.push('\n');
+        }
+        self.text.push_str(line);
+    }
+}
+
+/// Lines that close a `@context` block.
+const CONTEXT_END: [&str; 4] = ["@end", "@endcontext", "@endcomment", "@end-context"];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Open {
+    Requires,
+    Ensures,
+    Context,
 }
 
 /// The `/** ... */` comment that directly precedes `stmt_start`, if any,
@@ -58,21 +117,29 @@ pub fn doc_comment_before<'s>(
 pub fn parse_tags(comment: &str, first_line: u32) -> ContractText {
     let body = comment.trim_start_matches("/**").trim_end_matches("*/");
     let mut out = ContractText::default();
-    // Which list the current (possibly multi-line) tag belongs to.
-    let mut current: Option<bool> = None; // Some(true) = requires, Some(false) = ensures
+    // Which tag the current (possibly multi-line) text belongs to.
+    let mut current: Option<Open> = None;
     for (i, raw) in body.lines().enumerate() {
         let line_no = first_line + i as u32;
         let line = raw.trim().trim_start_matches('*').trim();
+        if CONTEXT_END.contains(&line) {
+            current = None;
+            continue;
+        }
         if let Some(rest) = line.strip_prefix('@') {
             let (tag, expr) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             current = match tag {
                 "requires" | "pre" => {
                     out.requires.push((expr.trim().to_string(), line_no));
-                    Some(true)
+                    Some(Open::Requires)
                 }
                 "ensures" | "post" => {
                     out.ensures.push((expr.trim().to_string(), line_no));
-                    Some(false)
+                    Some(Open::Ensures)
+                }
+                "context" => {
+                    out.context = Some(ContextText::start(expr, line_no));
+                    Some(Open::Context)
                 }
                 "verify" => {
                     out.verify = true;
@@ -91,11 +158,15 @@ pub fn parse_tags(comment: &str, first_line: u32) -> ContractText {
                 }
                 _ => None,
             };
+        } else if current == Some(Open::Context) {
+            if let Some(c) = out.context.as_mut() {
+                c.push_line(line);
+            }
         } else if !line.is_empty() {
             let target = match current {
-                Some(true) => out.requires.last_mut(),
-                Some(false) => out.ensures.last_mut(),
-                None => None,
+                Some(Open::Requires) => out.requires.last_mut(),
+                Some(Open::Ensures) => out.ensures.last_mut(),
+                _ => None,
             };
             if let Some((text, _)) = target {
                 text.push(' ');
@@ -117,13 +188,17 @@ fn jsdoc_type(text: &str) -> Option<(String, String)> {
 /// Result of [`strip_native`].
 #[derive(Debug, Default)]
 pub struct Stripped {
-    /// The source with every contract line replaced by spaces.
+    /// The source with every contract line replaced by spaces (for parsing).
     pub source: String,
+    /// Output of `shakeits build`: like `source`, but `@context` blocks
+    /// become `/** ... */` comments, so editors still show them. Same number
+    /// of lines as the input.
+    pub built: String,
     /// Contracts keyed by the byte offset of the declaration they precede.
     pub contracts: HashMap<u32, ContractText>,
 }
 
-const TAGS: [&str; 5] = ["requires", "ensures", "pre", "post", "verify"];
+const TAGS: [&str; 6] = ["requires", "ensures", "pre", "post", "verify", "context"];
 
 /// Find ShakeITS-syntax contract lines (outside comments), blank them out and
 /// attach each block to the next non-blank line.
@@ -137,7 +212,9 @@ const TAGS: [&str; 5] = ["requires", "ensures", "pre", "post", "verify"];
 /// tsc-rs or oxc) so contracts become real syntax nodes.
 pub fn strip_native(src: &str) -> Stripped {
     let mut out = src.as_bytes().to_vec();
+    let mut built = String::with_capacity(src.len());
     let mut contracts = HashMap::new();
+    let mut in_context = false;
     let mut pending = ContractText::default();
     let mut has_pending = false;
     let mut in_block_comment = false;
@@ -150,10 +227,27 @@ pub fn strip_native(src: &str) -> Stripped {
         let start = offset;
         offset += line.len();
         let trimmed = line.trim();
+        let indent = &line[..line.len() - line.trim_start().len()];
+        let newline = &line[line.trim_end_matches(['\n', '\r']).len()..];
 
         if in_block_comment {
             if trimmed.contains("*/") {
                 in_block_comment = false;
+            }
+            built.push_str(line);
+            continue;
+        }
+
+        if in_context {
+            blank(&mut out, start, line.len());
+            if CONTEXT_END.contains(&trimmed) {
+                in_context = false;
+                built.push_str(&format!("{indent} */{newline}"));
+            } else {
+                if let Some(c) = pending.context.as_mut() {
+                    c.push_line(trimmed);
+                }
+                built.push_str(&format!("{indent} * {}{newline}", comment_safe(trimmed)));
             }
             continue;
         }
@@ -171,6 +265,7 @@ pub fn strip_native(src: &str) -> Stripped {
                 continuing = None;
             }
             blank(&mut out, start, line.len());
+            built.push_str(newline);
             continue;
         }
 
@@ -180,6 +275,26 @@ pub fn strip_native(src: &str) -> Stripped {
                 let expr = expr.trim().to_string();
                 match tag {
                     "verify" => pending.verify = true,
+                    "context" => {
+                        let c = ContextText::start(&expr, line_no);
+                        built.push_str(&format!(
+                            "{indent}/** @context{}{}{newline}",
+                            c.stamp
+                                .as_ref()
+                                .map(|s| format!(" #{s}"))
+                                .unwrap_or_default(),
+                            if c.text.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" {}", comment_safe(&c.text))
+                            },
+                        ));
+                        pending.context = Some(c);
+                        in_context = true;
+                        has_pending = true;
+                        blank(&mut out, start, line.len());
+                        continue;
+                    }
                     "requires" | "pre" => {
                         continuing = clause_continues(&expr).then_some(true);
                         pending.requires.push((expr, line_no));
@@ -191,17 +306,20 @@ pub fn strip_native(src: &str) -> Stripped {
                 }
                 has_pending = true;
                 blank(&mut out, start, line.len());
+                built.push_str(newline);
                 continue;
             }
         }
 
+        built.push_str(line);
         if trimmed.is_empty() {
             continue;
         }
         if has_pending {
             let lead = line.len() - line.trim_start().len();
             let mut c = std::mem::take(&mut pending);
-            c.verify = true;
+            // A context-only block documents; it does not opt in to proofs.
+            c.verify |= !c.requires.is_empty() || !c.ensures.is_empty();
             contracts.insert((start + lead) as u32, c);
             has_pending = false;
         }
@@ -214,7 +332,16 @@ pub fn strip_native(src: &str) -> Stripped {
     }
 
     let source = String::from_utf8(out).expect("only ASCII bytes were replaced");
-    Stripped { source, contracts }
+    Stripped {
+        source,
+        built,
+        contracts,
+    }
+}
+
+/// Keep `*/` inside context text from closing the generated comment.
+fn comment_safe(text: &str) -> String {
+    text.replace("*/", "*\\/")
 }
 
 /// Replace a line's bytes with spaces, keeping the newline.
@@ -249,6 +376,9 @@ impl ContractText {
         self.requires.extend(other.requires);
         self.ensures.extend(other.ensures);
         self.verify |= other.verify;
+        if other.context.is_some() {
+            self.context = other.context;
+        }
         self.param_types.extend(other.param_types);
         if other.return_type.is_some() {
             self.return_type = other.return_type;
@@ -288,6 +418,37 @@ mod tests {
     fn class_decorators_are_not_contracts() {
         let src = "@Component\nclass A {}\n";
         assert_eq!(strip_native(src).source, src);
+    }
+
+    #[test]
+    fn native_context_block() {
+        let src = "@context #abcd1234 Why this exists.\nSecond line, with a */ inside.\n@end\n@requires x > 0\nfunction f(x: number): number { return x; }\n";
+        let s = strip_native(src);
+        assert_eq!(s.source.lines().count(), src.lines().count());
+        assert_eq!(s.built.lines().count(), src.lines().count());
+        assert!(s.built.starts_with("/** @context #abcd1234 Why this exists.\n * Second line, with a *\\/ inside.\n */\n\nfunction f"), "{}", s.built);
+        let c = s.contracts.values().next().unwrap();
+        assert_eq!(
+            c.context,
+            Some(ContextText {
+                text: "Why this exists.\nSecond line, with a */ inside.".into(),
+                stamp: Some("abcd1234".into()),
+                line: 1
+            })
+        );
+        assert_eq!(c.requires.len(), 1);
+    }
+
+    #[test]
+    fn jsdoc_context_until_next_tag() {
+        let c = parse_tags(
+            "/**\n * @context\n *   Prices are in cents.\n *   Never negative.\n * @requires x >= 0\n */",
+            1,
+        );
+        let ctx = c.context.unwrap();
+        assert_eq!(ctx.text, "Prices are in cents.\nNever negative.");
+        assert_eq!((ctx.stamp, ctx.line), (None, 2));
+        assert_eq!(c.requires.len(), 1);
     }
 
     #[test]
