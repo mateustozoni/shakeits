@@ -1,3 +1,4 @@
 /target
 *.smt2
 node_modules/
+npm/shakeits/vendor/
