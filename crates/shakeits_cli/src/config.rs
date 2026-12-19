@@ -18,6 +18,8 @@ pub struct Config {
     pub require_context: Option<bool>,
     /// `[check] strict`: report TypeScript holes (see `shakeits check --strict`).
     pub strict: Option<bool>,
+    /// `[check] float`: model `number` as an IEEE 754 double (see `shakeits check --float`).
+    pub float: Option<bool>,
 }
 
 pub fn parse(text: &str) -> Result<Config, String> {
@@ -53,6 +55,9 @@ pub fn parse(text: &str) -> Result<Config, String> {
             }
             ("check", "strict") => {
                 cfg.strict = Some(parse_bool(value).ok_or_else(|| at("expected true or false"))?)
+            }
+            ("check", "float") => {
+                cfg.float = Some(parse_bool(value).ok_or_else(|| at("expected true or false"))?)
             }
             // Unknown keys are ignored so newer config files still load.
             _ => {}
@@ -174,6 +179,13 @@ mod tests {
         let c = parse("[check]\nstrict = true\n").unwrap();
         assert_eq!(c.strict, Some(true));
         assert!(parse("[check]\nstrict = 1\n").is_err());
+    }
+
+    #[test]
+    fn float_key() {
+        let c = parse("[check]\nfloat = true\n").unwrap();
+        assert_eq!(c.float, Some(true));
+        assert!(parse("[check]\nfloat = yes\n").is_err());
     }
 
     #[test]

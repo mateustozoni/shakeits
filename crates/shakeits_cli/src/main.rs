@@ -13,7 +13,7 @@ use shakeits_syntax::ir::ContextStatus;
 use shakeits_syntax::prompts::context_prompt;
 use shakeits_syntax::strict::strict_findings;
 use shakeits_syntax::{Lang, build, parse_module_as, stamp_contexts};
-use shakeits_verify::{Verdict, check, plan};
+use shakeits_verify::{Verdict, check, plan_with};
 
 const USAGE: &str = "\
 shakeits: prove TypeScript/JavaScript functions meet their contracts (research preview)
@@ -41,6 +41,8 @@ OPTIONS (check):
     --require-context    fail when a verified function's @context is missing or stale
     --strict             also fail on TypeScript holes: any, `as` casts, non-null `!`,
                          @ts-ignore, eval, declare (see README, \"Strict mode\")
+    --float              model `number` as an IEEE 754 double (NaN, Infinity, rounding)
+                         instead of a real (see README, \"Floating point\")
 
 Settings can also live in shakeits.toml (found from the current directory upward);
 flags and $SHAKEITS_Z3 win over it. `shakeits init` writes a starter file.
@@ -181,6 +183,7 @@ fn run_check(args: &[String]) -> ExitCode {
     let mut lean_names = std::collections::HashSet::new();
     let mut require_context = cfg.require_context.unwrap_or(false);
     let mut strict = cfg.strict.unwrap_or(false);
+    let mut float = cfg.float.unwrap_or(false);
     let mut json = false;
     let mut files = Vec::new();
     let mut it = args.iter();
@@ -193,6 +196,7 @@ fn run_check(args: &[String]) -> ExitCode {
             "--lean-all" => lean_all = true,
             "--require-context" => require_context = true,
             "--strict" => strict = true,
+            "--float" => float = true,
             "--json" => json = true,
             f => files.push(f.to_string()),
         }
@@ -258,7 +262,7 @@ fn run_check(args: &[String]) -> ExitCode {
                 }
             }
         }
-        for f in plan(&module) {
+        for f in plan_with(&module, shakeits_verify::Options { float }) {
             let mut jfn = jsonout::FunctionReport::new(&f.name, f.line as u64);
             let obligations = match f.obligations {
                 Err(e) => {

@@ -21,6 +21,15 @@ out=$($bin check examples/bugs.sts || true)
 echo "$out"
 echo "$out" | grep -q " 6 failed" || { echo "bugs.sts: expected 6 failures"; exit 1; }
 
+# Floats: every property holds over reals; in --float mode the first two fail
+# (rounding) and the bounded ones are still proved.
+$bin check examples/floats.sts
+out=$($bin check --float examples/floats.sts || true)
+echo "$out"
+echo "$out" | grep -q " 2 failed" || { echo "floats.sts: expected 2 failures with --float"; exit 1; }
+echo "$out" | grep -q "✗ addThenSubtract" || { echo "floats.sts: addThenSubtract should fail with --float"; exit 1; }
+echo "$out" | grep -q "✓ clamp" || { echo "floats.sts: clamp should prove with --float"; exit 1; }
+
 out=$($bin check examples/safe_index_jsdoc.ts || true)
 echo "$out" | grep -q "✓ at " || { echo "safe_index_jsdoc.ts: at should prove"; exit 1; }
 echo "$out" | grep -q "✗ atMissingIntegerCheck" || { echo "safe_index_jsdoc.ts: missing integer check should fail"; exit 1; }

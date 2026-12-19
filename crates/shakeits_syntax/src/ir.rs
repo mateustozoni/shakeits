@@ -9,7 +9,8 @@ pub type Line = u32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ty {
-    /// TS `number`. ASSUMPTION (v0): modelled as a mathematical real, see docs/DESIGN.md.
+    /// TS `number`. A mathematical real by default, an IEEE 754 double with
+    /// `--float` (docs/DESIGN.md A2, A20).
     Number,
     Boolean,
     /// TS `number[]`, read-only in v0.
@@ -75,6 +76,10 @@ pub enum ExprKind {
     Index(Box<Expr>, Box<Expr>),
     /// `Number.isInteger(e)`
     IsInteger(Box<Expr>),
+    /// `Number.isNaN(e)`
+    IsNaN(Box<Expr>),
+    /// `Number.isFinite(e)`
+    IsFinite(Box<Expr>),
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     /// `c ? a : b`

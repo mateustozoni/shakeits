@@ -48,8 +48,7 @@ lets recursion through, at the price of proving partial correctness only.
 - **A2. `number` is a mathematical real** (SMT `Real`). This is unsound for
   floating point: rounding, `NaN`, `±Infinity` and `-0` are not modelled.
   Division by zero is ruled out by an obligation precisely because `Infinity`
-  is not in the model. Moving to SMT `FloatingPoint` (or an `int` refinement
-  for safe integers) is planned.
+  is not in the model. `--float` replaces this with IEEE 754 doubles (A20).
 - **A3. `number[]` is an immutable SMT array plus a length `>= 0`.** Reading
   `xs[i]` requires `Number.isInteger(i) && 0 <= i < xs.length`; holes and
   sparse arrays are not modelled.
@@ -161,6 +160,32 @@ lets recursion through, at the price of proving partial correctness only.
   this gap (running Lean, rejecting `sorry` and axioms, re-checking the
   statement against the obligation) is future work. Obligations that mention
   strings (A16) are not translated yet: `--emit-lean` warns and skips them.
+
+- **A20. Opt-in IEEE 754 mode (`--float`, `[check] float`, MCP `float`).** It
+  is one switch per run, not a per-function tag, so a file is never half in one
+  model and the cross-function `@requires`/`@ensures` stay in one sort.
+  Modelled: `number` is `(_ FloatingPoint 11 53)` with rounding mode RNE;
+  `+ - * /` are `fp.add/sub/mul/div`; unary minus is `fp.neg`; `<`, `<=`, `>`,
+  `>=`, `===`, `!==` are `fp.lt/leq/gt/geq/eq` (so `NaN !== NaN` and
+  `0 === -0`, as in JS; `Object.is` is not modelled); literals are exact bit
+  patterns; `NaN`, `Infinity`, `-0`; `Number.isNaN`, `Number.isFinite`,
+  `Number.isInteger` (finite and equal to its truncation). Division by zero is
+  not an obligation in float mode: it yields `±Infinity`/`NaN`, which are
+  values now. It remains an obligation in Real mode. Still exact integers
+  (SMT `Int`): `.length`, `str.indexOf`, integer-valued literals and
+  arithmetic on them. They convert to doubles exactly (lengths and the 9e15
+  literal cap are below 2^53) but `Int` arithmetic does not wrap or round, so
+  an integer-literal product beyond 2^53 is wrong. Parameters and returns
+  declared `Number.isInteger` are still doubles (no `Int` sort in float mode).
+  Indexing with a double requires proving it is an integer in `[0, length)`
+  (`fp.roundToIntegral` equals itself, not infinite), then uses
+  `to_int(fp.to_real x)`. `forall`/`exists` ranges compare doubles to the Int
+  bound variable. Not modelled: `Math.*`, `%`, `**`, `toFixed`, `parseFloat`,
+  number-to-string conversion, `Object.is`, NaN payloads, and anything outside
+  doubles (x87 extended precision, `float32` via `Math.fround`). Z3's
+  bit-blasting makes `fp.mul`/`fp.div` goals slow (`x * 0.1 * 10 === x`
+  times out at 10 s), so keep contracts bounded and small. Lean export is not
+  implemented for `FloatingPoint`.
 
 ## Open questions
 

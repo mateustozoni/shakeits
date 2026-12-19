@@ -215,6 +215,34 @@ code was written against. What it does not guarantee: see
 [DESIGN.md, A15](docs/DESIGN.md). In particular, imported modules are not
 checked, and `tsc` still has to pass.
 
+## Floating point (IEEE 754)
+
+By default a `number` is a mathematical real, so `(a + b) - b === a` and
+`x + 1 > x` are provable. In JavaScript they are not (`1e16 + 1 === 1e16`).
+Opt in to IEEE 754 doubles for a whole run:
+
+```sh
+shakeits check --float examples/floats.sts
+```
+
+or put `float = true` under `[check]` in `shakeits.toml`, or pass
+`"float": true` to the MCP `shakeits_check` tool. It is a per-run switch, not a
+per-function tag, so a file is always checked under one model.
+
+In float mode `number` is `Float64` (round to nearest, ties to even), `+ - * /`
+round, `<`, `<=`, `===` follow JavaScript (`NaN !== NaN`, `0 === -0`), and
+contracts can use `Number.isNaN(x)`, `Number.isFinite(x)`, `NaN`, `Infinity`.
+Counterexamples print as JavaScript would (`NaN`, `-Infinity`, `-0`,
+`1.0000000000000002`). Division by zero is no longer an obligation (it gives
+`Infinity` or `NaN`, which are now in the model). An array index that is a
+float must be proved to be an integer in range, as before; `.length` and
+integer literals stay exact integers. The same file that proves over reals
+often fails here (see `examples/floats.sts`): the usual fix is a contract like
+`Number.isFinite(x) && -1e6 <= x && x <= 1e6`. Floating-point solving is
+slower: multiplication-heavy goals can time out (raise `--timeout`). See
+[DESIGN.md, A20](docs/DESIGN.md) for exactly what is and is not modelled.
+`--emit-lean` does not translate float obligations.
+
 ## What gets checked
 
 For every function with a contract (or tagged `@verify`), ShakeITS proves:
@@ -222,7 +250,8 @@ For every function with a contract (or tagged `@verify`), ShakeITS proves:
 - each `@ensures` holds on every `return`, assuming the `@requires`;
 - every array read `xs[i]` uses an integer index within bounds (in JS an
   out-of-bounds read silently gives `undefined`);
-- no division by zero (in JS it silently gives `Infinity` or `NaN`);
+- no division by zero (in JS it silently gives `Infinity` or `NaN`); not in
+  [float mode](#floating-point-ieee-754), where those values are modelled;
 - every `console.assert(...)` holds (as a proof, not a runtime check);
 - every call to another function satisfies that function's `@requires`, and
   then only that function's `@ensures` is assumed about the result. Bodies are
@@ -367,9 +396,12 @@ clean `lake build` with no `sorry` is your evidence, not ShakeITS's output.
 
 v0 is a working skeleton, not a sound verifier for real code yet:
 
-- **`number` is modelled as a mathematical real.** Floating-point rounding,
-  `NaN`, `Infinity` and `-0` are ignored, so a proof about `0.1 + 0.2` can be
-  wrong. IEEE 754 modelling is on the roadmap.
+- **`number` is modelled as a mathematical real** unless you pass `--float`.
+  In the default mode floating-point rounding, `NaN`, `Infinity` and `-0` are
+  ignored, so a proof about `0.1 + 0.2` can be wrong. Float mode
+  ([above](#floating-point-ieee-754)) is slower, does not model `Math.*`,
+  `%`, `**`, `toFixed` or integer-valued overflow past 2^53, and has no Lean
+  export.
 - Only `number`, `boolean`, `string`, `number[]` / `readonly number[]`,
   `void` and immutable objects of those. No classes, generics, unions,
   optional fields, arrays of strings or objects, or object equality.
@@ -388,8 +420,9 @@ v0 is a working skeleton, not a sound verifier for real code yet:
    so contracts are real syntax, type-checked like any expression, with an LSP.
 2. ~~Strict mode that rejects `any`, casts and other holes in TypeScript's types.~~
    Done: see [Strict mode](#strict-mode).
-3. ~~Strings, objects and immutable records.~~ Done: see
-   [Strings and objects](#strings-and-objects). Open: IEEE 754 numbers.
+3. ~~Strings, objects and immutable records; IEEE 754 numbers.~~ Done: see
+   [Strings and objects](#strings-and-objects) and
+   [Floating point](#floating-point-ieee-754) (opt-in, `--float`).
 4. Lean 4 back end for obligations Z3 can't do, with proofs written by agents.
    Export is done (see [above](#hard-obligations-lean-4)); checking finished
    proofs back is not.

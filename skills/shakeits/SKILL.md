@@ -121,7 +121,7 @@ bound. The fix is in the code (restore `d > hi ? hi : d`), not in the
 
 | In code | In a clause |
 | --- | --- |
-| `number` | a mathematical real (floating point rounding, `NaN` and `Infinity` are ignored) |
+| `number` | a mathematical real (floating point rounding, `NaN` and `Infinity` are ignored); with `shakeits check --float` (or `"float": true` over MCP) an IEEE 754 double, where `Number.isNaN(x)`, `Number.isFinite(x)`, `NaN` and `Infinity` are available and division by zero is not an obligation |
 | `boolean` | a boolean |
 | `number[]`, `readonly number[]` | an array; `xs.length`, `xs[i]` |
 | `string` | an SMT string of UTF-16 code units; `s.length`, `s[i]`, `s.charAt(i)`, `startsWith`, `endsWith`, `includes`, `indexOf`, `slice(a, b)`, `+`, `===`, `<` |
