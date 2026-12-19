@@ -81,6 +81,11 @@ export function get(xs, index) {
 
 All three become the same internal representation and the same proofs.
 
+You can also annotate a single top-level `const` arrow function with an
+expression or block body. See [native contracts](examples/arrows.sts) and
+[JavaScript with JSDoc](examples/arrows.js). Use a separate declaration
+for each function. An unsupported binding with a contract produces an error.
+
 ## `@context`: the "why", kept in sync with the code
 
 Contracts say *what* a function guarantees. A `@context` block says *why* it

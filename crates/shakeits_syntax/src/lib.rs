@@ -1,7 +1,7 @@
 //! ShakeITS front end.
 //!
 //! Parses a `.sts`, `.ts` or `.js` file with [oxc](https://oxc.rs), finds top-level
-//! function declarations, reads their JSDoc contracts and lowers the
+//! function declarations and single `const` arrows, reads their contracts and lowers the
 //! verifiable subset into [`ir`].
 //!
 //! Contracts are ShakeITS's own syntax, written above the function:
@@ -29,12 +29,15 @@ pub mod typecheck;
 use std::cell::RefCell;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Class, Declaration, ExportDefaultDeclarationKind, Function, Statement};
+use oxc_ast::ast::{
+    Class, Declaration, ExportDefaultDeclarationKind, Statement, VariableDeclarationKind,
+};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
 pub use ctxwrite::{clean_context_text, write_contexts};
 use ir::{LowerError, Module};
+use sites::Callable;
 
 /// Which flavour of source file this is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,17 +74,24 @@ pub fn parse_module(source: &str) -> Module {
 }
 
 /// Entry points shared by native attachment and lowering.
-fn top_level_function<'a>(stmt: &'a Statement<'a>) -> Option<&'a Function<'a>> {
-    match stmt {
-        Statement::FunctionDeclaration(f) => Some(f),
-        Statement::ExportDeclaration(e) => match &e.declaration {
-            Declaration::FunctionDeclaration(f) => Some(f),
-            _ => None,
-        },
-        Statement::ExportDefaultDeclaration(e) => match &e.declaration {
-            ExportDefaultDeclarationKind::FunctionDeclaration(f) if f.id.is_some() => Some(f),
-            _ => None,
-        },
+fn top_level_function<'a>(stmt: &'a Statement<'a>) -> Option<Callable<'a>> {
+    let decl = match stmt {
+        Statement::ExportDeclaration(e) => &e.declaration,
+        Statement::ExportDefaultDeclaration(e) => {
+            return match &e.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) if f.id.is_some() => {
+                    Some(Callable::function(f))
+                }
+                _ => None,
+            };
+        }
+        other => other.as_declaration()?,
+    };
+    match decl {
+        Declaration::FunctionDeclaration(f) => Some(Callable::function(f)),
+        Declaration::VariableDeclaration(v) if v.kind == VariableDeclarationKind::Const => {
+            Callable::binding(v).filter(|f| f.arrow)
+        }
         _ => None,
     }
 }
@@ -91,6 +101,10 @@ fn top_level_class<'a>(stmt: &'a Statement<'a>) -> Option<&'a Class<'a>> {
         Statement::ClassDeclaration(c) => Some(c),
         Statement::ExportDeclaration(e) => match &e.declaration {
             Declaration::ClassDeclaration(c) => Some(c),
+            _ => None,
+        },
+        Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+            ExportDefaultDeclarationKind::ClassDeclaration(c) if c.id.is_some() => Some(c),
             _ => None,
         },
         _ => None,
@@ -168,40 +182,55 @@ fn parse_source(source: &str, lang: Lang) -> Result<Module, Vec<LowerError>> {
         }
     }
 
+    let mut docs = contracts::index_docs(source, &ret.program.comments, &lines);
     for stmt in &ret.program.body {
+        let span = stmt.span();
+        let (doc_line, mut contract) = docs.remove(&span.start).unwrap_or_default();
+        if let Some(c) = native.remove(&span.start) {
+            contract.merge(c);
+        }
         if let Some(class) = top_level_class(stmt) {
-            let doc =
-                contracts::doc_comment_before(source, &ret.program.comments, stmt.span().start);
-            let mut contract = doc
-                .map(|(text, start)| contracts::parse_tags(text, lines.line(start)))
-                .unwrap_or_default();
-            if let Some(c) = native.remove(&stmt.span().start) {
-                contract.merge(c);
-            }
             let loops = lower::LoopCtx {
                 native: RefCell::new(&mut native),
                 comments: &ret.program.comments,
                 source,
             };
-            let (fns, errs) = lower::lower_class(class, &contract, &lines, &loops, &types);
+            let (fns, errs) =
+                lower::lower_class(class, &contract, &lines, &loops, &types, &mut docs);
             module.functions.extend(fns);
             module.errors.extend(errs);
             continue;
         }
         let Some(func) = top_level_function(stmt) else {
+            if contract.verify || !contract.decreases.is_empty() || !contract.invariants.is_empty()
+            {
+                let message = match stmt {
+                    Statement::ExportDefaultDeclaration(_) => {
+                        "contracts on default exports require a named function or class declaration"
+                    }
+                    _ => {
+                        "unsupported contract target: use a named top-level function or a single `const` arrow binding"
+                    }
+                };
+                module.errors.push(LowerError {
+                    line: contract.native_line.unwrap_or(doc_line),
+                    message: message.into(),
+                });
+            }
             continue;
         };
-        let doc = contracts::doc_comment_before(source, &ret.program.comments, stmt.span().start);
-        let mut contract = doc
-            .map(|(text, start)| contracts::parse_tags(text, lines.line(start)))
-            .unwrap_or_default();
-        if let Some(c) = native.remove(&stmt.span().start) {
-            contract.merge(c);
+        if let Some((_, line)) = contract.invariants.first() {
+            module.errors.push(LowerError {
+                line: *line,
+                message: "`@invariant` belongs on a class or loop".into(),
+            });
         }
         // The same tag can annotate a loop. Only a measure on the function
         // itself opts that function into verification (A10, A25).
         contract.verify |= !contract.decreases.is_empty();
-        let span = stmt.span();
+        if func.arrow && !contract.verify && contract.context.is_none() {
+            continue;
+        }
         let code = &source[span.start as usize..span.end as usize];
         module.docs.push(ir::FunctionDoc {
             name: func
@@ -225,12 +254,16 @@ fn parse_source(source: &str, lang: Lang) -> Result<Module, Vec<LowerError>> {
             source,
         };
         let lowered = lower::lower_function(
-            func,
+            &func,
             &contract,
             &lines,
             &loops,
             &types,
-            &lower::Site::Function,
+            &if func.arrow {
+                lower::Site::Arrow
+            } else {
+                lower::Site::Function
+            },
             None,
         );
         match lowered {
@@ -238,6 +271,15 @@ fn parse_source(source: &str, lang: Lang) -> Result<Module, Vec<LowerError>> {
             // Functions that did not opt in may use any TypeScript at all.
             Err(e) if contract.verify => module.errors.push(e),
             Err(_) => {}
+        }
+    }
+    contracts::exclude_loop_docs(&ret.program, source, &mut docs);
+    for (line, c) in docs.into_values() {
+        if c.verify || !c.decreases.is_empty() || !c.invariants.is_empty() {
+            module.errors.push(LowerError {
+                line,
+                message: "unattached contract: place it directly above a named top-level function, single `const` arrow or class method".into(),
+            });
         }
     }
     for (offset, c) in native {

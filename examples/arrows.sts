@@ -1,0 +1,11 @@
+// A contract on an expression body and one on a block that calls it.
+@ensures result >= 0
+@ensures result === (x < 0 ? -x : x)
+export const magnitudeOf = (x: number): number => x < 0 ? -x : x;
+
+@requires limit >= 0
+@ensures result >= 0 && result <= limit
+export const capped = (x: number, limit: number): number => {
+  const value = magnitudeOf(x);
+  return value > limit ? limit : value;
+};
