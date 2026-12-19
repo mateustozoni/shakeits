@@ -1,4 +1,4 @@
-# ShakeITS
+# ShakeITS - Rattle but TypeScript ready
 
 > [!WARNING]
 > **ShakeITS is a research preview.** It is experimental and unsound in known
