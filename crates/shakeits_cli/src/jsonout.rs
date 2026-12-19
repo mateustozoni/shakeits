@@ -14,8 +14,8 @@ pub struct Summary {
 
 pub struct FileReport {
     pub path: String,
-    /// (line, message) parse or contract errors.
-    pub errors: Vec<(u64, String)>,
+    /// (line, optional UTF-16 column, message) parse or contract errors.
+    pub errors: Vec<(u64, Option<u32>, String)>,
     pub functions: Vec<FunctionReport>,
     /// Functions outside the verified set whose @context is stale.
     pub stale_context: Vec<String>,
@@ -123,7 +123,13 @@ pub fn report(version: &str, ok: bool, s: &Summary, files: &[FileReport]) -> Val
         },
         "files": files.iter().map(|f| json!({
             "path": f.path,
-            "errors": f.errors.iter().map(|(l, m)| json!({"line": l, "message": m})).collect::<Vec<_>>(),
+            "errors": f.errors.iter().map(|(l, col, m)| {
+                let mut error = json!({"line": l, "message": m});
+                if let Some(column) = col {
+                    error["column"] = json!(column);
+                }
+                error
+            }).collect::<Vec<_>>(),
             "stale_context": f.stale_context,
             "strict": f.strict.iter().map(|x| json!({"line": x.line, "rule": x.rule, "message": x.message})).collect::<Vec<_>>(),
             "functions": f.functions.iter().map(function).collect::<Vec<_>>(),
@@ -138,7 +144,8 @@ mod tests {
     #[test]
     fn report_shape() {
         let mut file = FileReport::new("a.sts");
-        file.errors.push((3, "bad".into()));
+        file.errors.push((3, None, "bad".into()));
+        file.errors.push((5, Some(8), "wrong type".into()));
         file.strict.push(StrictFinding {
             line: 4,
             rule: "no-any",
@@ -177,6 +184,8 @@ mod tests {
         assert_eq!(fns[0]["obligations"][2]["reason"], "timeout");
         assert_eq!(fns[1]["status"], "skipped");
         assert_eq!(v["files"][0]["errors"][0]["line"], 3);
+        assert!(v["files"][0]["errors"][0].get("column").is_none());
+        assert_eq!(v["files"][0]["errors"][1]["column"], 8);
         assert_eq!(v["files"][0]["strict"][0]["rule"], "no-any");
         assert_eq!(v["files"][0]["strict"][0]["line"], 4);
     }

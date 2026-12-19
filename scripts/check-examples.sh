@@ -88,10 +88,32 @@ echo "examples OK"
 # Contract type-checking (experimental): only when a checker is available
 # (SHAKEITS_TSC, or the shakeits-tsc helper built from crates/shakeits_tscheck).
 if [ -n "${SHAKEITS_TSC:-}" ] || command -v shakeits-tsc > /dev/null; then
-  $bin check --typecheck-contracts examples/safe_index.sts examples/abs_clamp.sts examples/loops.sts examples/strings.sts examples/strings2.sts examples/objects.sts
+  $bin check --typecheck-contracts examples/safe_index.sts examples/abs_clamp.sts examples/loops.sts examples/strings.sts examples/strings2.sts examples/objects.sts examples/unions.sts examples/loops.js examples/arrays.js
   out=$($bin check --typecheck-contracts examples/typo_contract.ts || true)
   echo "$out"
-  echo "$out" | grep -q "TS2551" || { echo "typo_contract.ts: expected TS2551"; exit 1; }
+  echo "$out" | grep -q "typo_contract.ts:6:17: .*TS2551" || { echo "typo_contract.ts: expected TS2551 on the property"; exit 1; }
+  tmp=$(mktemp -d)
+  cat > "$tmp/predicates.mjs" <<'EOS'
+/** @param {number[]} xs
+ * @returns {number}
+ * @requires xs.length
+ * @ensures result
+ */
+export function bad(xs) {
+  // @invariant i
+  for (let i = 0; i < xs.length; i++) {}
+  return xs.length;
+}
+EOS
+  out=$($bin check --typecheck-contracts "$tmp/predicates.mjs" || true)
+  rm -f "$tmp/predicates.mjs"
+  rmdir "$tmp"
+  for tag in requires ensures invariant; do
+    echo "$out" | grep -q "@$tag of bad: TS.*boolean" || { echo "predicates.mjs: expected boolean error for @$tag"; exit 1; }
+  done
+  if SHAKEITS_TSC=true $bin check --typecheck-contracts examples/safe_index.sts > /dev/null 2>&1; then
+    echo "a no-op checker must not pass"; exit 1
+  fi
 else
   echo "skipping --typecheck-contracts examples (no shakeits-tsc helper)"
 fi
