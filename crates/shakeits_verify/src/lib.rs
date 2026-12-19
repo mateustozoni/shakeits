@@ -47,6 +47,8 @@ pub struct FunctionPlan {
     pub obligations: Result<Vec<Obligation>, LowerError>,
     /// Number of loops in the function.
     pub loops: usize,
+    /// True when the function is part of a call cycle (recursive).
+    pub recursive: bool,
     /// True when, given that the obligations are proved, every execution
     /// terminates: each loop has a `@decreases`, and no callee can loop
     /// forever or recurse (docs/DESIGN.md A24). Only meaningful when
@@ -90,6 +92,7 @@ pub fn plan_with(module: &Module, opts: Options) -> Vec<FunctionPlan> {
                     Ok(body) => Gen::new(&funcs, f, opts.float).run(f, body),
                 },
                 loops: f.body.as_ref().map_or(0, |b| count_loops(b)),
+                recursive: !scc_of(&f.name, &funcs).is_empty(),
                 terminates: gap.is_none(),
                 termination_gap: gap,
             }
@@ -108,10 +111,114 @@ fn count_loops(stmts: &[Stmt]) -> usize {
         .sum()
 }
 
+/// The names of all functions called in `stmts`, in source order.
+fn collect_calls(stmts: &[Stmt], out: &mut Vec<String>) {
+    fn expr(e: &Expr, out: &mut Vec<String>) {
+        match &e.kind {
+            ExprKind::Call(n, args) => {
+                out.push(n.clone());
+                args.iter().for_each(|a| expr(a, out));
+            }
+            ExprKind::Length(a)
+            | ExprKind::IsInteger(a)
+            | ExprKind::IsNaN(a)
+            | ExprKind::IsFinite(a)
+            | ExprKind::Unary(_, a)
+            | ExprKind::Field(a, _) => expr(a, out),
+            ExprKind::Object(fs) => fs.iter().for_each(|(_, a)| expr(a, out)),
+            ExprKind::Method(a, _, args) => {
+                expr(a, out);
+                args.iter().for_each(|a| expr(a, out));
+            }
+            ExprKind::Math(_, args) => args.iter().for_each(|a| expr(a, out)),
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+                expr(a, out);
+                expr(b, out);
+            }
+            ExprKind::Cond(a, b, c) => {
+                expr(a, out);
+                expr(b, out);
+                expr(c, out);
+            }
+            ExprKind::Quant { lo, hi, body, .. } => {
+                expr(lo, out);
+                expr(hi, out);
+                expr(body, out);
+            }
+            _ => {}
+        }
+    }
+    for s in stmts {
+        match s {
+            Stmt::Let { init: e, .. }
+            | Stmt::Assign { value: e, .. }
+            | Stmt::Assert { cond: e, .. }
+            | Stmt::Return { value: Some(e), .. } => expr(e, out),
+            Stmt::Store { index, value, .. } => {
+                expr(index, out);
+                expr(value, out);
+            }
+            Stmt::Push { value, .. } => expr(value, out),
+            Stmt::If {
+                cond, then, els, ..
+            } => {
+                expr(cond, out);
+                collect_calls(then, out);
+                collect_calls(els, out);
+            }
+            Stmt::While {
+                cond, body, step, ..
+            } => {
+                expr(cond, out);
+                collect_calls(body, out);
+                collect_calls(step, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The functions `f` calls directly, among those in `funcs`.
+fn callees(f: &Function, funcs: &HashMap<&str, &Function>) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(b) = &f.body {
+        collect_calls(b, &mut names);
+    }
+    names.retain(|n| funcs.contains_key(n.as_str()));
+    names.dedup();
+    names
+}
+
+/// The names reachable from `f` by one or more calls.
+fn reachable(f: &str, funcs: &HashMap<&str, &Function>) -> HashSet<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut todo = callees(funcs[f], funcs);
+    while let Some(n) = todo.pop() {
+        if seen.insert(n.clone()) {
+            todo.extend(callees(funcs[n.as_str()], funcs));
+        }
+    }
+    seen
+}
+
+/// The functions in the same strongly connected component of the call graph
+/// as `f` (including `f`), or none when `f` is not recursive.
+fn scc_of(f: &str, funcs: &HashMap<&str, &Function>) -> HashSet<String> {
+    let from_f = reachable(f, funcs);
+    if !from_f.contains(f) {
+        return HashSet::new();
+    }
+    from_f
+        .into_iter()
+        .filter(|g| g == f || reachable(g, funcs).contains(f))
+        .collect()
+}
+
 /// The first reason `f` may not terminate, if any: a loop without
-/// `@decreases`, recursion, or a callee with one of those (docs/DESIGN.md A24).
+/// `@decreases`, recursion without a `@decreases` on every function of the
+/// cycle, or a callee with one of those (docs/DESIGN.md A24, A25).
 fn termination_gap(f: &Function, funcs: &HashMap<&str, &Function>) -> Option<(Line, String)> {
-    fn own_gap(f: &Function) -> Option<(Line, String)> {
+    fn own_gap(f: &Function, funcs: &HashMap<&str, &Function>) -> Option<(Line, String)> {
         let Ok(body) = &f.body else {
             return Some((f.line, format!("`{}` could not be lowered", f.name)));
         };
@@ -143,80 +250,52 @@ fn termination_gap(f: &Function, funcs: &HashMap<&str, &Function>) -> Option<(Li
             }
             None
         }
-        walk(body, f)
-    }
-    fn calls(stmts: &[Stmt], out: &mut Vec<String>) {
-        fn expr(e: &Expr, out: &mut Vec<String>) {
-            match &e.kind {
-                ExprKind::Call(n, args) => {
-                    out.push(n.clone());
-                    args.iter().for_each(|a| expr(a, out));
-                }
-                ExprKind::Length(a)
-                | ExprKind::IsInteger(a)
-                | ExprKind::IsNaN(a)
-                | ExprKind::IsFinite(a)
-                | ExprKind::Unary(_, a)
-                | ExprKind::Field(a, _) => expr(a, out),
-                ExprKind::Object(fs) => fs.iter().for_each(|(_, a)| expr(a, out)),
-                ExprKind::Method(a, _, args) => {
-                    expr(a, out);
-                    args.iter().for_each(|a| expr(a, out));
-                }
-                ExprKind::Math(_, args) => args.iter().for_each(|a| expr(a, out)),
-                ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
-                    expr(a, out);
-                    expr(b, out);
-                }
-                ExprKind::Cond(a, b, c) => {
-                    expr(a, out);
-                    expr(b, out);
-                    expr(c, out);
-                }
-                ExprKind::Quant { lo, hi, body, .. } => {
-                    expr(lo, out);
-                    expr(hi, out);
-                    expr(body, out);
-                }
-                _ => {}
+        if let Some(g) = walk(body, f) {
+            return Some(g);
+        }
+        // Recursion terminates only through `@decreases` on every function
+        // of the cycle, each of them verified.
+        let scc = scc_of(&f.name, funcs);
+        if scc.is_empty() {
+            return None;
+        }
+        let mut members: Vec<&String> = scc.iter().collect();
+        members.sort();
+        for m in members {
+            let g = funcs[m.as_str()];
+            if g.decreases.is_none() {
+                return Some((
+                    f.line,
+                    if scc.len() == 1 {
+                        format!("`{}` is recursive and has no @decreases", f.name)
+                    } else {
+                        format!(
+                            "`{}` is in a recursion cycle and `{m}` has no @decreases",
+                            f.name
+                        )
+                    },
+                ));
+            }
+            if !g.verify {
+                return Some((
+                    g.line,
+                    format!("`{m}` is recursive but is not verified (add @verify)"),
+                ));
             }
         }
-        for s in stmts {
-            match s {
-                Stmt::Let { init: e, .. }
-                | Stmt::Assign { value: e, .. }
-                | Stmt::Assert { cond: e, .. }
-                | Stmt::Return { value: Some(e), .. } => expr(e, out),
-                Stmt::Store { index, value, .. } => {
-                    expr(index, out);
-                    expr(value, out);
-                }
-                Stmt::Push { value, .. } => expr(value, out),
-                Stmt::If {
-                    cond, then, els, ..
-                } => {
-                    expr(cond, out);
-                    calls(then, out);
-                    calls(els, out);
-                }
-                Stmt::While {
-                    cond, body, step, ..
-                } => {
-                    expr(cond, out);
-                    calls(body, out);
-                    calls(step, out);
-                }
-                _ => {}
-            }
-        }
+        None
     }
-    // Depth-first over the call graph; a callee on the current path is recursion.
+    // Depth-first over the call graph; functions already on the path are
+    // covered by the cycle rule in `own_gap`.
     fn visit<'a>(
         f: &'a Function,
         funcs: &HashMap<&'a str, &'a Function>,
-        stack: &mut Vec<&'a str>,
+        seen: &mut HashSet<&'a str>,
         root: bool,
     ) -> Option<(Line, String)> {
+        if !seen.insert(&f.name) {
+            return None;
+        }
         if !root {
             // Only a verified function has its `@decreases` checked.
             let has_loops = f.body.as_ref().is_ok_and(|b| count_loops(b) > 0);
@@ -227,31 +306,21 @@ fn termination_gap(f: &Function, funcs: &HashMap<&str, &Function>) -> Option<(Li
                 ));
             }
         }
-        if let Some(g) = own_gap(f) {
+        if let Some(g) = own_gap(f, funcs) {
             return Some(g);
         }
-        stack.push(&f.name);
-        let mut names = Vec::new();
-        if let Ok(b) = &f.body {
-            calls(b, &mut names);
-        }
-        for n in names {
-            if stack.contains(&n.as_str()) {
-                return Some((f.line, format!("`{n}` is recursive")));
-            }
-            if let Some(g) = funcs.get(n.as_str()).copied()
-                && let Some(gap) = visit(g, funcs, stack, false)
-            {
+        for n in callees(f, funcs) {
+            let g = funcs[n.as_str()];
+            if let Some(gap) = visit(g, funcs, seen, false) {
                 return Some((
                     f.line,
                     format!("it calls `{n}`, which may not terminate ({})", gap.1),
                 ));
             }
         }
-        stack.pop();
         None
     }
-    visit(f, funcs, &mut Vec::new(), true)
+    visit(f, funcs, &mut HashSet::new(), true)
 }
 
 type R<T> = Result<T, LowerError>;
@@ -454,6 +523,10 @@ struct Gen<'m> {
     float: bool,
     /// The loops being executed, innermost last, for `break` / `continue`.
     loops: Vec<LoopFrame>,
+    /// The functions in this function's call cycle (empty if not recursive).
+    scc: HashSet<String>,
+    /// The function's own `@decreases` and its value at entry.
+    entry_measure: Option<(Expr, String)>,
 }
 
 /// What `break` and `continue` need to know about the enclosing loop.
@@ -480,6 +553,8 @@ impl<'m> Gen<'m> {
             fresh: 0,
             assume_mode: false,
             loops: Vec::new(),
+            scc: scc_of(&f.name, funcs),
+            entry_measure: None,
         }
     }
 
@@ -496,6 +571,12 @@ impl<'m> Gen<'m> {
         for req in &f.requires {
             let c = self.eval_bool(req, &mut st)?;
             st.path.push(c);
+        }
+        if let Some(d) = &f.decreases
+            && !self.scc.is_empty()
+        {
+            let m = self.measure(d, &mut st)?;
+            self.entry_measure = Some((d.clone(), m));
         }
         self.exec(body, st, f)?;
         Ok(self.obligations)
@@ -1760,6 +1841,37 @@ impl<'m> Gen<'m> {
             pres.push((self.eval_bool(req, &mut callee_st)?, req.line));
         }
         self.assume_mode = saved;
+        // A call inside the function's own call cycle must shrink the measure.
+        if !self.assume_mode
+            && self.scc.contains(name)
+            && let (Some((d, entry)), Some(cd)) = (self.entry_measure.clone(), &callee.decreases)
+        {
+            let mut probe = st.clone();
+            probe.path.extend(pres.iter().map(|(p, _)| p.clone()));
+            let mut cst = callee_st.clone();
+            let saved = std::mem::replace(&mut self.assume_mode, true);
+            let m = self.measure(cd, &mut cst);
+            self.assume_mode = saved;
+            let m = m?;
+            self.oblige(
+                &probe,
+                format!("(>= {m} 0)"),
+                format!(
+                    "measure of `{name}` (line {}) is non-negative at the recursive call",
+                    cd.line
+                ),
+                line,
+            );
+            self.oblige(
+                &probe,
+                format!("(< {m} {entry})"),
+                format!(
+                    "recursive call to `{name}` decreases the measure on line {}",
+                    d.line
+                ),
+                line,
+            );
+        }
         for (p, req_line) in pres {
             self.oblige(
                 st,
@@ -2734,6 +2846,132 @@ mod control_math_tests {
         .unwrap();
         for o in &fobs {
             let _ = to_lean(o, "t", "");
+        }
+    }
+}
+
+#[cfg(test)]
+mod recursion_tests {
+    use super::*;
+
+    fn plans(src: &str) -> Vec<FunctionPlan> {
+        let m = shakeits_syntax::parse_module(src);
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        plan(&m)
+    }
+
+    /// z3 verdicts per function: `Some(true)` when everything proves.
+    fn proves(src: &str) -> Option<Vec<bool>> {
+        let mut out = Vec::new();
+        for p in plans(src) {
+            let mut all = true;
+            for o in p.obligations.expect("not skipped") {
+                match check(&o, std::path::Path::new("z3"), 30) {
+                    Verdict::Proved => {}
+                    Verdict::Refuted(_) => all = false,
+                    Verdict::Unknown(m) if m.contains("could not run") => return None,
+                    Verdict::Unknown(m) => panic!("{m}"),
+                }
+            }
+            out.push(all);
+        }
+        Some(out)
+    }
+
+    const SUM: &str = "@requires Number.isInteger(n) && n >= 0\n@ensures result === n * (n + 1) / 2\nDEC\nfunction sum(n: number): number {\n  if (n === 0) { return 0; }\n  return n + sum(ARG);\n}\n";
+
+    fn sum(dec: &str, arg: &str) -> String {
+        SUM.replace("DEC", dec).replace("ARG", arg)
+    }
+
+    #[test]
+    fn recursion_without_decreases_is_modular_but_not_total() {
+        let src = sum("", "n - 1");
+        if let Some(v) = proves(&src) {
+            assert_eq!(v, [true]);
+        }
+        let p = &plans(&src)[0];
+        assert!(p.recursive && !p.terminates);
+        assert!(
+            p.termination_gap
+                .as_ref()
+                .unwrap()
+                .1
+                .contains("no @decreases")
+        );
+    }
+
+    #[test]
+    fn decreases_on_recursion_proves_termination() {
+        let src = sum("@decreases n", "n - 1");
+        let p = &plans(&src)[0];
+        assert!(p.recursive && p.terminates, "{:?}", p.termination_gap);
+        let whats: Vec<String> = p
+            .obligations
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|o| o.what.clone())
+            .collect();
+        assert!(whats.iter().any(|w| w.contains("decreases the measure")));
+        if let Some(v) = proves(&src) {
+            assert_eq!(v, [true]);
+        }
+        // A bad argument or a bad measure is refuted.
+        if let Some(v) = proves(&sum("@decreases n", "n")) {
+            assert_eq!(v, [false]);
+        }
+        if let Some(v) = proves(&sum("@decreases 0 - n", "n - 1")) {
+            assert_eq!(v, [false]);
+        }
+    }
+
+    #[test]
+    fn jsdoc_decreases_on_recursion() {
+        let src = "/**\n * @requires Number.isInteger(n) && n >= 0\n * @ensures result >= 0\n * @decreases n\n */\nfunction f(n: number): number {\n  if (n === 0) { return 0; }\n  return f(n - 1);\n}\n";
+        let p = &plans(src)[0];
+        assert!(p.terminates, "{:?}", p.termination_gap);
+    }
+
+    #[test]
+    fn mutual_recursion_needs_every_measure() {
+        let both = "@requires Number.isInteger(n) && n >= 0\n@ensures result === (n % 2 === 0)\n@decreases n\nfunction isEven(n: number): boolean {\n  if (n === 0) { return true; }\n  return isOdd(n - 1);\n}\n@requires Number.isInteger(n) && n >= 0\n@ensures result === (n % 2 === 1)\n@decreases n\nfunction isOdd(n: number): boolean {\n  if (n === 0) { return false; }\n  return isEven(n - 1);\n}\n";
+        assert!(plans(both).iter().all(|p| p.terminates));
+        if let Some(v) = proves(both) {
+            assert_eq!(v, [true, true]);
+        }
+        let one = both.replacen("@decreases n\n", "", 2).replacen(
+            "function isEven",
+            "@decreases n\nfunction isEven",
+            1,
+        );
+        let ps = plans(&one);
+        assert!(ps.iter().all(|p| !p.terminates && p.recursive));
+        assert!(
+            ps[0]
+                .termination_gap
+                .as_ref()
+                .unwrap()
+                .1
+                .contains("`isOdd` has no @decreases")
+        );
+    }
+
+    #[test]
+    fn caller_of_terminating_recursion_terminates() {
+        let src = format!(
+            "{}@requires Number.isInteger(n) && n >= 0\n@ensures result >= 0\nfunction g(n: number): number {{ return sum(n) + 0; }}\n",
+            sum("@decreases n", "n - 1")
+        );
+        let ps = plans(&src);
+        assert!(ps[1].terminates && !ps[1].recursive);
+    }
+
+    #[test]
+    fn fib_and_gcd_prove() {
+        let src = "@requires Number.isInteger(n) && n >= 0\n@ensures result >= 0 && (n < 2 ? result === n : result >= 1)\n@decreases n\nfunction fib(n: number): number {\n  if (n < 2) { return n; }\n  return fib(n - 1) + fib(n - 2);\n}\n@requires Number.isInteger(a) && Number.isInteger(b) && a >= 0 && b >= 0\n@ensures result >= 0\n@decreases b\nfunction gcd(a: number, b: number): number {\n  if (b === 0) { return a; }\n  return gcd(b, a % b);\n}\n";
+        if let Some(v) = proves(src) {
+            assert_eq!(v, [true, true]);
         }
     }
 }

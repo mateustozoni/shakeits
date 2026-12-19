@@ -220,6 +220,9 @@ pub struct Function {
     pub ret: Ty,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
+    /// `@decreases` on the function: a measure over the parameters that is
+    /// `>= 0` and strictly smaller at every recursive call (docs/DESIGN.md A25).
+    pub decreases: Option<Expr>,
     /// `Err` when the body uses TypeScript ShakeITS cannot verify yet. The
     /// contract is still usable by callers, but the function itself is
     /// reported as skipped.

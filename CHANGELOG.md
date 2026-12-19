@@ -2,6 +2,11 @@
 
 ShakeITS is a research preview: expect breaking changes between minor versions.
 
+## Unreleased
+
+- Recursive and mutually recursive functions can prove termination with a
+  function-level `@decreases` measure (DESIGN A25).
+
 ## 0.3.0
 
 - `shakeits lsp`: Language Server with diagnostics, counterexamples,
