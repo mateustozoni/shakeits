@@ -24,12 +24,21 @@ pub fn target_for(os: &str, arch: &str) -> &'static str {
 }
 
 pub fn asset_name(target: &str) -> String {
+    asset_name_of("shakeits", target)
+}
+
+/// Archive name of the optional type-check helper.
+pub fn tsc_asset_name(target: &str) -> String {
+    asset_name_of("shakeits-tsc", target)
+}
+
+fn asset_name_of(prefix: &str, target: &str) -> String {
     let ext = if target.contains("windows") {
         "zip"
     } else {
         "tar.gz"
     };
-    format!("shakeits-{target}.{ext}")
+    format!("{prefix}-{target}.{ext}")
 }
 
 /// Download URL of an asset; `version` is a tag like `v0.1.0`, or `None` for the latest.
@@ -111,18 +120,20 @@ fn replace_file(src: &Path, dest: &Path) -> std::io::Result<()> {
 
 pub fn run(args: &[String]) -> ExitCode {
     let mut version: Option<String> = None;
+    let mut with_tsc = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--with-tsc" => with_tsc = true,
             "--version" => match it.next() {
                 Some(v) => version = Some(normalize_tag(v)),
                 None => {
-                    eprintln!("usage: shakeits update [--version vX.Y.Z]");
+                    eprintln!("usage: shakeits update [--version vX.Y.Z] [--with-tsc]");
                     return ExitCode::from(2);
                 }
             },
             _ => {
-                eprintln!("usage: shakeits update [--version vX.Y.Z]");
+                eprintln!("usage: shakeits update [--version vX.Y.Z] [--with-tsc]");
                 return ExitCode::from(2);
             }
         }
@@ -138,28 +149,34 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     let current = format!("v{}", env!("CARGO_PKG_VERSION"));
     let wanted = version.clone().or_else(latest_tag);
+    let up_to_date = matches!(&wanted, Some(w) if *w == current);
     match &wanted {
-        Some(w) if *w == current => {
-            println!("shakeits is already at {current}");
-            return ExitCode::SUCCESS;
-        }
+        Some(_) if up_to_date => println!("shakeits is already at {current}"),
         Some(w) => println!("updating {current} -> {w}"),
         None => println!("updating from {current} to the latest release"),
     }
 
-    let asset = asset_name(target);
-    let url = asset_url(version.as_deref(), &asset);
     let work = std::env::temp_dir().join(format!("shakeits-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     if let Err(e) = std::fs::create_dir_all(&work) {
         eprintln!("error: {}: {e}", work.display());
         return ExitCode::FAILURE;
     }
-    let result = download_and_install(&url, &asset, &work);
+    let mut result = Ok(());
+    if !up_to_date {
+        let asset = asset_name(target);
+        let url = asset_url(version.as_deref(), &asset);
+        result = download_and_install(&url, &asset, &work);
+    }
+    if result.is_ok() && with_tsc {
+        let asset = tsc_asset_name(target);
+        let url = asset_url(version.as_deref(), &asset);
+        result = install_tsc(&url, &asset, &work.join("tsc"));
+    }
     let _ = std::fs::remove_dir_all(&work);
     match result {
         Ok(()) => {
-            println!("updated. Run `shakeits doctor` to check the install.");
+            println!("done. Run `shakeits doctor` to check the install.");
             ExitCode::SUCCESS
         }
         Err(msg) => {
@@ -169,7 +186,10 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
-fn download_and_install(url: &str, asset: &str, work: &Path) -> Result<(), String> {
+/// Download `asset` into `work`, verify its checksum when the release has
+/// one, and unpack it. Returns the unpacked directory.
+fn fetch_and_unpack(url: &str, asset: &str, work: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
     let archive = work.join(asset);
     match curl_to(url, &archive) {
         Ok(()) => {}
@@ -216,6 +236,32 @@ fn download_and_install(url: &str, asset: &str, work: &Path) -> Result<(), Strin
     if !st.success() {
         return Err(format!("could not unpack {asset}"));
     }
+    Ok(unpacked)
+}
+
+/// Put `shakeits-tsc` next to this binary, where `--typecheck-contracts` looks.
+fn install_tsc(url: &str, asset: &str, work: &Path) -> Result<(), String> {
+    let unpacked = fetch_and_unpack(url, asset, work).map_err(|e| {
+        format!("{e}\n(the optional shakeits-tsc helper is built best effort; it may be missing from this release)")
+    })?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe.parent().ok_or("cannot find the install directory")?;
+    let name = format!("shakeits-tsc{}", std::env::consts::EXE_SUFFIX);
+    let src =
+        find_file(&unpacked, &name).ok_or_else(|| format!("{asset} does not contain {name}"))?;
+    let dest = dir.join(&name);
+    replace_file(&src, &dest).map_err(|e| {
+        format!(
+            "could not write {}: {e} (is the directory writable?)",
+            dest.display()
+        )
+    })?;
+    println!("  installed {}", dest.display());
+    Ok(())
+}
+
+fn download_and_install(url: &str, asset: &str, work: &Path) -> Result<(), String> {
+    let unpacked = fetch_and_unpack(url, asset, work)?;
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = exe.parent().ok_or("cannot find the install directory")?;
@@ -279,6 +325,18 @@ mod tests {
         assert_eq!(
             asset_name("x86_64-pc-windows-msvc"),
             "shakeits-x86_64-pc-windows-msvc.zip"
+        );
+    }
+
+    #[test]
+    fn tsc_asset() {
+        assert_eq!(
+            tsc_asset_name("aarch64-apple-darwin"),
+            "shakeits-tsc-aarch64-apple-darwin.tar.gz"
+        );
+        assert_eq!(
+            tsc_asset_name("x86_64-pc-windows-msvc"),
+            "shakeits-tsc-x86_64-pc-windows-msvc.zip"
         );
     }
 
