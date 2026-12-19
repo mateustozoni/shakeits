@@ -353,6 +353,41 @@ lets recursion through, at the price of proving partial correctness only.
   - The lean export does not translate strings (A19) and still refuses these
     obligations with an error instead of a bad theorem.
 
+- **A29. Class methods are functions over an immutable `this` object.**
+  A method of a `class` declaration (also `export class`) is verified like a
+  top-level function named `Class.method`. An instance method gets an extra
+  parameter `this`, an object (A18, flattened) whose fields are the class's
+  instance properties in declaration order, typed by their annotations (`.js`:
+  `/** @type {T} */`; no annotation is an error); `this.f` in contracts and
+  code is a field read. A static method has no `this` (using it is an error).
+  Fields are immutable as in A18, so assigning `this.f` outside the
+  constructor is rejected, and the state seen on exit equals the state on
+  entry. Whether a class is touched at all follows functions: a class with no
+  contract on any method and no `@invariant` is ignored (it may use any
+  TypeScript); otherwise every problem in it is an error and a contracted
+  method is never skipped silently.
+  - *Class invariant.* `@invariant e` on the class (written over `this`) is
+    appended to every instance method as a precondition and a postcondition,
+    and to the constructor as a postcondition. Because an unverified method
+    could break it, a class with an invariant verifies every instance method,
+    contract or not, requires an explicit constructor, and rejects property
+    initialisers and getters/setters.
+  - *Constructor.* Lowered to a function returning the object: its body may
+    only hold `const`/`let` declarations and `this.f = e;`, once per declared
+    field, and `this` is not readable in it. `this` in its `@ensures` and in the
+    invariant means the constructed object (`result`). Parameter properties
+    (`constructor(public x: number)`) are rejected.
+  - *Rejected:* calls between methods (`this.m()`, `C.m()`), since a call would
+    need the callee's contract with `this` threaded through; `extends` and
+    generic classes (subclasses may add fields and override methods); private
+    `#x` fields; `accessor` fields; computed method names. Static properties
+    are not modelled and cannot be named in contracts. `@context` blocks on
+    methods are not tracked.
+  - *Trusted:* objects of a class type cannot be a parameter, so nothing in
+    verified code can mutate an instance behind a verified method's back.
+    Unverified code outside the verified subset can, and the invariant says
+    nothing about it.
+
 ## Open questions
 
 - Lean 4, Z3, or both in layers? Current answer: Z3 first, and obligations it

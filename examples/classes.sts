@@ -1,0 +1,45 @@
+// Contracts on class methods (DESIGN A29). Inside an instance method,
+// `this.field` is an immutable object parameter whose fields are the class's
+// declared properties.
+
+@invariant this.lo <= this.hi
+export class Range {
+  lo: number;
+  hi: number;
+
+  @requires lo <= hi
+  constructor(lo: number, hi: number) {
+    this.lo = lo;
+    this.hi = hi;
+  }
+
+  @ensures result >= 0
+  width(): number {
+    return this.hi - this.lo;
+  }
+
+  @requires Number.isInteger(x)
+  @ensures result >= this.lo && result <= this.hi
+  clamp(x: number): number {
+    if (x < this.lo) { return this.lo; }
+    if (x > this.hi) { return this.hi; }
+    return x;
+  }
+
+  @requires lo <= hi
+  @ensures result >= lo && result <= hi
+  static pick(k: number, lo: number, hi: number): number {
+    return Math.min(Math.max(k, lo), hi);
+  }
+}
+
+export class Account {
+  balance: number;
+  limit: number;
+
+  @requires amount > 0 && this.balance - amount >= -this.limit
+  @ensures result >= -this.limit
+  afterWithdraw(amount: number): number {
+    return this.balance - amount;
+  }
+}

@@ -1,0 +1,23 @@
+// Every method here must fail (see scripts/check-examples.sh).
+
+@invariant this.n >= 0
+export class Counter {
+  n: number;
+
+  // Fails: the constructor does not require n >= 0, so the invariant can break.
+  constructor(n: number) {
+    this.n = n;
+  }
+
+  // Fails: nothing says amount is non-negative.
+  @ensures result >= this.n
+  next(amount: number): number {
+    return this.n + amount;
+  }
+
+  // Fails: 0 is not positive.
+  @ensures result > 0
+  static zero(): number {
+    return 0;
+  }
+}

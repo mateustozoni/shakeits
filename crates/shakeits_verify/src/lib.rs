@@ -3777,3 +3777,56 @@ mod union_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod class_tests {
+    use super::*;
+
+    /// Verdict per function; `None` when z3 is not installed.
+    fn verdicts(src: &str) -> Option<Vec<(String, bool)>> {
+        let m = shakeits_syntax::parse_module(src);
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        let mut out = Vec::new();
+        for p in plan(&m) {
+            let mut ok = true;
+            for o in p.obligations.expect("not skipped") {
+                match check(&o, std::path::Path::new("z3"), 20) {
+                    Verdict::Proved => {}
+                    Verdict::Refuted(_) => ok = false,
+                    Verdict::Unknown(m) if m.contains("could not run") => return None,
+                    Verdict::Unknown(m) => panic!("{m}"),
+                }
+            }
+            out.push((p.name, ok));
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn methods_use_this_fields_params_and_result() {
+        let src = "class Acc {\n balance: number;\n limit: number;\n @requires amount > 0 && this.balance - amount >= -this.limit\n @ensures result >= -this.limit\n after(amount: number): number { return this.balance - amount; }\n @ensures result >= -this.limit\n bad(amount: number): number { return this.balance - amount; }\n @requires lo <= hi\n @ensures result >= lo && result <= hi\n static clamp(x: number, lo: number, hi: number): number { return Math.min(Math.max(x, lo), hi); }\n}\n";
+        let Some(v) = verdicts(src) else { return };
+        assert_eq!(
+            v,
+            [
+                ("Acc.after".to_string(), true),
+                ("Acc.bad".to_string(), false),
+                ("Acc.clamp".to_string(), true)
+            ]
+        );
+    }
+
+    #[test]
+    fn invariant_is_assumed_in_methods_and_checked_in_the_constructor() {
+        let src = "@invariant this.lo <= this.hi\nclass R {\n lo: number;\n hi: number;\n @requires lo <= hi\n constructor(lo: number, hi: number) { this.lo = lo; this.hi = hi; }\n @ensures result >= 0\n width(): number { return this.hi - this.lo; }\n}\n@invariant this.lo <= this.hi\nclass S {\n lo: number;\n hi: number;\n constructor(lo: number, hi: number) { this.lo = lo; this.hi = hi; }\n}\n";
+        let Some(v) = verdicts(src) else { return };
+        assert_eq!(
+            v,
+            [
+                ("R.constructor".to_string(), true),
+                ("R.width".to_string(), true),
+                ("S.constructor".to_string(), false)
+            ]
+        );
+    }
+}

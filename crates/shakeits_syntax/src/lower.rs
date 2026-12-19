@@ -36,17 +36,49 @@ pub(crate) enum TypeDef<'a> {
 
 pub(crate) type TypeEnv<'a> = HashMap<String, TypeDef<'a>>;
 
+/// Where a function body sits: at the top level, or in a class (DESIGN A29).
+pub(crate) enum Site {
+    Function,
+    /// A static method: no `this`.
+    Static,
+    /// An instance method: `this` is an object parameter with the class's fields.
+    Instance(Vec<(String, Ty)>),
+    /// The constructor: it returns the object it builds, and `this` in its
+    /// postconditions means that object.
+    Ctor(Vec<(String, Ty)>),
+}
+
+const CTOR_RULE: &str = "a constructor may only contain `const`/`let` declarations and `this.field = value;` (one per field)";
+
+/// What `this` means while lowering an expression.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThisMode {
+    Off,
+    /// The object parameter named `this`.
+    Param,
+    /// The value being returned (constructor postconditions).
+    Result,
+}
+
 pub(crate) fn lower_function<'a>(
     f: &ast::Function<'a>,
     contract: &ContractText,
     lines: &LineIndex,
     loops: &LoopCtx<'_>,
     types: &TypeEnv<'a>,
+    site: &Site,
+    method_name: Option<&str>,
 ) -> R<Function> {
     let line = lines.line(f.span.start);
-    let name = match &f.id {
-        Some(id) => id.name.to_string(),
-        None => return err(line, "anonymous function"),
+    let name = match (method_name, &f.id) {
+        (Some(n), _) => n.to_string(),
+        (None, Some(id)) => id.name.to_string(),
+        (None, None) => return err(line, "anonymous function"),
+    };
+    let (req_this, ens_this) = match site {
+        Site::Instance(_) => (ThisMode::Param, ThisMode::Param),
+        Site::Ctor(_) => (ThisMode::Off, ThisMode::Result),
+        _ => (ThisMode::Off, ThisMode::Off),
     };
     if f.r#async || f.generator {
         return err(
@@ -56,7 +88,18 @@ pub(crate) fn lower_function<'a>(
     }
 
     let mut params = Vec::new();
+    if let Site::Instance(fields) = site {
+        params.push(("this".to_string(), Ty::Object(fields.clone())));
+    }
     for p in &f.params.items {
+        if matches!(site, Site::Ctor(_)) && (p.accessibility.is_some() || p.readonly) {
+            return err(
+                line,
+                format!(
+                    "`{name}`: constructor parameter properties are not supported (declare the field and assign it)"
+                ),
+            );
+        }
         let pname = match &p.pattern {
             BindingPattern::BindingIdentifier(b) => b.name.to_string(),
             _ => {
@@ -96,7 +139,12 @@ pub(crate) fn lower_function<'a>(
             format!("`{name}`: rest parameters are not supported yet"),
         );
     }
+    let ctor_ret = match site {
+        Site::Ctor(fields) => Some(Ty::Object(fields.clone())),
+        _ => None,
+    };
     let ret = match (&f.return_type, &contract.return_type) {
+        _ if ctor_ret.is_some() => ctor_ret.expect("checked"),
         (Some(t), _) => lower_type(&t.type_annotation, lines.line(t.span.start), types, 0)?,
         (None, Some(t)) => jsdoc_ty(t, line)?,
         (None, None) => {
@@ -110,12 +158,12 @@ pub(crate) fn lower_function<'a>(
     let requires = contract
         .requires
         .iter()
-        .map(|(text, l)| lower_contract_expr(text, *l, false))
+        .map(|(text, l)| lower_contract_expr(text, *l, false, req_this))
         .collect::<R<Vec<_>>>()?;
     let ensures = contract
         .ensures
         .iter()
-        .map(|(text, l)| lower_contract_expr(text, *l, true))
+        .map(|(text, l)| lower_contract_expr(text, *l, true, ens_this))
         .collect::<R<Vec<_>>>()?;
 
     if contract.decreases.len() > 1 {
@@ -131,19 +179,27 @@ pub(crate) fn lower_function<'a>(
             if text.is_empty() {
                 err(*l, "`@decreases` needs an expression")
             } else {
-                lower_contract_expr(text, *l, false)
+                lower_contract_expr(text, *l, false, req_this)
             }
         })
         .transpose()?;
 
+    let lower = Lower {
+        lines,
+        in_ensures: false,
+        loops: Some(loops),
+        types: Some(types),
+        this: if matches!(site, Site::Instance(_)) {
+            ThisMode::Param
+        } else {
+            ThisMode::Off
+        },
+    };
     let body = match &f.body {
-        Some(b) => Lower {
-            lines,
-            in_ensures: false,
-            loops: Some(loops),
-            types: Some(types),
-        }
-        .stmts(&b.statements),
+        Some(b) => match site {
+            Site::Ctor(fields) => lower.ctor_body(&b.statements, fields, line),
+            _ => lower.stmts(&b.statements),
+        },
         None => err(line, "function has no body"),
     };
 
@@ -594,7 +650,12 @@ fn split_top_level(s: &str) -> Vec<&str> {
 }
 
 /// Contract expressions are parsed on their own with oxc's expression parser.
-fn lower_contract_expr(text: &str, line: Line, in_ensures: bool) -> R<Expr> {
+pub(crate) fn lower_contract_expr(
+    text: &str,
+    line: Line,
+    in_ensures: bool,
+    this: ThisMode,
+) -> R<Expr> {
     if text.is_empty() {
         return err(line, "empty contract clause");
     }
@@ -616,6 +677,7 @@ fn lower_contract_expr(text: &str, line: Line, in_ensures: bool) -> R<Expr> {
         in_ensures,
         loops: None,
         types: None,
+        this,
     }
     .expr(&expr)?;
     set_line(&mut e, line);
@@ -679,6 +741,8 @@ struct Lower<'l, 'c, 't> {
     loops: Option<&'l LoopCtx<'c>>,
     /// The file's type declarations, to read `const xs: T[] = []`.
     types: Option<&'l TypeEnv<'t>>,
+    /// What `this` means here (DESIGN A29).
+    this: ThisMode,
 }
 
 /// What the lowering of loop statements needs to find their `@invariant`s.
@@ -699,6 +763,64 @@ impl<'t> Lower<'_, '_, 't> {
         for s in stmts {
             self.stmt(s, &mut out)?;
         }
+        Ok(out)
+    }
+
+    /// A constructor body: `const`/`let` declarations and `this.f = e;`, one
+    /// assignment per field. It is lowered to a function that returns the
+    /// object (DESIGN A29).
+    fn ctor_body(
+        &self,
+        stmts: &[Statement<'t>],
+        fields: &[(String, Ty)],
+        line: Line,
+    ) -> R<Vec<Stmt>> {
+        let mut out = Vec::new();
+        let mut assigned: Vec<(String, Expr)> = Vec::new();
+        for s in stmts {
+            let sline = self.line(s);
+            match s {
+                Statement::VariableDeclaration(v) => self.var_decl(v, sline, &mut out)?,
+                Statement::ExpressionStatement(es) => {
+                    let Expression::AssignmentExpression(a) = &es.expression else {
+                        return err(sline, CTOR_RULE);
+                    };
+                    let AssignmentTarget::StaticMemberExpression(m) = &a.left else {
+                        return err(sline, CTOR_RULE);
+                    };
+                    if a.operator != AssignmentOperator::Assign
+                        || !matches!(m.object, Expression::ThisExpression(_))
+                    {
+                        return err(sline, CTOR_RULE);
+                    }
+                    let fname = m.property.name.to_string();
+                    if !fields.iter().any(|(n, _)| *n == fname) {
+                        return err(sline, format!("`this.{fname}` is not a declared field"));
+                    }
+                    if assigned.iter().any(|(n, _)| *n == fname) {
+                        return err(sline, format!("`this.{fname}` is assigned twice"));
+                    }
+                    assigned.push((fname, self.expr(&a.right)?));
+                }
+                _ => return err(sline, CTOR_RULE),
+            }
+        }
+        let mut obj = Vec::new();
+        for (n, _) in fields {
+            match assigned.iter().position(|(a, _)| a == n) {
+                Some(i) => obj.push(assigned.remove(i)),
+                None => {
+                    return err(line, format!("the constructor never assigns `this.{n}`"));
+                }
+            }
+        }
+        out.push(Stmt::Return {
+            value: Some(Expr {
+                kind: ExprKind::Object(obj),
+                line,
+            }),
+            line,
+        });
         Ok(out)
     }
 
@@ -1143,7 +1265,7 @@ impl<'t> Lower<'_, '_, 't> {
         }
         let invariants = clauses
             .iter()
-            .map(|(text, l)| lower_contract_expr(text, *l, false))
+            .map(|(text, l)| lower_contract_expr(text, *l, false, self.this))
             .collect::<R<Vec<_>>>()?;
         let decreases = decreases
             .first()
@@ -1151,7 +1273,7 @@ impl<'t> Lower<'_, '_, 't> {
                 if text.is_empty() {
                     err(*l, "`@decreases` needs an expression")
                 } else {
-                    lower_contract_expr(text, *l, false)
+                    lower_contract_expr(text, *l, false, self.this)
                 }
             })
             .transpose()?;
@@ -1359,6 +1481,16 @@ impl<'t> Lower<'_, '_, 't> {
                     ExprKind::Var(id.name.to_string())
                 }
             }
+            Expression::ThisExpression(_) => match self.this {
+                ThisMode::Param => ExprKind::Var("this".into()),
+                ThisMode::Result => ExprKind::Result,
+                ThisMode::Off => {
+                    return err(
+                        line,
+                        "`this` is only supported in instance methods (and in constructor postconditions)",
+                    );
+                }
+            },
             Expression::NullLiteral(_) => ExprKind::Undef,
             Expression::ParenthesizedExpression(p) => return self.expr(&p.expression),
             Expression::ChainExpression(c) => return self.chain(&c.expression, line),
@@ -1485,6 +1617,17 @@ impl<'t> Lower<'_, '_, 't> {
                 if let Some(fill) = self.array_fill(c, line)? {
                     return Ok(fill);
                 }
+                if let Expression::StaticMemberExpression(m) = &c.callee
+                    && matches!(m.object, Expression::ThisExpression(_))
+                {
+                    return err(
+                        line,
+                        format!(
+                            "calling the method `this.{}(...)` is not supported yet: calls between class methods are not modelled (DESIGN A29)",
+                            m.property.name
+                        ),
+                    );
+                }
                 let mut args = Vec::new();
                 for a in &c.arguments {
                     match a.as_expression() {
@@ -1561,7 +1704,7 @@ impl<'t> Lower<'_, '_, 't> {
                             return err(
                                 line,
                                 format!(
-                                    "method `.{name}(...)` is not supported (strings: charAt, at, startsWith, endsWith, includes, indexOf, lastIndexOf, slice, substring, repeat, padStart, padEnd, trim, trimStart, trimEnd, toUpperCase, toLowerCase, replace, replaceAll)"
+                                    "method `.{name}(...)` is not supported (strings: charAt, at, startsWith, endsWith, includes, indexOf, lastIndexOf, slice, substring, repeat, padStart, padEnd, trim, trimStart, trimEnd, toUpperCase, toLowerCase, replace, replaceAll); calls to class methods (`C.m(...)`) are not supported either (DESIGN A29)"
                                 ),
                             );
                         }
@@ -1643,4 +1786,243 @@ fn is_member(e: &Expression<'_>, object: &str, property: &str) -> bool {
     matches!(e, Expression::StaticMemberExpression(m)
         if m.property.name == property
         && matches!(&m.object, Expression::Identifier(id) if id.name == object))
+}
+
+/// The type from a JSDoc `@type {T}` comment above a class field.
+fn jsdoc_field_type(comment: &str) -> Option<String> {
+    let rest = &comment[comment.find("@type")? + "@type".len()..];
+    let open = rest.find('{')?;
+    let mut depth = 0usize;
+    for (i, ch) in rest[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(rest[open + 1..open + i].trim().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The instance fields of a class, and whether any has an initialiser.
+fn class_fields<'a>(
+    c: &ast::Class<'a>,
+    lines: &LineIndex,
+    loops: &LoopCtx<'_>,
+    types: &TypeEnv<'a>,
+) -> R<(Vec<(String, Ty)>, bool)> {
+    let mut fields: Vec<(String, Ty)> = Vec::new();
+    let mut any_init = false;
+    for el in &c.body.body {
+        let line = lines.line(el.span().start);
+        let p = match el {
+            ast::ClassElement::PropertyDefinition(p) if !p.r#static => p,
+            ast::ClassElement::AccessorProperty(_) => {
+                return err(line, "`accessor` fields are not supported");
+            }
+            _ => continue,
+        };
+        let PropertyKey::StaticIdentifier(key) = &p.key else {
+            return err(
+                line,
+                "class fields must have plain names (private `#x` and computed fields are not supported)",
+            );
+        };
+        let name = key.name.to_string();
+        let jsdoc =
+            crate::contracts::doc_comment_before(loops.source, loops.comments, p.span.start)
+                .and_then(|(text, _)| jsdoc_field_type(text));
+        let ty = match (&p.type_annotation, jsdoc) {
+            (Some(t), _) => lower_type(&t.type_annotation, line, types, 0)?,
+            (None, Some(t)) => jsdoc_ty(&t, line)?,
+            (None, None) => {
+                return err(
+                    line,
+                    format!(
+                        "field `{name}` needs a type (`: number` in TS, `/** @type {{number}} */` in JS)"
+                    ),
+                );
+            }
+        };
+        let ty = if p.optional && !matches!(ty, Ty::Optional(_)) {
+            Ty::Optional(Box::new(ty))
+        } else {
+            ty
+        };
+        if ty == Ty::Void {
+            return err(line, format!("field `{name}` cannot have type void"));
+        }
+        if fields.iter().any(|(n, _)| *n == name) {
+            return err(line, format!("duplicate field `{name}`"));
+        }
+        any_init |= p.value.is_some();
+        fields.push((name, ty));
+    }
+    Ok((fields, any_init))
+}
+
+/// Lower the methods of a class (DESIGN A29). A class whose members carry no
+/// contract and that has no `@invariant` is left alone, like an unannotated
+/// function. Otherwise every problem is an error: a contracted method is never
+/// skipped silently.
+pub(crate) fn lower_class<'a>(
+    c: &ast::Class<'a>,
+    contract: &ContractText,
+    lines: &LineIndex,
+    loops: &LoopCtx<'_>,
+    types: &TypeEnv<'a>,
+) -> (Vec<Function>, Vec<LowerError>) {
+    let mut fns = Vec::new();
+    let mut errs = Vec::new();
+    let cline = lines.line(c.span.start);
+    let cname =
+        c.id.as_ref()
+            .map(|i| i.name.to_string())
+            .unwrap_or_default();
+
+    // Pull each member's contract out first, so that none is left over.
+    let mut members = Vec::new();
+    for el in &c.body.body {
+        let start = el.span().start;
+        let mut mc = crate::contracts::doc_comment_before(loops.source, loops.comments, start)
+            .map(|(text, at)| crate::contracts::parse_tags(text, lines.line(at)))
+            .unwrap_or_default();
+        if let Some(n) = loops.native.borrow_mut().remove(&start) {
+            mc.merge(n);
+        }
+        members.push(mc);
+    }
+
+    for (_, l) in contract
+        .requires
+        .iter()
+        .chain(&contract.ensures)
+        .chain(&contract.decreases)
+    {
+        errs.push(LowerError {
+            message: "only `@invariant` can be written on a class".into(),
+            line: *l,
+        });
+    }
+    let has_inv = !contract.invariants.is_empty();
+    let mut wants = has_inv;
+    for (el, mc) in c.body.body.iter().zip(&members) {
+        if let ast::ClassElement::MethodDefinition(_) = el {
+            wants |= mc.verify;
+        }
+        if let Some((_, l)) = mc.invariants.first().or(mc.decreases.first()) {
+            errs.push(LowerError {
+                message: "`@invariant` goes on the class (or above a loop), `@decreases` above a loop or function".into(),
+                line: *l,
+            });
+        }
+    }
+    if !wants {
+        return (fns, errs);
+    }
+    if c.heritage.is_some() || c.type_parameters.is_some() {
+        errs.push(LowerError {
+            message: format!(
+                "class `{cname}`: `extends` and generic classes are not supported for contracts yet (DESIGN A29)"
+            ),
+            line: cline,
+        });
+        return (fns, errs);
+    }
+    let (fields, any_init) = match class_fields(c, lines, loops, types) {
+        Ok(f) => f,
+        Err(e) => {
+            errs.push(e);
+            return (fns, errs);
+        }
+    };
+    let mut invariants = Vec::new();
+    for (text, l) in &contract.invariants {
+        match lower_contract_expr(text, *l, false, ThisMode::Param) {
+            Ok(_) => invariants.push((text.clone(), *l)),
+            Err(e) => errs.push(e),
+        }
+    }
+    if has_inv {
+        if any_init {
+            errs.push(LowerError {
+                message: format!(
+                    "class `{cname}` has an `@invariant`, so its fields cannot have initialisers: assign them in the constructor"
+                ),
+                line: cline,
+            });
+        }
+        let has_ctor = c.body.body.iter().any(|el| {
+            matches!(el, ast::ClassElement::MethodDefinition(m)
+                if m.kind == ast::MethodDefinitionKind::Constructor)
+        });
+        if !has_ctor {
+            errs.push(LowerError {
+                message: format!(
+                    "class `{cname}` has an `@invariant` and needs an explicit constructor, where it is checked"
+                ),
+                line: cline,
+            });
+        }
+    }
+
+    for (el, mc) in c.body.body.iter().zip(&members) {
+        let ast::ClassElement::MethodDefinition(m) = el else {
+            continue;
+        };
+        let line = lines.line(m.span.start);
+        let is_static = m.r#static;
+        let instance = !is_static && m.kind != ast::MethodDefinitionKind::Constructor;
+        let checked = mc.verify
+            || (has_inv && (instance || m.kind == ast::MethodDefinitionKind::Constructor));
+        if !checked {
+            continue;
+        }
+        let PropertyKey::StaticIdentifier(key) = &m.key else {
+            errs.push(LowerError {
+                message: "method names must be plain identifiers".into(),
+                line,
+            });
+            continue;
+        };
+        let mname = key.name.to_string();
+        let site = match m.kind {
+            ast::MethodDefinitionKind::Constructor => Site::Ctor(fields.clone()),
+            ast::MethodDefinitionKind::Method if is_static => Site::Static,
+            ast::MethodDefinitionKind::Method => Site::Instance(fields.clone()),
+            _ => {
+                errs.push(LowerError {
+                    message: format!(
+                        "`{cname}.{mname}`: getters and setters are not supported with contracts or an `@invariant` (DESIGN A29)"
+                    ),
+                    line,
+                });
+                continue;
+            }
+        };
+        let mut eff = mc.clone();
+        eff.verify = true;
+        match site {
+            Site::Instance(_) => {
+                eff.requires.extend(invariants.iter().cloned());
+                eff.ensures.extend(invariants.iter().cloned());
+            }
+            Site::Ctor(_) => eff.ensures.extend(invariants.iter().cloned()),
+            _ => {}
+        }
+        let full = if m.kind == ast::MethodDefinitionKind::Constructor {
+            format!("{cname}.constructor")
+        } else {
+            format!("{cname}.{mname}")
+        };
+        match lower_function(&m.value, &eff, lines, loops, types, &site, Some(&full)) {
+            Ok(f) => fns.push(f),
+            Err(e) => errs.push(e),
+        }
+    }
+    (fns, errs)
 }

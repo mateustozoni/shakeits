@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 cargo build --quiet -p shakeits_cli
 bin=target/debug/shakeits
 
-$bin check examples/safe_index.sts examples/abs_clamp.sts examples/safe_index.js examples/loops.sts examples/loops.js examples/strings.sts examples/strings2.sts examples/objects.sts examples/objects.js examples/arrays.sts examples/arrays.js examples/math.sts examples/unions.sts examples/unions.js
+$bin check examples/safe_index.sts examples/abs_clamp.sts examples/safe_index.js examples/loops.sts examples/loops.js examples/strings.sts examples/strings2.sts examples/objects.sts examples/objects.js examples/arrays.sts examples/arrays.js examples/math.sts examples/unions.sts examples/unions.js examples/classes.sts examples/classes.ts examples/classes.js
 
 # Strict mode: every rule must fire on strict.ts, and the file must fail.
 out=$($bin check --strict examples/strict.ts || true)
@@ -20,6 +20,11 @@ $bin check --strict examples/safe_index.sts
 out=$($bin check examples/bugs.sts || true)
 echo "$out"
 echo "$out" | grep -q " 11 failed" || { echo "bugs.sts: expected 11 failures"; exit 1; }
+
+# Class methods: all of bad_classes.sts must fail (DESIGN A29).
+out=$($bin check examples/bad_classes.sts || true)
+echo "$out"
+echo "$out" | grep -q " 3 failed" || { echo "bad_classes.sts: expected 3 failures"; exit 1; }
 
 # Termination: every loop in these has a @decreases; one without fails --require-termination.
 $bin check --require-termination examples/loops.js examples/math.sts examples/recursion.sts
