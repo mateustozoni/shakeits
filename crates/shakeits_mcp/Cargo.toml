@@ -3,6 +3,7 @@ name = "shakeits_mcp"
 description = "The `shakeits-mcp` server: ShakeITS as Model Context Protocol tools over stdio."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

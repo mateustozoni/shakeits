@@ -3,6 +3,7 @@ name = "shakeits_cli"
 description = "The `shakeit` command: prove TypeScript functions meet their contracts."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

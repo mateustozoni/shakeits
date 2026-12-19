@@ -6,6 +6,15 @@ on:
   pull_request:
 
 jobs:
+  windows:
+    name: Windows / minimum Rust
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --workspace
+
   test:
     runs-on: ubuntu-latest
     steps:
