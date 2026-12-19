@@ -86,3 +86,24 @@ export function show(n: number): string {
 export function tag(n: number): string {
   return "#" + String(n);
 }
+
+// `s.split(sep)` returns a string array with JS semantics (DESIGN A28): a
+// separator-free string gives `[s]`, `""` gives `[""]`, an empty separator
+// gives one piece per UTF-16 unit. Only a string separator, no limit.
+@requires !s.includes(",")
+@ensures result.length === 1 && result[0] === s
+export function noCommas(s: string): string[] {
+  return s.split(",");
+}
+
+@requires s.includes(";")
+@ensures result.length >= 2
+export function atLeastTwoFields(s: string): string[] {
+  return s.split(";");
+}
+
+@requires s.length > 0
+@ensures result.length === s.length
+export function chars(s: string): string[] {
+  return s.split("");
+}
