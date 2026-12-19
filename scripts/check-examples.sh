@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 cargo build --quiet -p shakeits_cli
 bin=target/debug/shakeits
 
-$bin check examples/safe_index.sts examples/abs_clamp.sts examples/safe_index.js examples/loops.sts examples/loops.js examples/strings.sts examples/objects.sts examples/objects.js examples/arrays.sts examples/arrays.js examples/math.sts
+$bin check examples/safe_index.sts examples/abs_clamp.sts examples/safe_index.js examples/loops.sts examples/loops.js examples/strings.sts examples/objects.sts examples/objects.js examples/arrays.sts examples/arrays.js examples/math.sts examples/unions.sts examples/unions.js
 
 # Strict mode: every rule must fire on strict.ts, and the file must fail.
 out=$($bin check --strict examples/strict.ts || true)
@@ -19,7 +19,7 @@ $bin check --strict examples/safe_index.sts
 
 out=$($bin check examples/bugs.sts || true)
 echo "$out"
-echo "$out" | grep -q " 9 failed" || { echo "bugs.sts: expected 9 failures"; exit 1; }
+echo "$out" | grep -q " 10 failed" || { echo "bugs.sts: expected 10 failures"; exit 1; }
 
 # Termination: every loop in these has a @decreases; one without fails --require-termination.
 $bin check --require-termination examples/loops.js examples/math.sts examples/recursion.sts

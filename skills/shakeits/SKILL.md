@@ -128,6 +128,9 @@ bound. The fix is in the code (restore `d > hi ? hi : d`), not in the
 | `T[]`, `readonly T[]`, `Array<T>` (`T` = number, boolean, string or an object) | an array; `xs.length`, `xs[i]`, `forall`/`exists` over indices. Local arrays only: `xs[i] = v` (in bounds), `xs.push(v)`, `xs.pop()` (non-empty), `xs.slice()` copy, `new Array(n).fill(v)`, `[a, b]`, `const xs: T[] = []` |
 | `string` | an SMT string of UTF-16 code units; `s.length`, `s[i]`, `s.charAt(i)`, `startsWith`, `endsWith`, `includes`, `indexOf`, `slice(a, b)`, `+`, `===`, `<` |
 | object type (literal, or `type`/`interface` in the file) | one value per field; `p.x`, `{ x: 1, y: 2 }`, `result.x` |
+| `T \| undefined`, `T \| null`, `x?: T` | a presence flag and a value; using it as a plain `T` is an obligation `` `x` is not undefined ``, discharged by `x !== undefined`, `x != null`, `typeof x === "number"`, `x ?? d`, `p?.x` or `@requires x !== undefined` |
+| `"a" \| "b"`, `0 \| 1 \| 2` | the value, assumed to be one of them for parameters and fields, proved for returns, arguments and `const x: T = e` |
+| `{ kind: "a", ... } \| { kind: "b", ... }` | a tag plus the fields of every variant; `s.kind` always, `s.r` needs the tag proved (`if`/`else`, `switch` ending each case in `return`/`break`, or `@requires`); build with `{ kind: "a", ... }` |
 | the return value | `result` (only in `@ensures`) |
 | a parameter | its value on entry |
 | `Number.isInteger(x)` | true when `x` is a whole number |
@@ -141,8 +144,8 @@ Points that surprise people:
 - Objects: `===` on objects is rejected (JS compares references); compare
   fields. Fields cannot be assigned: build a new object. Number fields are
   reals, so add `Number.isInteger(p.x)` when you need whole numbers. Fields
-  may be `number`, `boolean`, `string`, arrays or nested objects, not
-  optional or methods. In `.js` write `@param {{x: number}} p`.
+  may be `number`, `boolean`, `string`, arrays, nested objects, optionals
+  (`x?: T`) or unions, not methods. In `.js` write `@param {{x: number}} p`.
 - `@ensures` mentions parameters by the values the caller passed, even if the
   body reassigns them.
 - `@requires` cannot mention `result`.
@@ -226,9 +229,12 @@ function is meant for whole numbers.
 ## TypeScript habits that fail
 
 - Types other than `number`, `boolean`, `string`, arrays of those or of
-  immutable objects, `void` and immutable objects: classes, generics,
-  unions, optional fields and arrays of arrays make the function skipped.
-- Destructuring, spread, optional chaining calls, `??`, loose `==`.
+  immutable objects, `void`, immutable objects, `T | undefined`, literal
+  unions and discriminated unions: classes, generics, other unions
+  (`number | string`, object unions without a literal tag field) and arrays of
+  arrays or of optionals make the function skipped.
+- Destructuring, spread, optional calls `f?.()`, `xs?.[i]`, loose `==` (only
+  `== null` / `!= null` work), `switch` cases that fall through.
 - Shadowing a variable (a `let` with the name of a parameter or earlier local).
 - `xs[i]` without a proven integer in-bounds index; `/` without a non-zero
   divisor.

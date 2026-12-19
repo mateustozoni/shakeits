@@ -124,7 +124,14 @@ fn collect_calls(stmts: &[Stmt], out: &mut Vec<String>) {
             | ExprKind::IsNaN(a)
             | ExprKind::IsFinite(a)
             | ExprKind::Unary(_, a)
+            | ExprKind::OptField(a, _)
+            | ExprKind::TypeIs(a, _)
+            | ExprKind::Ascribe(a, _)
             | ExprKind::Field(a, _) => expr(a, out),
+            ExprKind::Coalesce(a, b) => {
+                expr(a, out);
+                expr(b, out);
+            }
             ExprKind::Object(fs) => fs.iter().for_each(|(_, a)| expr(a, out)),
             ExprKind::Method(a, _, args) => {
                 expr(a, out);
@@ -351,6 +358,18 @@ enum Val {
     /// An immutable object, flattened: one value per field. There is no SMT
     /// term for the object as a whole.
     Obj(Vec<(String, Val)>),
+    /// `T | undefined`: a presence flag (an SMT Bool) and the payload, which
+    /// is unconstrained while the value is absent (DESIGN A26).
+    Opt { some: String, val: Box<Val> },
+    /// The literal `undefined` / `null`, before it meets a declared type.
+    Undef,
+    /// A discriminated union, flattened: the tag, and the fields of every
+    /// variant (only the ones the tag selects mean anything).
+    Union {
+        tag_name: String,
+        tag: Box<Val>,
+        variants: Vec<(Lit, Vec<(String, Val)>)>,
+    },
 }
 
 /// The elements of an array, column-wise: a scalar element is one
@@ -407,7 +426,67 @@ fn val_has_array(v: &Val) -> bool {
     match v {
         Val::Arr { .. } => true,
         Val::Obj(fs) => fs.iter().any(|(_, v)| val_has_array(v)),
+        Val::Opt { val, .. } => val_has_array(val),
+        Val::Union { variants, .. } => variants
+            .iter()
+            .any(|(_, fs)| fs.iter().any(|(_, v)| val_has_array(v))),
         _ => false,
+    }
+}
+
+/// A literal as an SMT term.
+fn lit_term(l: &Lit) -> String {
+    match l {
+        Lit::Str(s) => smt_string(&s.encode_utf16().collect::<Vec<_>>()),
+        Lit::Int(n) if *n < 0 => format!("(- {})", -n),
+        Lit::Int(n) => n.to_string(),
+    }
+}
+
+/// The SMT term of a scalar value (a tag).
+fn scalar_term(v: &Val) -> Option<&str> {
+    match v {
+        Val::Num(t) | Val::Int(t) | Val::Str(t) | Val::Bool(t) => Some(t),
+        _ => None,
+    }
+}
+
+/// `term` is one of `lits`.
+fn member_of(term: &str, lits: &[Lit]) -> String {
+    let alts: Vec<String> = lits
+        .iter()
+        .map(|l| format!("(= {term} {})", lit_term(l)))
+        .collect();
+    match alts.as_slice() {
+        [one] => one.clone(),
+        _ => format!("(or {})", alts.join(" ")),
+    }
+}
+
+fn and2(a: &str, b: &str) -> String {
+    match (a, b) {
+        ("true", _) => b.to_string(),
+        (_, "true") => a.to_string(),
+        _ => format!("(and {a} {b})"),
+    }
+}
+
+fn show_lits(lits: &[Lit]) -> String {
+    lits.iter()
+        .map(|l| match l {
+            Lit::Str(s) => format!("{s:?}"),
+            Lit::Int(n) => n.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// `x`, `p.x`, `p.x.y`: how an expression is named in messages.
+fn path_of(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Var(n) => Some(n.clone()),
+        ExprKind::Field(o, f) | ExprKind::OptField(o, f) => Some(format!("{}.{f}", path_of(o)?)),
+        _ => None,
     }
 }
 
@@ -440,6 +519,21 @@ fn ty_of(v: &Val) -> Ty {
         Val::Arr { elem, .. } => Ty::Array(Box::new(elem.ty())),
         Val::Str(_) => Ty::String,
         Val::Obj(fs) => Ty::Object(fs.iter().map(|(n, v)| (n.clone(), ty_of(v))).collect()),
+        Val::Opt { val, .. } => Ty::Optional(Box::new(ty_of(val))),
+        // Only reachable when `undefined` is stored somewhere untyped.
+        Val::Undef => Ty::Void,
+        Val::Union {
+            tag_name, variants, ..
+        } => Ty::Union {
+            tag: tag_name.clone(),
+            variants: variants
+                .iter()
+                .map(|(lit, fs)| Variant {
+                    lit: lit.clone(),
+                    fields: fs.iter().map(|(n, v)| (n.clone(), ty_of(v))).collect(),
+                })
+                .collect(),
+        },
     }
 }
 
@@ -465,6 +559,60 @@ fn conforms(v: &Val, ty: &Ty) -> bool {
 /// `c ? a : b` as a term; objects are merged field by field.
 fn ite(float: bool, c: &str, a: Val, b: Val, line: Line) -> R<Val> {
     Ok(match (a, b) {
+        (Val::Undef, Val::Undef) => Val::Undef,
+        // An optional on either side: lift both to "present flag + payload".
+        (a @ (Val::Opt { .. } | Val::Undef), b) | (a, b @ (Val::Opt { .. } | Val::Undef)) => {
+            let split = |v: Val| match v {
+                Val::Opt { some, val } => (some, Some(*val)),
+                Val::Undef => ("false".to_string(), None),
+                v => ("true".to_string(), Some(v)),
+            };
+            let ((sa, va), (sb, vb)) = (split(a), split(b));
+            let val = match (va, vb) {
+                (Some(x), Some(y)) => ite(float, c, x, y, line)?,
+                (Some(x), None) => x,
+                (None, Some(y)) => y,
+                (None, None) => unreachable!("handled above"),
+            };
+            let some = match (sa.as_str(), sb.as_str()) {
+                ("true", "true") => "true".to_string(),
+                ("false", "false") => "false".to_string(),
+                _ => format!("(ite {c} {sa} {sb})"),
+            };
+            Val::Opt {
+                some,
+                val: Box::new(val),
+            }
+        }
+        (
+            Val::Union {
+                tag_name,
+                tag: ta,
+                variants: va,
+            },
+            Val::Union {
+                tag_name: tag_name_b,
+                tag: tb,
+                variants: vb,
+            },
+        ) if tag_name == tag_name_b
+            && va.len() == vb.len()
+            && va.iter().zip(&vb).all(|(x, y)| x.0 == y.0) =>
+        {
+            let mut variants = Vec::new();
+            for ((lit, fa), (_, fb)) in va.into_iter().zip(vb) {
+                let mut fs = Vec::new();
+                for ((n, x), (_, y)) in fa.into_iter().zip(fb) {
+                    fs.push((n, ite(float, c, x, y, line)?));
+                }
+                variants.push((lit, fs));
+            }
+            Val::Union {
+                tag_name,
+                tag: Box::new(ite(float, c, *ta, *tb, line)?),
+                variants,
+            }
+        }
         (Val::Int(a), Val::Int(b)) => Val::Int(format!("(ite {c} {a} {b})")),
         (a @ (Val::Int(_) | Val::Num(_)), b @ (Val::Int(_) | Val::Num(_))) => {
             Val::Num(format!("(ite {c} {} {})", numt(float, &a), numt(float, &b)))
@@ -647,7 +795,72 @@ impl<'m> Gen<'m> {
                 Val::Obj(out)
             }
             Ty::Void => return err(line, "a value of type void"),
+            Ty::Optional(inner) => {
+                let some = format!("{smt}~set");
+                self.decls.push(format!("(declare-const {some} Bool)"));
+                if watch {
+                    self.watch
+                        .push((format!("{display} is defined"), some.clone()));
+                }
+                let val = self.declare_val(inner, smt, display, path, false, watch, line)?;
+                Val::Opt {
+                    some,
+                    val: Box::new(val),
+                }
+            }
+            Ty::Lits(lits) => {
+                let int = matches!(lits.first(), Some(Lit::Int(_)));
+                decl(self, if int { "Int" } else { "String" });
+                path.push(member_of(smt, lits));
+                if int {
+                    Val::Int(smt.to_string())
+                } else {
+                    Val::Str(smt.to_string())
+                }
+            }
+            Ty::Union { tag, variants } => {
+                let lits: Vec<Lit> = variants.iter().map(|v| v.lit.clone()).collect();
+                let tag_val = self.declare_val(
+                    &Ty::Lits(lits),
+                    &format!("{smt}__{tag}"),
+                    &format!("{display}.{tag}"),
+                    path,
+                    false,
+                    watch,
+                    line,
+                )?;
+                let mut vs = Vec::new();
+                for (i, v) in variants.iter().enumerate() {
+                    let mut fields = Vec::new();
+                    for (f, fty) in &v.fields {
+                        let val = self.declare_val(
+                            fty,
+                            &format!("{smt}~{i}__{f}"),
+                            &format!("{display}.{f}"),
+                            path,
+                            false,
+                            watch,
+                            line,
+                        )?;
+                        fields.push((f.clone(), val));
+                    }
+                    vs.push((v.lit.clone(), fields));
+                }
+                Val::Union {
+                    tag_name: tag.clone(),
+                    tag: Box::new(tag_val),
+                    variants: vs,
+                }
+            }
         })
+    }
+
+    /// A fresh, unconstrained value of type `ty` (apart from what the type
+    /// itself guarantees).
+    fn fresh_val(&mut self, ty: &Ty, path: &mut Vec<String>, line: Line) -> R<Val> {
+        self.fresh += 1;
+        let name = format!("u{}", self.fresh);
+        self.declare_val(ty, &name, "", path, false, false, line)
     }
 
     /// Declare the columns of an array of `ty` elements.
@@ -684,8 +897,11 @@ impl<'m> Gen<'m> {
                 }
                 Col::Obj(out)
             }
-            Ty::Array(_) | Ty::Void => {
-                return err(line, "array elements cannot be arrays or void");
+            Ty::Array(_) | Ty::Void | Ty::Optional(_) | Ty::Lits(_) | Ty::Union { .. } => {
+                return err(
+                    line,
+                    "array elements must be number, boolean, string or plain objects of those",
+                );
             }
         })
     }
@@ -706,6 +922,9 @@ impl<'m> Gen<'m> {
             Val::Arr { .. } => {
                 return err(line, "arrays of arrays are not supported");
             }
+            Val::Opt { .. } | Val::Undef | Val::Union { .. } => {
+                return err(line, "array elements cannot be optional or union values");
+            }
         })
     }
 
@@ -722,7 +941,7 @@ impl<'m> Gen<'m> {
                         .map(|(n, t)| Ok((n.clone(), default_val(float, t, line)?)))
                         .collect::<R<Vec<_>>>()?,
                 ),
-                Ty::Array(_) | Ty::Void => {
+                _ => {
                     return err(line, "array elements cannot be arrays or void");
                 }
             })
@@ -945,7 +1164,13 @@ impl<'m> Gen<'m> {
                         format!("`{name}` shadows another variable; rename it (not supported yet)"),
                     );
                 }
-                let v = self.eval(init, &mut st)?;
+                let v = self.eval_raw(init, &mut st)?;
+                if matches!(v, Val::Undef) {
+                    return err(
+                        *line,
+                        "give `undefined` a type: `let x: number | undefined = undefined`",
+                    );
+                }
                 self.claim(name, init, &v, &mut st, *line)?;
                 st.env.insert(name.clone(), v);
                 self.exec(rest, st, f)
@@ -1005,7 +1230,12 @@ impl<'m> Gen<'m> {
                 if !st.env.contains_key(name) {
                     return err(*line, format!("assignment to unknown variable `{name}`"));
                 }
-                let v = self.eval(value, &mut st)?;
+                let mut v = self.eval_raw(value, &mut st)?;
+                // A variable that can be absent stays that way.
+                if let Some(old @ Val::Opt { .. }) = st.env.get(name) {
+                    let ty = ty_of(old);
+                    v = self.coerce(v, &ty, "true", &mut st, "the assigned value", *line)?;
+                }
                 self.claim(name, value, &v, &mut st, *line)?;
                 st.env.insert(name.clone(), v);
                 self.exec(rest, st, f)
@@ -1021,15 +1251,16 @@ impl<'m> Gen<'m> {
                 self.exec(&[els.as_slice(), rest].concat(), st, f)
             }
             Stmt::Return { value, line } => {
-                let v = value.as_ref().map(|e| self.eval(e, &mut st)).transpose()?;
-                if let Some(v) = &v
-                    && f.ret != Ty::Void
-                    && !conforms(v, &f.ret)
-                {
-                    return err(
-                        *line,
-                        "the returned value does not have the declared return type (an object literal must have exactly the declared fields)",
-                    );
+                let mut v = value
+                    .as_ref()
+                    .map(|e| self.eval_raw(e, &mut st))
+                    .transpose()?;
+                if let Some(raw) = v.take() {
+                    v = Some(if f.ret == Ty::Void {
+                        raw
+                    } else {
+                        self.coerce(raw, &f.ret, "true", &mut st, "the returned value", *line)?
+                    });
                 }
                 if let (Some(v), Some(e)) = (&v, value)
                     && val_has_array(v)
@@ -1239,11 +1470,15 @@ impl<'m> Gen<'m> {
 
     /// Evaluate `e` in a copy of `st` extended with `cond`; facts that the
     /// branch learned (from calls) flow back guarded by `cond`.
-    fn eval_under(&mut self, e: &Expr, st: &mut State, cond: String) -> R<Val> {
+    fn eval_under(&mut self, e: &Expr, st: &mut State, cond: String, raw: bool) -> R<Val> {
         let mut inner = st.clone();
         inner.path.push(cond.clone());
         let before = inner.path.len();
-        let v = self.eval(e, &mut inner)?;
+        let v = if raw {
+            self.eval_raw(e, &mut inner)?
+        } else {
+            self.eval(e, &mut inner)?
+        };
         let learned = &inner.path[before..];
         if !learned.is_empty() {
             st.path
@@ -1252,9 +1487,415 @@ impl<'m> Gen<'m> {
         Ok(v)
     }
 
+    /// Evaluate `e` where a definite value is needed: a possibly-`undefined`
+    /// value is an obligation ("`x` is not undefined"), like TypeScript's
+    /// strictNullChecks but proved from the path (docs/DESIGN.md A26).
     fn eval(&mut self, e: &Expr, st: &mut State) -> R<Val> {
+        let v = self.eval_raw(e, st)?;
+        self.unwrap_at(v, e, st)
+    }
+
+    fn unwrap_at(&mut self, v: Val, e: &Expr, st: &State) -> R<Val> {
+        match v {
+            Val::Opt { some, val } => {
+                let what = match path_of(e) {
+                    Some(p) => format!("`{p}` is not undefined"),
+                    None => "the value is not undefined".to_string(),
+                };
+                self.oblige(st, some, what, e.line);
+                Ok(*val)
+            }
+            Val::Undef => err(e.line, "`undefined` cannot be used as a value here"),
+            v => Ok(v),
+        }
+    }
+
+    /// Field `name` of an object or discriminated union. Reading a field that
+    /// only some variants have is an obligation: the tag must select one.
+    fn member(&mut self, v: Val, name: &str, st: &State, line: Line) -> R<Val> {
+        match v {
+            Val::Obj(fs) => match fs.into_iter().find(|(n, _)| n == name) {
+                Some((_, v)) => Ok(v),
+                None => err(line, format!("the object has no field `{name}`")),
+            },
+            Val::Union {
+                tag_name,
+                tag,
+                variants,
+            } => {
+                if name == tag_name {
+                    return Ok(*tag);
+                }
+                let owners: Vec<(Lit, Val)> = variants
+                    .iter()
+                    .filter_map(|(l, fs)| {
+                        fs.iter()
+                            .find(|(n, _)| n == name)
+                            .map(|(_, v)| (l.clone(), v.clone()))
+                    })
+                    .collect();
+                if owners.is_empty() {
+                    return err(
+                        line,
+                        format!("no variant of the union has a field `{name}`"),
+                    );
+                }
+                let t = scalar_term(&tag).unwrap_or("").to_string();
+                if owners.len() < variants.len() {
+                    let lits: Vec<Lit> = owners.iter().map(|(l, _)| l.clone()).collect();
+                    self.oblige(
+                        st,
+                        member_of(&t, &lits),
+                        format!(
+                            "`.{name}` is only read when `.{tag_name}` is {}",
+                            show_lits(&lits)
+                        ),
+                        line,
+                    );
+                }
+                let mut it = owners.into_iter().rev();
+                let (_, mut acc) = it.next().expect("non-empty");
+                for (l, v) in it {
+                    acc = ite(
+                        self.float,
+                        &format!("(= {t} {})", lit_term(&l)),
+                        v,
+                        acc,
+                        line,
+                    )?;
+                }
+                Ok(acc)
+            }
+            Val::Str(t) if name == "length" => Ok(Val::Int(format!("(str.len {t})"))),
+            Val::Arr { len, .. } if name == "length" => Ok(Val::Int(len)),
+            _ => err(line, format!("`.{name}` is only supported on objects")),
+        }
+    }
+
+    /// `a === b` where at least one side may be absent: equal when both are
+    /// absent, or both present and equal.
+    fn opt_eq(&mut self, a: Val, b: Val, line: Line) -> R<String> {
+        let split = |v: Val| match v {
+            Val::Opt { some, val } => (some, Some(*val)),
+            Val::Undef => ("false".to_string(), None),
+            v => ("true".to_string(), Some(v)),
+        };
+        let ((sa, va), (sb, vb)) = (split(a), split(b));
+        let both_absent = format!("(and (not {sa}) (not {sb}))");
+        let both_equal = match (va, vb) {
+            (Some(x), Some(y)) => {
+                let eq = self.scalar_eq(&x, &y, line)?;
+                format!("(and {sa} {sb} {eq})")
+            }
+            _ => "false".to_string(),
+        };
+        Ok(format!("(or {both_absent} {both_equal})"))
+    }
+
+    fn scalar_eq(&self, a: &Val, b: &Val, line: Line) -> R<String> {
+        Ok(match (a, b) {
+            (Val::Int(x), Val::Int(y))
+            | (Val::Str(x), Val::Str(y))
+            | (Val::Bool(x), Val::Bool(y)) => {
+                format!("(= {x} {y})")
+            }
+            (x @ (Val::Num(_) | Val::Int(_)), y @ (Val::Num(_) | Val::Int(_))) => {
+                let (x, y) = (numt(self.float, x), numt(self.float, y));
+                if self.float {
+                    format!("(fp.eq {x} {y})")
+                } else {
+                    format!("(= {x} {y})")
+                }
+            }
+            _ => {
+                return err(
+                    line,
+                    "`===` against a possibly-undefined value is only supported on numbers, booleans and strings",
+                );
+            }
+        })
+    }
+
+    /// `typeof v === name`
+    fn type_is(&self, v: &Val, name: &str, line: Line) -> R<String> {
+        let b = |t: bool| t.to_string();
+        Ok(match v {
+            Val::Opt { some, val } => {
+                if name == "undefined" {
+                    format!("(not {some})")
+                } else if name == "object" {
+                    return err(
+                        line,
+                        "`typeof x === \"object\"` on a possibly-absent value is not supported (`null` is an object, and `null` / `undefined` are one value here); compare with `undefined` instead",
+                    );
+                } else {
+                    and2(some, &self.type_is(val, name, line)?)
+                }
+            }
+            Val::Undef => b(name == "undefined"),
+            Val::Num(_) | Val::Int(_) => b(name == "number"),
+            Val::Bool(_) => b(name == "boolean"),
+            Val::Str(_) => b(name == "string"),
+            Val::Obj(_) | Val::Arr { .. } | Val::Union { .. } => b(name == "object"),
+        })
+    }
+
+    /// Fix the shape of `v` to the declared type `ty`: wrap a value as
+    /// present, fill in absent optional fields, and prove that literal-union
+    /// members and possibly-absent values fit (`guard` is what is known to
+    /// hold where `v` is actually looked at).
+    fn coerce(
+        &mut self,
+        v: Val,
+        ty: &Ty,
+        guard: &str,
+        st: &mut State,
+        what: &str,
+        line: Line,
+    ) -> R<Val> {
+        let bad = || {
+            err(
+                line,
+                format!(
+                    "{what} does not have the declared type (an object literal must have exactly the declared fields, and a union needs a literal tag)"
+                ),
+            )
+        };
+        if let Ty::Optional(inner) = ty {
+            return Ok(match v {
+                Val::Undef => Val::Opt {
+                    some: "false".into(),
+                    val: Box::new(self.fresh_val(inner, &mut st.path, line)?),
+                },
+                Val::Opt { some, val } => {
+                    let g = and2(guard, &some);
+                    let val = self.coerce(*val, inner, &g, st, what, line)?;
+                    Val::Opt {
+                        some,
+                        val: Box::new(val),
+                    }
+                }
+                v => {
+                    let val = self.coerce(v, inner, guard, st, what, line)?;
+                    Val::Opt {
+                        some: "true".into(),
+                        val: Box::new(val),
+                    }
+                }
+            });
+        }
+        let v = match v {
+            Val::Opt { some, val } => {
+                self.oblige_if(
+                    st,
+                    guard,
+                    some,
+                    format!("{what} is not undefined (the declared type does not allow it)"),
+                    line,
+                );
+                *val
+            }
+            Val::Undef => {
+                return err(
+                    line,
+                    format!("{what} is `undefined`, but the declared type does not allow it"),
+                );
+            }
+            v => v,
+        };
+        match (ty, v) {
+            (Ty::Number, v @ (Val::Num(_) | Val::Int(_)))
+            | (Ty::Boolean, v @ Val::Bool(_))
+            | (Ty::String, v @ Val::Str(_)) => Ok(v),
+            (Ty::Lits(lits), v @ (Val::Str(_) | Val::Int(_) | Val::Num(_))) => {
+                let int = matches!(lits.first(), Some(Lit::Int(_)));
+                if int == matches!(v, Val::Str(_)) {
+                    return bad();
+                }
+                let t = scalar_term(&v).expect("scalar").to_string();
+                let alts: Vec<String> = lits
+                    .iter()
+                    .map(|l| match (l, &v) {
+                        (Lit::Int(n), Val::Num(_)) if self.float => {
+                            format!("(fp.eq {t} {})", fp_literal(*n as f64))
+                        }
+                        (Lit::Int(n), Val::Num(_)) => {
+                            format!("(= {t} (to_real {}))", lit_term(&Lit::Int(*n)))
+                        }
+                        (l, _) => format!("(= {t} {})", lit_term(l)),
+                    })
+                    .collect();
+                self.oblige_if(
+                    st,
+                    guard,
+                    format!("(or {})", alts.join(" ")),
+                    format!("{what} is one of {}", show_lits(lits)),
+                    line,
+                );
+                Ok(v)
+            }
+            (Ty::Array(t), v @ Val::Arr { .. }) if conforms(&v, &Ty::Array(t.clone())) => Ok(v),
+            (Ty::Object(fts), Val::Obj(vs)) => Ok(Val::Obj(
+                self.coerce_fields(vs, fts, guard, st, what, line)?,
+            )),
+            (
+                Ty::Union { tag, variants },
+                Val::Union {
+                    tag_name,
+                    tag: tv,
+                    variants: vvs,
+                },
+            ) => {
+                if tag_name != *tag
+                    || vvs.len() != variants.len()
+                    || !variants
+                        .iter()
+                        .all(|v| vvs.iter().any(|(l, _)| *l == v.lit))
+                {
+                    return bad();
+                }
+                let mut out = Vec::new();
+                for var in variants {
+                    let (_, fs) = vvs.iter().find(|(l, _)| *l == var.lit).expect("checked");
+                    let fs = self.coerce_fields(fs.clone(), &var.fields, guard, st, what, line)?;
+                    out.push((var.lit.clone(), fs));
+                }
+                Ok(Val::Union {
+                    tag_name,
+                    tag: tv,
+                    variants: out,
+                })
+            }
+            (Ty::Union { tag, variants }, Val::Obj(mut vs)) => {
+                let Some(pos) = vs.iter().position(|(n, _)| n == tag) else {
+                    return bad();
+                };
+                let (_, tv) = vs.remove(pos);
+                let Some(t) = scalar_term(&tv).map(str::to_string) else {
+                    return bad();
+                };
+                let Some(chosen) = variants.iter().position(|v| lit_term(&v.lit) == t) else {
+                    return err(
+                        line,
+                        format!(
+                            "{what}: the `{tag}` of an object built for a union must be one of its literal tags ({})",
+                            show_lits(&variants.iter().map(|v| v.lit.clone()).collect::<Vec<_>>())
+                        ),
+                    );
+                };
+                let mut out = Vec::new();
+                for (i, var) in variants.iter().enumerate() {
+                    let fs = if i == chosen {
+                        self.coerce_fields(
+                            std::mem::take(&mut vs),
+                            &var.fields,
+                            guard,
+                            st,
+                            what,
+                            line,
+                        )?
+                    } else {
+                        let mut fs = Vec::new();
+                        for (f, fty) in &var.fields {
+                            fs.push((f.clone(), self.fresh_val(fty, &mut st.path, line)?));
+                        }
+                        fs
+                    };
+                    out.push((var.lit.clone(), fs));
+                }
+                Ok(Val::Union {
+                    tag_name: tag.clone(),
+                    tag: Box::new(tv),
+                    variants: out,
+                })
+            }
+            _ => bad(),
+        }
+    }
+
+    /// The fields of an object against its declared fields: exactly those,
+    /// except that absent ones may be left out when optional.
+    fn coerce_fields(
+        &mut self,
+        mut vs: Vec<(String, Val)>,
+        fts: &[(String, Ty)],
+        guard: &str,
+        st: &mut State,
+        what: &str,
+        line: Line,
+    ) -> R<Vec<(String, Val)>> {
+        let mut out = Vec::new();
+        for (n, fty) in fts {
+            let fv = match vs.iter().position(|(m, _)| m == n) {
+                Some(i) => vs.remove(i).1,
+                None if matches!(fty, Ty::Optional(_)) => Val::Undef,
+                None => {
+                    return err(line, format!("{what} is missing the field `{n}`"));
+                }
+            };
+            out.push((
+                n.clone(),
+                self.coerce(fv, fty, guard, st, &format!("{what}.{n}"), line)?,
+            ));
+        }
+        if let Some((n, _)) = vs.first() {
+            return err(
+                line,
+                format!("{what} has a field `{n}` that the declared type does not have"),
+            );
+        }
+        Ok(out)
+    }
+
+    /// [`Self::oblige`] for a fact that only matters where `guard` holds.
+    fn oblige_if(&mut self, st: &State, guard: &str, goal: String, what: String, line: Line) {
+        let goal = if guard == "true" {
+            goal
+        } else {
+            format!("(=> {guard} {goal})")
+        };
+        self.oblige(st, goal, what, line);
+    }
+
+    fn eval_raw(&mut self, e: &Expr, st: &mut State) -> R<Val> {
         let line = e.line;
         Ok(match &e.kind {
+            ExprKind::Undef => Val::Undef,
+            ExprKind::Ascribe(a, ty) => {
+                let v = self.eval_raw(a, st)?;
+                self.coerce(v, ty, "true", st, "the value", line)?
+            }
+            ExprKind::OptField(o, name) => match self.eval_raw(o, st)? {
+                Val::Opt { some, val } => {
+                    let mut inner = st.clone();
+                    inner.path.push(some.clone());
+                    match self.member(*val, name, &inner, line)? {
+                        Val::Opt { some: q, val } => Val::Opt {
+                            some: and2(&some, &q),
+                            val,
+                        },
+                        Val::Undef => Val::Undef,
+                        v => Val::Opt {
+                            some,
+                            val: Box::new(v),
+                        },
+                    }
+                }
+                Val::Undef => Val::Undef,
+                other => self.member(other, name, st, line)?,
+            },
+            ExprKind::Coalesce(a, b) => match self.eval_raw(a, st)? {
+                Val::Opt { some, val } => {
+                    let r = self.eval_under(b, st, format!("(not {some})"), true)?;
+                    ite(self.float, &some, *val, r, line)?
+                }
+                Val::Undef => self.eval_raw(b, st)?,
+                other => other,
+            },
+            ExprKind::TypeIs(a, name) => {
+                let v = self.eval_raw(a, st)?;
+                Val::Bool(self.type_is(&v, name, line)?)
+            }
             ExprKind::Num(v) if v.fract() == 0.0 && v.abs() < 9.0e15 && !v.is_sign_negative() => {
                 Val::Int(format!("{}", *v as i64))
             }
@@ -1285,17 +1926,14 @@ impl<'m> Gen<'m> {
                 },
                 _ => return err(line, "`.length` is only supported on arrays and string"),
             },
-            ExprKind::Field(o, name) => match self.eval(o, st)? {
-                Val::Obj(fs) => match fs.into_iter().find(|(n, _)| n == name) {
-                    Some((_, v)) => v,
-                    None => return err(line, format!("the object has no field `{name}`")),
-                },
-                _ => return err(line, format!("`.{name}` is only supported on objects")),
-            },
+            ExprKind::Field(o, name) => {
+                let v = self.eval(o, st)?;
+                self.member(v, name, st, line)?
+            }
             ExprKind::Object(fields) => {
                 let mut out = Vec::new();
                 for (n, e) in fields {
-                    let v = self.eval(e, st)?;
+                    let v = self.eval_raw(e, st)?;
                     if val_has_array(&v) && Self::aliases_owned(e, st) {
                         return err(
                             line,
@@ -1390,7 +2028,7 @@ impl<'m> Gen<'m> {
                 } else {
                     l.clone()
                 };
-                let Val::Bool(r) = self.eval_under(r, st, guard)? else {
+                let Val::Bool(r) = self.eval_under(r, st, guard, false)? else {
                     return err(line, "expected a boolean");
                 };
                 let smt_op = match op {
@@ -1413,8 +2051,22 @@ impl<'m> Gen<'m> {
                 self.math(*f, vals, st)?
             }
             ExprKind::Binary(op, l, r) => {
-                let lv = self.eval(l, st)?;
-                let rv = self.eval(r, st)?;
+                let (lv, rv) = if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    let (lv, rv) = (self.eval_raw(l, st)?, self.eval_raw(r, st)?);
+                    if matches!(lv, Val::Opt { .. } | Val::Undef)
+                        || matches!(rv, Val::Opt { .. } | Val::Undef)
+                    {
+                        let eq = self.opt_eq(lv, rv, line)?;
+                        return Ok(Val::Bool(if *op == BinOp::Eq {
+                            eq
+                        } else {
+                            format!("(not {eq})")
+                        }));
+                    }
+                    (lv, rv)
+                } else {
+                    (self.eval(l, st)?, self.eval(r, st)?)
+                };
                 // Integer arithmetic (lengths, small literals) stays exact in
                 // both modes; in float mode a division is a double division.
                 let both_int = matches!((&lv, &rv), (Val::Int(_), Val::Int(_)))
@@ -1457,8 +2109,8 @@ impl<'m> Gen<'m> {
                             format!("(not {eq})")
                         })
                     }
-                    (BinOp::Eq | BinOp::Ne, Val::Obj(_), _)
-                    | (BinOp::Eq | BinOp::Ne, _, Val::Obj(_)) => {
+                    (BinOp::Eq | BinOp::Ne, Val::Obj(_) | Val::Union { .. }, _)
+                    | (BinOp::Eq | BinOp::Ne, _, Val::Obj(_) | Val::Union { .. }) => {
                         return err(
                             line,
                             "`===` on objects is reference equality in JavaScript, so it cannot be verified; compare the fields (`a.x === b.x`)",
@@ -1527,8 +2179,8 @@ impl<'m> Gen<'m> {
             }
             ExprKind::Cond(c, a, b) => {
                 let c = self.eval_bool(c, st)?;
-                let a = self.eval_under(a, st, c.clone())?;
-                let b = self.eval_under(b, st, format!("(not {c})"))?;
+                let a = self.eval_under(a, st, c.clone(), true)?;
+                let b = self.eval_under(b, st, format!("(not {c})"), true)?;
                 ite(self.float, &c, a, b, line)?
             }
             ExprKind::Call(name, args) => self.call(name, args, st, line)?,
@@ -1813,7 +2465,12 @@ impl<'m> Gen<'m> {
         let Some(callee) = self.funcs.get(name).copied() else {
             return err(line, format!("call to unknown function `{name}`"));
         };
-        if callee.params.len() != args.len() {
+        let required = callee
+            .params
+            .iter()
+            .rposition(|(_, t)| !matches!(t, Ty::Optional(_)))
+            .map_or(0, |i| i + 1);
+        if args.len() > callee.params.len() || args.len() < required {
             return err(
                 line,
                 format!("`{name}` expects {} arguments", callee.params.len()),
@@ -1823,14 +2480,19 @@ impl<'m> Gen<'m> {
             path: st.path.clone(),
             ..State::default()
         };
-        for ((pname, pty), a) in callee.params.iter().zip(args) {
-            let v = self.eval(a, st)?;
-            if !conforms(&v, pty) {
-                return err(
-                    line,
-                    format!("argument `{pname}` of `{name}` does not have the parameter's type"),
-                );
-            }
+        for (k, (pname, pty)) in callee.params.iter().enumerate() {
+            let v = match args.get(k) {
+                Some(a) => self.eval_raw(a, st)?,
+                None => Val::Undef,
+            };
+            let v = self.coerce(
+                v,
+                pty,
+                "true",
+                st,
+                &format!("argument `{pname}` of `{name}`"),
+                line,
+            )?;
             callee_st.env.insert(pname.clone(), v);
         }
         callee_st.path = st.path.clone();
@@ -1944,7 +2606,9 @@ fn numt(float: bool, v: &Val) -> String {
         },
         Val::Int(t) => format!("(to_real {t})"),
         Val::Num(t) | Val::Bool(t) | Val::Str(t) => t.clone(),
-        Val::Arr { .. } | Val::Obj(_) => String::new(),
+        Val::Arr { .. } | Val::Obj(_) | Val::Opt { .. } | Val::Undef | Val::Union { .. } => {
+            String::new()
+        }
     }
 }
 
@@ -2275,7 +2939,7 @@ mod string_object_tests {
             "type P = { x: number; y: number };\n@verify\nfunction f(): P { return { x: 1 }; }\n",
         )
         .unwrap_err();
-        assert!(e.message.contains("return type"), "{}", e.message);
+        assert!(e.message.contains("missing the field"), "{}", e.message);
     }
 
     #[test]
@@ -2972,6 +3636,176 @@ mod recursion_tests {
         let src = "@requires Number.isInteger(n) && n >= 0\n@ensures result >= 0 && (n < 2 ? result === n : result >= 1)\n@decreases n\nfunction fib(n: number): number {\n  if (n < 2) { return n; }\n  return fib(n - 1) + fib(n - 2);\n}\n@requires Number.isInteger(a) && Number.isInteger(b) && a >= 0 && b >= 0\n@ensures result >= 0\n@decreases b\nfunction gcd(a: number, b: number): number {\n  if (b === 0) { return a; }\n  return gcd(b, a % b);\n}\n";
         if let Some(v) = proves(src) {
             assert_eq!(v, [true, true]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod union_tests {
+    use super::*;
+
+    /// `Some(true)` when every obligation of the first function proves; `None`
+    /// without z3.
+    fn proves(src: &str) -> Option<bool> {
+        let m = shakeits_syntax::parse_module(src);
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        let obs = plan(&m).remove(0).obligations.expect("not skipped");
+        let mut all = true;
+        for o in &obs {
+            match check(o, std::path::Path::new("z3"), 20) {
+                Verdict::Proved => {}
+                Verdict::Refuted(_) => all = false,
+                Verdict::Unknown(m) if m.contains("could not run") => return None,
+                Verdict::Unknown(m) => panic!("{m}"),
+            }
+        }
+        Some(all)
+    }
+
+    fn check_cases(cases: &[(&str, bool)]) {
+        for (src, want) in cases {
+            if let Some(got) = proves(src) {
+                assert_eq!(got, *want, "{src}");
+            }
+        }
+    }
+
+    const SHAPE: &str = "type S = { kind: \"c\"; r: number } | { kind: \"q\"; s: number };\n";
+
+    #[test]
+    fn using_an_optional_needs_narrowing() {
+        check_cases(&[
+            (
+                "/** @verify */\nfunction f(x: number | undefined): number { return x + 1; }",
+                false,
+            ),
+            (
+                "/** @requires x !== undefined */\nfunction f(x: number | undefined): number { return x + 1; }",
+                true,
+            ),
+            (
+                "/** @ensures result >= 0 */\nfunction f(x?: number): number { if (x === undefined) { return 0; } return x < 0 ? 0 : x; }",
+                true,
+            ),
+            (
+                "/** @ensures result >= 0 */\nfunction f(x: number | null): number { if (x != null && x > 0) { return x; } return 0; }",
+                true,
+            ),
+            (
+                "/** @ensures result === 0 */\nfunction f(x: number | undefined): number { return x ?? 1; }",
+                false,
+            ),
+            (
+                "/** @ensures result === 1 */\nfunction f(x: number | undefined): number { if (x !== undefined) { return 1; } return 1; }",
+                true,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn returning_undefined_needs_an_optional_type() {
+        check_cases(&[
+            (
+                "/** @ensures result === undefined || result === 1 */\nfunction f(x: boolean): number | undefined { if (x) { return 1; } return undefined; }",
+                true,
+            ),
+            (
+                "/** @ensures result !== undefined */\nfunction f(x: boolean): number | undefined { if (x) { return 1; } return undefined; }",
+                false,
+            ),
+        ]);
+        let m = shakeits_syntax::parse_module(
+            "/** @verify */\nfunction f(): number { return undefined; }",
+        );
+        assert!(plan(&m).remove(0).obligations.is_err());
+    }
+
+    #[test]
+    fn discriminated_union_fields_need_the_tag() {
+        let case = |contract: &str, body: &str| {
+            format!("{SHAPE}/**\n * {contract}\n */\nfunction f(s: S): number {{ {body} }}")
+        };
+        let unnarrowed = case("@verify", "return s.r;");
+        let narrowed = case(
+            "@ensures result === s.r",
+            "if (s.kind === \"c\") { return s.r; } return 0 - 1;",
+        );
+        let wrong = case(
+            "@ensures result === s.r",
+            "if (s.kind === \"q\") { return s.r; } return 0;",
+        );
+        let by_switch = case(
+            "@ensures result === (s.kind === \"c\" ? s.r : s.s)",
+            "switch (s.kind) { case \"c\": return s.r; case \"q\": return s.s; }",
+        );
+        let required = case(
+            "@requires s.kind === \"c\"\n * @ensures result === s.r",
+            "return s.r;",
+        );
+        check_cases(&[
+            (&unnarrowed, false),
+            (&narrowed, false),
+            (&wrong, false),
+            (&by_switch, true),
+            (&required, true),
+        ]);
+    }
+
+    #[test]
+    fn literal_unions_are_assumed_for_params_and_proved_for_results() {
+        check_cases(&[
+            (
+                "/** @ensures result === 1 || result === 2 */\nfunction f(a: 1 | 2): number { return a; }",
+                true,
+            ),
+            (
+                "/** @verify */\nfunction f(a: number): 1 | 2 { return a; }",
+                false,
+            ),
+            (
+                "/** @ensures result === \"x\" || result === \"y\" */\nfunction f(a: \"x\" | \"y\"): string { return a; }",
+                true,
+            ),
+            (
+                "/** @verify */\nfunction f(a: string): \"x\" | \"y\" { return a; }",
+                false,
+            ),
+            (
+                "/** @verify */\nfunction f(a: string): \"x\" | \"y\" { return a === \"x\" ? \"x\" : \"y\"; }",
+                true,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn unsupported_unions_are_clear_errors() {
+        for src in [
+            "/** @verify */\nfunction f(a: number | string): number { return 1; }",
+            "/** @verify */\nfunction f(a: { x: number } | { y: number }): number { return 1; }",
+            "/** @verify */\nfunction f(a: number | null | undefined): number { return 1; }",
+            "/** @verify */\nfunction f(a: (number | undefined)[]): number { return 1; }",
+        ] {
+            let m = shakeits_syntax::parse_module(src);
+            let bad = !m.errors.is_empty()
+                || m.functions
+                    .iter()
+                    .any(|f| f.body.is_err() || f.params.is_empty());
+            assert!(
+                bad || plan(&m).iter().any(|p| p.obligations.is_err()),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_values_do_not_crash_lean_export() {
+        let m = shakeits_syntax::parse_module(&format!(
+            "{SHAPE}/** @verify */\nfunction f(s: S, x?: number): number {{ return s.kind === \"c\" ? s.r : x ?? 0; }}\n"
+        ));
+        for p in plan(&m) {
+            for (n, ob) in p.obligations.unwrap().iter().enumerate() {
+                let _ = to_lean(ob, &theorem_name(&p.name, n), "");
+            }
         }
     }
 }

@@ -83,6 +83,11 @@ pub(crate) fn lower_function<'a>(
                 );
             }
         };
+        let ty = if p.optional && !matches!(ty, Ty::Optional(_)) {
+            Ty::Optional(Box::new(ty))
+        } else {
+            ty
+        };
         params.push((pname, ty));
     }
     if f.params.rest.is_some() {
@@ -155,7 +160,151 @@ pub(crate) fn lower_function<'a>(
     })
 }
 
-const UNSUPPORTED_TYPE: &str = "supported types are `number`, `boolean`, `string`, arrays `T[]` / `Array<T>` (readonly or not) of those or of immutable objects, `void` and immutable objects (type literals, or `type`/`interface` declared in this file) of those";
+const UNSUPPORTED_TYPE: &str = "supported types are `number`, `boolean`, `string`, arrays `T[]` / `Array<T>` (readonly or not) of those or of immutable objects, `void`, immutable objects (type literals, or `type`/`interface` declared in this file) of those, `T | undefined` / `T | null`, string and integer literal unions, and discriminated unions of objects";
+
+/// Build the type of a union from its lowered members. `absent` records a
+/// `null` or `undefined` member (`Some(true)` for `null`).
+fn make_union(members: Vec<Ty>, nulls: u8, line: Line) -> R<Ty> {
+    // `null | undefined` together are two different absent values.
+    if nulls == 3 {
+        return err(
+            line,
+            "a type with both `null` and `undefined` is not supported: `null` and `undefined` are one absent value here (use `T | undefined`)",
+        );
+    }
+    let mut absent = nulls != 0;
+    let mut rest: Vec<Ty> = Vec::new();
+    for m in members {
+        match m {
+            Ty::Optional(t) => {
+                absent = true;
+                rest.push(*t);
+            }
+            m => rest.push(m),
+        }
+    }
+    let inner = if rest.is_empty() {
+        return err(
+            line,
+            "`undefined` / `null` alone is not a supported type (use `T | undefined`)",
+        );
+    } else if rest.len() == 1 {
+        rest.pop().expect("one member")
+    } else if rest.iter().all(|t| matches!(t, Ty::Lits(_))) {
+        let mut lits: Vec<Lit> = Vec::new();
+        for t in rest {
+            let Ty::Lits(ls) = t else { unreachable!() };
+            for l in ls {
+                if !lits.contains(&l) {
+                    lits.push(l);
+                }
+            }
+        }
+        let strs = lits.iter().filter(|l| matches!(l, Lit::Str(_))).count();
+        if strs != 0 && strs != lits.len() {
+            return err(line, "a literal union must be all strings or all integers");
+        }
+        Ty::Lits(lits)
+    } else if rest.iter().all(|t| matches!(t, Ty::Object(_))) {
+        discriminated(rest, line)?
+    } else {
+        return err(
+            line,
+            "unsupported union: only `T | undefined`, unions of string or integer literals, and discriminated unions of object types are supported",
+        );
+    };
+    if matches!(inner, Ty::Void) {
+        return err(line, "`void` cannot be part of a union");
+    }
+    Ok(if absent {
+        Ty::Optional(Box::new(inner))
+    } else {
+        inner
+    })
+}
+
+/// Object types that all fix one field to a distinct single literal.
+fn discriminated(objs: Vec<Ty>, line: Line) -> R<Ty> {
+    let objs: Vec<Vec<(String, Ty)>> = objs
+        .into_iter()
+        .map(|t| match t {
+            Ty::Object(fs) => fs,
+            _ => unreachable!(),
+        })
+        .collect();
+    let single = |fs: &Vec<(String, Ty)>, name: &str| -> Option<Lit> {
+        match fs.iter().find(|(n, _)| n == name) {
+            Some((_, Ty::Lits(ls))) if ls.len() == 1 => Some(ls[0].clone()),
+            _ => None,
+        }
+    };
+    let tag = objs[0].iter().map(|(n, _)| n.clone()).find(|n| {
+        let lits: Vec<Option<Lit>> = objs.iter().map(|fs| single(fs, n)).collect();
+        lits.iter().all(|l| l.is_some())
+            && lits.iter().enumerate().all(|(i, l)| {
+                !lits[..i].contains(l)
+                    && matches!(
+                        (l, lits[0].as_ref()),
+                        (Some(Lit::Str(_)), Some(Lit::Str(_)))
+                            | (Some(Lit::Int(_)), Some(Lit::Int(_)))
+                    )
+            })
+    });
+    let Some(tag) = tag else {
+        return err(
+            line,
+            "a union of object types needs a discriminant: a field that has a different single literal type (`kind: \"circle\"`) in every member",
+        );
+    };
+    let variants = objs
+        .iter()
+        .map(|fs| Variant {
+            lit: single(fs, &tag).expect("checked above"),
+            fields: fs.iter().filter(|(n, _)| *n != tag).cloned().collect(),
+        })
+        .collect();
+    Ok(Ty::Union { tag, variants })
+}
+
+/// A string or integer literal type.
+fn literal_type(l: &ast::TSLiteral<'_>, line: Line) -> R<Ty> {
+    let int = |v: f64| -> R<Ty> {
+        if v.fract() == 0.0 && v.abs() < 9.0e15 {
+            Ok(Ty::Lits(vec![Lit::Int(v as i64)]))
+        } else {
+            err(line, "only integer number literal types are supported")
+        }
+    };
+    match l {
+        ast::TSLiteral::StringLiteral(s) => Ok(Ty::Lits(vec![Lit::Str(String::from_utf16_lossy(
+            &s.value.encode_utf16().collect::<Vec<_>>(),
+        ))])),
+        ast::TSLiteral::NumericLiteral(n) => int(n.value),
+        ast::TSLiteral::UnaryExpression(u)
+            if u.operator == UnaryOperator::UnaryNegation
+                && matches!(&u.argument, Expression::NumericLiteral(_)) =>
+        {
+            let Expression::NumericLiteral(n) = &u.argument else {
+                unreachable!()
+            };
+            int(-n.value)
+        }
+        _ => err(
+            line,
+            "only string and integer literal types are supported (not boolean, bigint or template literals)",
+        ),
+    }
+}
+
+/// Does a value of this type need its shape fixed by the declared type
+/// (optional fields to fill in, literals to check)?
+fn needs_ascription(t: &Ty) -> bool {
+    match t {
+        Ty::Optional(_) | Ty::Lits(_) | Ty::Union { .. } => true,
+        Ty::Object(fs) => fs.iter().any(|(_, t)| needs_ascription(t)),
+        _ => false,
+    }
+}
 
 /// `T[]`, where `T` is a scalar or an object without arrays.
 fn array_of(elem: Ty, line: Line) -> R<Ty> {
@@ -165,6 +314,19 @@ fn array_of(elem: Ty, line: Line) -> R<Ty> {
             Ty::Object(fs) => fs.iter().any(|(_, t)| has_array(t)),
             _ => false,
         }
+    }
+    fn has_union(t: &Ty) -> bool {
+        match t {
+            Ty::Optional(_) | Ty::Lits(_) | Ty::Union { .. } => true,
+            Ty::Object(fs) => fs.iter().any(|(_, t)| has_union(t)),
+            _ => false,
+        }
+    }
+    if has_union(&elem) {
+        return err(
+            line,
+            "array elements cannot be optional, literal-union or discriminated-union types (use a plain `number`, `string`, ... or an object of those)",
+        );
     }
     if elem == Ty::Void || has_array(&elem) {
         return err(
@@ -187,6 +349,22 @@ fn lower_type<'a>(t: &TSType<'a>, line: Line, env: &TypeEnv<'a>, depth: u32) -> 
         TSType::TSBooleanKeyword(_) => Ty::Boolean,
         TSType::TSStringKeyword(_) => Ty::String,
         TSType::TSVoidKeyword(_) => Ty::Void,
+        TSType::TSLiteralType(l) => literal_type(&l.literal, line)?,
+        TSType::TSParenthesizedType(p) => {
+            return lower_type(&p.type_annotation, line, env, depth + 1);
+        }
+        TSType::TSUnionType(u) => {
+            let mut members = Vec::new();
+            let mut nulls = 0u8;
+            for m in &u.types {
+                match m {
+                    TSType::TSUndefinedKeyword(_) => nulls |= 1,
+                    TSType::TSNullKeyword(_) => nulls |= 2,
+                    m => members.push(lower_type(m, line, env, depth + 1)?),
+                }
+            }
+            make_union(members, nulls, line)?
+        }
         TSType::TSArrayType(a) => {
             array_of(lower_type(&a.element_type, line, env, depth + 1)?, line)?
         }
@@ -260,10 +438,10 @@ fn object_fields<'a>(
             return err(line, "object field names must be plain identifiers");
         };
         let name = key.name.to_string();
-        if p.optional || p.computed {
+        if p.computed {
             return err(
                 line,
-                format!("field `{name}` is optional or computed, which is not supported"),
+                format!("field `{name}` is computed, which is not supported"),
             );
         }
         let Some(ann) = &p.type_annotation else {
@@ -273,6 +451,11 @@ fn object_fields<'a>(
         if ty == Ty::Void {
             return err(line, format!("field `{name}` cannot have type void"));
         }
+        let ty = if p.optional && !matches!(ty, Ty::Optional(_)) {
+            Ty::Optional(Box::new(ty))
+        } else {
+            ty
+        };
         if fields.iter().any(|(n, _)| *n == name) {
             return err(line, format!("duplicate field `{name}`"));
         }
@@ -285,6 +468,27 @@ fn object_fields<'a>(
 /// `{x: number, y: string}`.
 fn jsdoc_ty(t: &str, line: Line) -> R<Ty> {
     let t = t.trim();
+    let alts = split_union(t);
+    if alts.len() > 1 {
+        let mut members = Vec::new();
+        let mut nulls = 0u8;
+        for a in alts {
+            match a.trim() {
+                "undefined" => nulls |= 1,
+                "null" => nulls |= 2,
+                a => members.push(jsdoc_ty(a, line)?),
+            }
+        }
+        return make_union(members, nulls, line);
+    }
+    for q in ['"', '\''] {
+        if let Some(lit) = t.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
+            return Ok(Ty::Lits(vec![Lit::Str(lit.to_string())]));
+        }
+    }
+    if let Ok(n) = t.parse::<i64>() {
+        return Ok(Ty::Lits(vec![Lit::Int(n)]));
+    }
     if let Some(inner) = t.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
         let mut fields: Vec<(String, Ty)> = Vec::new();
         for part in split_top_level(inner) {
@@ -299,6 +503,10 @@ fn jsdoc_ty(t: &str, line: Line) -> R<Ty> {
                 );
             };
             let name = name.trim();
+            let (name, optional) = match name.strip_suffix('?') {
+                Some(n) => (n.trim_end(), true),
+                None => (name, false),
+            };
             if name.is_empty()
                 || !name
                     .chars()
@@ -309,7 +517,10 @@ fn jsdoc_ty(t: &str, line: Line) -> R<Ty> {
                     format!("JSDoc object field `{name}` is not a plain identifier"),
                 );
             }
-            let ty = jsdoc_ty(ty, line)?;
+            let mut ty = jsdoc_ty(ty, line)?;
+            if optional && !matches!(ty, Ty::Optional(_)) {
+                ty = Ty::Optional(Box::new(ty));
+            }
             if ty == Ty::Void || fields.iter().any(|(n, _)| n == name) {
                 return err(
                     line,
@@ -338,6 +549,29 @@ fn jsdoc_ty(t: &str, line: Line) -> R<Ty> {
         "void" | "undefined" => Ty::Void,
         other => return err(line, format!("JSDoc type `{other}` is not supported in v0")),
     })
+}
+
+/// Split at `|` that is not inside brackets or quotes.
+fn split_union(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0i32, 0);
+    let mut quote: Option<char> = None;
+    for (i, c) in s.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '{' | '<' | '(' | '[') => depth += 1,
+            (None, '}' | '>' | ')' | ']') => depth -= 1,
+            (None, '|') if depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
 }
 
 /// Split at commas that are not inside `{}`, `<>` or `()`.
@@ -395,7 +629,15 @@ fn set_line(e: &mut Expr, line: Line) {
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
         | ExprKind::Var(_)
+        | ExprKind::Undef
         | ExprKind::Result => {}
+        ExprKind::OptField(a, _) | ExprKind::TypeIs(a, _) | ExprKind::Ascribe(a, _) => {
+            set_line(a, line)
+        }
+        ExprKind::Coalesce(a, b) => {
+            set_line(a, line);
+            set_line(b, line);
+        }
         ExprKind::Length(a)
         | ExprKind::IsInteger(a)
         | ExprKind::IsNaN(a)
@@ -487,6 +729,7 @@ impl<'t> Lower<'_, '_, 't> {
                 line,
             }),
             Statement::ExpressionStatement(e) => self.expr_stmt(&e.expression, line, out)?,
+            Statement::SwitchStatement(sw) => self.switch(sw, line, out)?,
             Statement::WhileStatement(w) => {
                 let (invariants, decreases) = self.loop_clauses(w.span.start, line)?;
                 out.push(Stmt::While {
@@ -558,7 +801,33 @@ impl<'t> Lower<'_, '_, 't> {
                 BindingPattern::BindingIdentifier(b) => b.name.to_string(),
                 _ => return err(line, "destructuring is not supported yet"),
             };
+            let declared = match (&d.type_annotation, self.types) {
+                (Some(ann), Some(env)) => lower_type(&ann.type_annotation, line, env, 0)
+                    .ok()
+                    .filter(needs_ascription),
+                _ => None,
+            };
             let Some(init) = &d.init else {
+                // `let x: number | undefined;` starts out `undefined`.
+                if let Some(ty) = declared
+                    && matches!(ty, Ty::Optional(_))
+                {
+                    out.push(Stmt::Let {
+                        name,
+                        init: Expr {
+                            kind: ExprKind::Ascribe(
+                                Box::new(Expr {
+                                    kind: ExprKind::Undef,
+                                    line,
+                                }),
+                                ty,
+                            ),
+                            line,
+                        },
+                        line,
+                    });
+                    continue;
+                }
                 return err(
                     line,
                     format!("`{name}` must be initialised where it is declared"),
@@ -583,12 +852,111 @@ impl<'t> Lower<'_, '_, 't> {
             {
                 *ty = Some(lower_type(&ann.type_annotation, line, env, 0)?);
             }
+            if let Some(ty) = declared {
+                init_expr = Expr {
+                    kind: ExprKind::Ascribe(Box::new(init_expr), ty),
+                    line,
+                };
+            }
             out.push(Stmt::Let {
                 name,
                 init: init_expr,
                 line,
             });
         }
+        Ok(())
+    }
+
+    /// `switch (e) { case a: ...; break; default: ... }` as an if/else chain.
+    /// Every case must end in `break` or `return` (no fallthrough, except
+    /// several `case` labels sharing one body), and `default` must be last.
+    fn switch(&self, sw: &ast::SwitchStatement<'t>, line: Line, out: &mut Vec<Stmt>) -> R<()> {
+        let name = format!("sw${}", sw.span.start);
+        out.push(Stmt::Let {
+            name: name.clone(),
+            init: self.expr(&sw.discriminant)?,
+            line,
+        });
+        let var = || Expr {
+            kind: ExprKind::Var(name.clone()),
+            line,
+        };
+        // (tests, body); `None` tests is `default`.
+        let mut groups: Vec<(Option<Vec<Expr>>, Vec<Stmt>)> = Vec::new();
+        let mut pending: Vec<Expr> = Vec::new();
+        let mut pending_default = false;
+        let n = sw.cases.len();
+        for (k, c) in sw.cases.iter().enumerate() {
+            match &c.test {
+                Some(t) => pending.push(Expr {
+                    kind: ExprKind::Binary(BinOp::Eq, Box::new(var()), Box::new(self.expr(t)?)),
+                    line: self.line(c),
+                }),
+                None => pending_default = true,
+            }
+            if c.consequent.is_empty() && k + 1 < n {
+                continue;
+            }
+            let mut body = self.stmts(&c.consequent)?;
+            let ends_in_break = matches!(body.last(), Some(Stmt::Break { .. }));
+            if ends_in_break {
+                body.pop();
+            }
+            let ends = ends_in_break || matches!(body.last(), Some(Stmt::Return { .. }));
+            if !ends && k + 1 < n {
+                return err(
+                    self.line(c),
+                    "a `case` must end with `break` or `return`: fallthrough is not supported",
+                );
+            }
+            if has_free_break(&body) {
+                return err(
+                    self.line(c),
+                    "`break` inside a `case` is only supported as its last statement",
+                );
+            }
+            if pending_default && (k + 1 < n || !pending.is_empty()) {
+                if k + 1 < n {
+                    return err(
+                        self.line(c),
+                        "`default` must be the last case of a `switch`",
+                    );
+                }
+                return err(
+                    self.line(c),
+                    "`default` cannot share a body with other `case` labels",
+                );
+            }
+            let tests = if pending_default {
+                None
+            } else {
+                Some(std::mem::take(&mut pending))
+            };
+            pending_default = false;
+            groups.push((tests, body));
+        }
+        let mut chain: Vec<Stmt> = Vec::new();
+        for (tests, body) in groups.into_iter().rev() {
+            match tests {
+                None => chain = body,
+                Some(tests) => {
+                    let cond = tests
+                        .into_iter()
+                        .reduce(|a, b| Expr {
+                            line,
+                            kind: ExprKind::Binary(BinOp::Or, Box::new(a), Box::new(b)),
+                        })
+                        .expect("a case has a test");
+                    chain = vec![Stmt::If {
+                        cond,
+                        then: body,
+                        els: chain,
+                        line,
+                    }];
+                }
+            }
+        }
+        out.extend(chain);
         Ok(())
     }
 
@@ -893,6 +1261,36 @@ impl<'t> Lower<'_, '_, 't> {
         }))
     }
 
+    /// The inside of `a?.b.c`: every link is an optional field access, so an
+    /// absent `a` makes the whole chain `undefined` (JavaScript short-circuits).
+    fn chain(&self, e: &ast::ChainElement<'t>, line: Line) -> R<Expr> {
+        let ast::ChainElement::StaticMemberExpression(m) = e else {
+            return err(
+                line,
+                "optional chaining is only supported on field access (`p?.x`), not on calls or `[i]`",
+            );
+        };
+        let base = match &m.object {
+            Expression::StaticMemberExpression(inner) => self.chain_member(inner, line)?,
+            other => self.expr(other)?,
+        };
+        Ok(Expr {
+            kind: ExprKind::OptField(Box::new(base), m.property.name.to_string()),
+            line,
+        })
+    }
+
+    fn chain_member(&self, m: &ast::StaticMemberExpression<'t>, line: Line) -> R<Expr> {
+        let base = match &m.object {
+            Expression::StaticMemberExpression(inner) => self.chain_member(inner, line)?,
+            other => self.expr(other)?,
+        };
+        Ok(Expr {
+            kind: ExprKind::OptField(Box::new(base), m.property.name.to_string()),
+            line,
+        })
+    }
+
     fn expr(&self, e: &Expression<'t>) -> R<Expr> {
         let line = self.line(e);
         let b = |x: Expr| Box::new(x);
@@ -942,6 +1340,8 @@ impl<'t> Lower<'_, '_, 't> {
             Expression::Identifier(id) => {
                 if self.in_ensures && id.name == "result" {
                     ExprKind::Result
+                } else if id.name == "undefined" {
+                    ExprKind::Undef
                 } else if id.name == "NaN" {
                     ExprKind::Num(f64::NAN)
                 } else if id.name == "Infinity" {
@@ -950,7 +1350,9 @@ impl<'t> Lower<'_, '_, 't> {
                     ExprKind::Var(id.name.to_string())
                 }
             }
+            Expression::NullLiteral(_) => ExprKind::Undef,
             Expression::ParenthesizedExpression(p) => return self.expr(&p.expression),
+            Expression::ChainExpression(c) => return self.chain(&c.expression, line),
             // `xs[i]!` is fine: the bounds obligation on `xs[i]` proves it is defined.
             Expression::TSNonNullExpression(n)
                 if matches!(n.expression, Expression::ComputedMemberExpression(_)) =>
@@ -997,8 +1399,21 @@ impl<'t> Lower<'_, '_, 't> {
                     BinaryOperator::LessEqualThan => BinOp::Le,
                     BinaryOperator::GreaterThan => BinOp::Gt,
                     BinaryOperator::GreaterEqualThan => BinOp::Ge,
+                    // `x == null` / `x != null` is the usual "is absent" test.
+                    BinaryOperator::Equality | BinaryOperator::Inequality
+                        if is_nullish(&x.left) || is_nullish(&x.right) =>
+                    {
+                        if x.operator == BinaryOperator::Equality {
+                            BinOp::Eq
+                        } else {
+                            BinOp::Ne
+                        }
+                    }
                     BinaryOperator::Equality | BinaryOperator::Inequality => {
-                        return err(line, "use `===` / `!==`; loose equality is not supported");
+                        return err(
+                            line,
+                            "use `===` / `!==`; loose equality is only supported against `null` / `undefined`",
+                        );
                     }
                     op => {
                         return err(
@@ -1007,13 +1422,39 @@ impl<'t> Lower<'_, '_, 't> {
                         );
                     }
                 };
+                // `typeof e === "number"`
+                if matches!(op, BinOp::Eq | BinOp::Ne)
+                    && let Some((arg, ty)) =
+                        typeof_test(&x.left, &x.right).or_else(|| typeof_test(&x.right, &x.left))
+                {
+                    let test = Expr {
+                        kind: ExprKind::TypeIs(b(self.expr(arg)?), ty),
+                        line,
+                    };
+                    return Ok(if op == BinOp::Eq {
+                        test
+                    } else {
+                        Expr {
+                            kind: ExprKind::Unary(UnOp::Not, b(test)),
+                            line,
+                        }
+                    });
+                }
                 ExprKind::Binary(op, b(self.expr(&x.left)?), b(self.expr(&x.right)?))
             }
             Expression::LogicalExpression(x) => {
                 let op = match x.operator {
                     LogicalOperator::And => BinOp::And,
                     LogicalOperator::Or => BinOp::Or,
-                    LogicalOperator::Coalesce => return err(line, "`??` not supported"),
+                    LogicalOperator::Coalesce => {
+                        return Ok(Expr {
+                            kind: ExprKind::Coalesce(
+                                b(self.expr(&x.left)?),
+                                b(self.expr(&x.right)?),
+                            ),
+                            line,
+                        });
+                    }
                 };
                 ExprKind::Binary(op, b(self.expr(&x.left)?), b(self.expr(&x.right)?))
             }
@@ -1131,6 +1572,39 @@ impl<'t> Lower<'_, '_, 't> {
         };
         Ok(Expr { kind, line })
     }
+}
+
+/// A `break` that would leave the enclosing `switch` (loops own their own).
+fn has_free_break(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Break { .. } => true,
+        Stmt::If { then, els, .. } => has_free_break(then) || has_free_break(els),
+        _ => false,
+    })
+}
+
+fn is_nullish(e: &Expression<'_>) -> bool {
+    matches!(e, Expression::NullLiteral(_))
+        || matches!(e, Expression::Identifier(id) if id.name == "undefined")
+}
+
+/// `typeof x` against a string literal: the operand and the type name.
+fn typeof_test<'a, 't>(
+    t: &'a Expression<'t>,
+    s: &Expression<'t>,
+) -> Option<(&'a Expression<'t>, String)> {
+    let Expression::UnaryExpression(u) = t else {
+        return None;
+    };
+    let Expression::StringLiteral(lit) = s else {
+        return None;
+    };
+    (u.operator == UnaryOperator::Typeof).then(|| {
+        (
+            &u.argument,
+            String::from_utf16_lossy(&lit.value.encode_utf16().collect::<Vec<_>>()),
+        )
+    })
 }
 
 fn is_member(e: &Expression<'_>, object: &str, property: &str) -> bool {

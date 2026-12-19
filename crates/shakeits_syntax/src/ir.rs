@@ -24,6 +24,34 @@ pub enum Ty {
     /// `number`, `boolean`, `string`, arrays or nested objects.
     Object(Vec<(String, Ty)>),
     Void,
+    /// `T | undefined` / `T | null`, an optional field or parameter. `null`
+    /// and `undefined` are one "absent" value (docs/DESIGN.md A26).
+    Optional(Box<Ty>),
+    /// A union of string literals (`"a" | "b"`) or of integer literals
+    /// (`0 | 1 | 2`); a single literal is a one-element union.
+    Lits(Vec<Lit>),
+    /// A discriminated union of object types: `tag` is the field every
+    /// variant fixes to one literal (docs/DESIGN.md A26).
+    Union {
+        tag: String,
+        variants: Vec<Variant>,
+    },
+}
+
+/// A literal type: a string or an integer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lit {
+    Str(String),
+    Int(i64),
+}
+
+/// One member of a discriminated union.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Variant {
+    /// The literal this variant's tag field has.
+    pub lit: Lit,
+    /// The other fields, in declaration order (not the tag).
+    pub fields: Vec<(String, Ty)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +126,17 @@ pub enum ExprKind {
     Length(Box<Expr>),
     /// `p.x` on an object
     Field(Box<Expr>, String),
+    /// `p?.x`: `undefined` when `p` is, the field otherwise.
+    OptField(Box<Expr>, String),
+    /// `a ?? b`
+    Coalesce(Box<Expr>, Box<Expr>),
+    /// `undefined` / `null`
+    Undef,
+    /// `typeof e === "number"` (the string is the type name compared with).
+    TypeIs(Box<Expr>, String),
+    /// `const x: T = e`, for the types whose shape the annotation decides
+    /// (optional, literal unions, discriminated unions).
+    Ascribe(Box<Expr>, Ty),
     /// `{ x: e, y: f }`
     Object(Vec<(String, Expr)>),
     /// `s.startsWith(t)`, `s.slice(a, b)`, ... : a method call on a string.

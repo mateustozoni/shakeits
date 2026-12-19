@@ -6,6 +6,9 @@ ShakeITS is a research preview: expect breaking changes between minor versions.
 
 - Recursive and mutually recursive functions can prove termination with a
   function-level `@decreases` measure (DESIGN A25).
+- Optional values (`T | undefined`, `T | null`, `x?: T`, `??`, `?.`),
+  string/integer literal unions and discriminated unions of objects, with
+  narrowing by `if`, `switch`, `typeof` and `@requires` (DESIGN A26).
 
 ## 0.3.0
 
