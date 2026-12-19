@@ -16,13 +16,24 @@ is a Lake project: `lakefile.lean`, `lean-toolchain`, `README.md` and
 `Obligations/<function>_<n>.lean`. Through MCP, call `shakeits_check` with
 `lean: true`; the theorems come back in `structuredContent.lean`.
 
-One-time setup in `lean/`:
+One-time setup in a trusted `lean/` project (Lake and Lean execute project
+code). New projects pin both Lean and Mathlib to `v4.24.0`.
 
 ```sh
 lake update
-cp .lake/packages/mathlib/lean-toolchain .
 lake exe cache get
 ```
+
+## Trying automatic proofs first
+
+From the source directory, run `shakeits lean prove --json lean/ path/to/file.sts`.
+The MCP equivalent is `shakeits_lean_prove` with `dir` and `path` or `source`
+after you save the exported theorems under `Obligations/`. The command tries
+arithmetic tactics including `omega`, `linarith` and `nlinarith`. Only untouched
+exports with checked proofs are rewritten. A rerun rechecks these proofs.
+Hand-written proofs are preserved for `lean check`. Refuted goals are rejected.
+If no automatic proof passes or any attempt fails, exit status is 1. Read
+each status, finish open goals by hand and check the whole file below.
 
 ## Reading a theorem
 
@@ -63,8 +74,9 @@ theorem max_8
 - Do not weaken a hypothesis away or assume extra ones. If the claim needs a
   fact that is missing, the contract (`@requires` / `@invariant`) is missing
   it: add it to the source, run `shakeits check` and export again.
-- Re-exporting keeps a file whose statement is unchanged, so finished proofs
-  survive; a changed statement overwrites the file.
+- Re-exporting keeps proofs whose statement is unchanged. A changed statement
+  overwrites the file. When upgrading, back up proofs or export to a fresh
+  directory first, especially for decimals or integer subtraction.
 - Done means: `lake build` succeeds with no `declaration uses 'sorry'` warning
   and `grep -rn sorry Obligations/` is empty.
 

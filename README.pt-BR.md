@@ -430,11 +430,41 @@ por uma prova (feita por uma pessoa ou por um agente: veja
 [`skills/shakeits/references/lean.md`](skills/shakeits/references/lean.md)) e
 depois rode `lake build`. As obrigações que o Z3 *refutou* também são exportadas,
 marcadas no comentário de documentação: elas são falsas, então corrija o código.
-Reexportar mantém os arquivos cujo enunciado não mudou, então provas prontas
-sobrevivem.
+Reexportar mantém as provas cujo enunciado não mudou. Se o enunciado mudou,
+a exportação substitui o arquivo. Ao atualizar, use um diretório novo para
+migrar provas manuais, sobretudo as que usam decimais e subtração de inteiros.
+Algumas dessas expressões agora têm tipos explícitos para preservar o sentido.
 
 A ferramenta MCP `shakeits_check` aceita `lean: true` (e `lean_all: true`) e
 devolve os teoremas em `structuredContent.lean`.
+
+### Tentando provas automáticas
+
+Use um projeto Lake **de confiança**. O Lake e o Lean executam código do
+projeto. Novas exportações fixam o Lean e o Mathlib em `v4.24.0` e mantêm os
+arquivos de configuração existentes. Este exemplo inclui três obrigações
+aritméticas já provadas pelo Z3.
+
+```sh
+shakeits check --lean-all --emit-lean lean examples/lean.sts
+(cd lean && lake update && lake exe cache get)     # prepara o Mathlib uma vez
+shakeits lean prove --json lean examples/lean.sts
+shakeits lean check --require-lean lean examples/lean.sts
+```
+
+O `lean prove` tenta uma sequência fixa de táticas, entre elas `omega`,
+`linarith` e `nlinarith`. Só substitui um `sorry` original depois que o Lean
+aceita a prova e os axiomas passam pela verificação. Ao repetir, confere
+as provas automáticas de novo. Preserva as provas manuais para o `lean check`,
+ignora arquivos ausentes e recusa obrigações marcadas como `REFUTED`.
+Sem Lake, não grava provas. O código de saída é 1 se uma tentativa falhar,
+uma entrada for rejeitada ou nenhuma prova automática passar. As provas
+bem-sucedidas ficam salvas mesmo que outras falhem. O JSON informa o total
+gravado em `summary.generated`. Pelo MCP, use `shakeits_lean_prove` com `dir`
+e `path` ou `source` após salvar a exportação em disco.
+
+No seu projeto, omita `--lean-all` para tratar as obrigações pendentes.
+Rode `shakeits check --lean-proofs lean ARQUIVO` para o resultado completo.
 
 ### Conferindo as provas de volta
 
@@ -447,7 +477,7 @@ shakeits check --lean-proofs lean/ src/mathy.sts # obrigações provadas no Lean
 Passe os mesmos arquivos de onde exportou. Para cada obrigação, o `lean check`
 regera o teorema e exige que `Obligations/<nome>.lean` enuncie exatamente isso,
 rejeita `sorry`, `admit`, `axiom`, `native_decide` e afins e, se houver `lake`
-no `PATH`, roda o Lean no arquivo e confere os axiomas (`propext`,
+no `PATH`, roda o Lean no arquivo, confere o tipo da declaração e os axiomas (`propext`,
 `Classical.choice`, `Quot.sound`). Sem `lake` só valem as checagens textuais e
 nada conta como provado. Com `--lean-proofs`, uma obrigação que o Z3 deixou
 `unknown` passa a provada se a prova Lean passar; as refutadas nunca são
@@ -501,9 +531,9 @@ A v0 é um esqueleto funcional, não um verificador sólido para código real ai
    Feito: veja [Modo estrito](#modo-estrito).
 3. ~~Strings, objetos e registros imutáveis.~~ Feito: veja
    [Strings e objetos](#strings-e-objetos). Em aberto: números IEEE 754.
-4. Back end em Lean 4 para obrigações que o Z3 não resolve, com provas escritas
-   por agentes. A exportação e a conferência das provas prontas estão feitas
-   (veja [acima](#obrigações-difíceis-lean-4)); em aberto: mais automação de provas.
+4. ~~Back end em Lean 4 para obrigações que o Z3 não resolve.~~ A
+   [CLI e o MCP](#obrigações-difíceis-lean-4) exportam e conferem provas e
+   tentam táticas aritméticas. Casos mais difíceis ainda exigem provas manuais.
 5. ~~Agent Skills e um servidor MCP para que o Claude possa escrever e corrigir
    provas.~~ Feito: a skill está em [`skills/shakeits`](skills/shakeits) e o
    servidor em [`crates/shakeits_mcp`](crates/shakeits_mcp). Os blocos `@context`

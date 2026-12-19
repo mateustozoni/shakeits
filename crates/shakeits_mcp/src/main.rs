@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use shakeits_syntax::ir::{ContextStatus, FunctionDoc};
 use shakeits_syntax::prompts::context_prompt;
 use shakeits_syntax::{Lang, build, parse_module_as, stamp_contexts};
-use shakeits_verify::{ProofChecker, Verdict, check, plan, plan_with, theorem_name, to_lean};
+use shakeits_verify::{
+    ProofChecker, ProofStatus, ProofSummary, Verdict, check, plan, plan_with, theorem_name, to_lean,
+};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -136,6 +138,13 @@ fn tool_list() -> Value {
             }), true)
         },
         {
+            "name": "shakeits_lean_prove",
+            "description": "Try arithmetic tactics on untouched exported Lean placeholders in a trusted Lake project. Runs lake and replaces only successful, checked placeholders. Leaves hand-written proofs for shakeits_lean_check. Refuted goals and failed attempts stay unproved. Returns ok=false if no automatic proof passes.",
+            "inputSchema": input(json!({
+                "dir": {"type": "string", "description": "Trusted Lake project with Mathlib and exported Obligations/*.lean."}
+            }), true)
+        },
+        {
             "name": "shakeits_stamp",
             "description": "Stamp every reviewed @context in the file with the current code fingerprint (rewrites the file). Returns the stamped function names.",
             "inputSchema": input(json!({}), false)
@@ -192,7 +201,8 @@ fn call_tool(name: &str, args: &Value) -> ToolResult {
             let ts = build(&i.src);
             Ok((ts.clone(), Some(json!({"typescript": ts}))))
         }
-        "shakeits_lean_check" => tool_lean_check(args),
+        "shakeits_lean_check" => tool_lean(args, false),
+        "shakeits_lean_prove" => tool_lean(args, true),
         "shakeits_context_status" => tool_context_status(args),
         "shakeits_context_prompt" => {
             let i = load(args)?;
@@ -231,21 +241,24 @@ fn call_tool(name: &str, args: &Value) -> ToolResult {
     }
 }
 
-fn tool_lean_check(args: &Value) -> ToolResult {
+fn tool_lean(args: &Value, automatic: bool) -> ToolResult {
     let i = load(args)?;
     let Some(dir) = args.get("dir").and_then(Value::as_str) else {
-        return Err("shakeits_lean_check needs `dir`".into());
+        return Err("Lean tools need `dir`".into());
     };
     let require = args
         .get("require_lean")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let module = parse_module_as(&i.src, i.lang);
+    if let Some(e) = module.errors.first() {
+        return Err(format!("{}:{}: {}", i.label, e.line, e.message));
+    }
     let mut checker = ProofChecker::new(std::path::Path::new(dir));
     let lean = checker.lean_available();
     if require && !lean {
         return Err("`lake` not found on PATH (require_lean is set)".into());
     }
-    let module = parse_module_as(&i.src, i.lang);
     let mut text = i.label.clone();
     if !lean {
         text.push_str(
@@ -253,18 +266,25 @@ fn tool_lean_check(args: &Value) -> ToolResult {
         );
     }
     let mut obs = Vec::new();
-    let (mut proved, mut rejected) = (0u32, 0u32);
+    let mut summary = ProofSummary::default();
+    let mut errors = Vec::new();
     for f in plan(&module) {
-        let Ok(obligations) = f.obligations else {
-            continue;
+        let obligations = match f.obligations {
+            Ok(obs) => obs,
+            Err(e) => {
+                let msg = format!("{}:{}: {} skipped: {}", i.label, e.line, f.name, e.message);
+                text.push_str(&format!("\n  {msg}"));
+                errors.push(msg);
+                continue;
+            }
         };
         for (n, ob) in obligations.iter().enumerate() {
-            let st = checker.check(&f.name, n, ob);
-            match st.label() {
-                "proved" => proved += 1,
-                "statement-mismatch" | "forbidden" | "lean-error" => rejected += 1,
-                _ => {}
-            }
+            let st = if automatic {
+                checker.prove(&f.name, n, ob)
+            } else {
+                checker.check(&f.name, n, ob)
+            };
+            summary.record(&st);
             text.push_str(&format!(
                 "\n  {} obligation {} (line {}: {}): {}",
                 f.name,
@@ -275,17 +295,33 @@ fn tool_lean_check(args: &Value) -> ToolResult {
             ));
             obs.push(json!({
                 "function": f.name, "obligation": n + 1, "line": ob.line, "what": ob.what,
-                "status": st.label(), "detail": st.describe()
+                "status": st.label(), "detail": st.describe(), "generated": st == ProofStatus::Generated
             }));
         }
     }
-    let ok = rejected == 0;
+    let ok = errors.is_empty() && summary.ok(automatic);
+    let ProofSummary {
+        proved,
+        generated,
+        preserved,
+        sorry,
+        missing,
+        rejected,
+        unchecked,
+    } = summary;
     text.push_str(&format!("\n\n{proved} proved in Lean, {rejected} rejected"));
+    if automatic {
+        text.push_str(&format!(
+            ", {generated} automatic proofs saved, {preserved} existing proofs preserved"
+        ));
+    }
     Ok((
         text,
         Some(json!({
             "file": i.label, "ok": ok, "lean_available": lean,
-            "summary": {"proved": proved, "rejected": rejected}, "obligations": obs
+            "summary": {"proved": proved, "rejected": rejected, "generated": generated,
+                        "preserved": preserved, "sorry": sorry, "missing": missing, "unchecked": unchecked},
+            "errors": errors, "obligations": obs
         })),
     ))
 }
@@ -579,6 +615,7 @@ mod tests {
                 "shakeits_context_status",
                 "shakeits_context_prompt",
                 "shakeits_lean_check",
+                "shakeits_lean_prove",
                 "shakeits_stamp"
             ]
         );
@@ -716,6 +753,30 @@ mod tests {
         let r = call(&dir);
         assert_eq!(r["obligations"][0]["status"], "sorry");
         assert_eq!(r["ok"], true);
+        let proof = dir.join("Obligations/f_1.lean");
+        let auto = || {
+            rpc(
+                "tools/call",
+                json!({"name": "shakeits_lean_prove", "arguments": {"source": src, "dir": dir}}),
+            )["result"]["structuredContent"]
+                .clone()
+        };
+        for (text, status) in [
+            (to_lean(&ob, "f_1", "REFUTED: example").unwrap(), "refuted"),
+            (
+                to_lean(&ob, "f_1", "")
+                    .unwrap()
+                    .replace("  sorry", "  linarith"),
+                "preserved",
+            ),
+        ] {
+            std::fs::write(&proof, &text).unwrap();
+            let r = auto();
+            assert_eq!(r["ok"], false);
+            assert_eq!(r["summary"]["generated"], 0);
+            assert_eq!(r["obligations"][0]["status"], status);
+            assert_eq!(std::fs::read_to_string(&proof).unwrap(), text);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

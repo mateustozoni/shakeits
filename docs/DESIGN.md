@@ -164,10 +164,16 @@ lets recursion through, at the price of proving partial correctness only.
   NAME` to `:=`, whitespace and comments aside); `sorry`, `admit`, `axiom`,
   `unsafe`, `native_decide`, `implemented_by` and a few notation/macro
   commands are rejected by a textual scan (comments ignored, so it guards
-  against mistakes, not adversaries); and, if `lake` is on PATH, Lean runs on
-  the file and `#print axioms` may list only `propext`, `Classical.choice` and
-  `Quot.sound`, which is the actual guarantee. Without `lake`, nothing counts as
-  proved. Obligations that mention strings (A16) are not translated: SMT
+  against mistakes, not adversaries). With `lake` on PATH, Lean also checks
+  an application of the declaration at the regenerated type. A single complete
+  `#print axioms` report may list only `propext`, `Classical.choice` and
+  `Quot.sound`. Without `lake`, nothing counts as proved. Only use trusted
+  projects and proof files, as Lake and Lean can execute code.
+  `shakeits lean prove` is opt-in. It tries a fixed set of arithmetic tactics
+  on untouched exported placeholders and stages the replacement only after
+  the same checks pass. It skips hand-written proofs and refuses exports marked
+  refuted. The normal check still consults Lean only for Z3's unknowns.
+  Obligations that mention strings (A16) are not translated: SMT
   strings are UTF-16 code units and Lean's `String` is Unicode scalar values,
   so `length` and indices differ for non-BMP text; `--emit-lean` warns and
   skips them.
