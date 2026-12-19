@@ -77,3 +77,11 @@ export function badRecursion(n: number): number {
   }
   return badRecursion(n + 1);
 }
+
+// Unions: `r` only exists on circles, and nothing says `s` is one.
+type Shape = { kind: "circle"; r: number } | { kind: "rect"; w: number; h: number };
+
+@verify
+export function badRadius(s: Shape): number {
+  return s.r;
+}

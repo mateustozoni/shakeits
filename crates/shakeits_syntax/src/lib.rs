@@ -512,8 +512,8 @@ mod tests {
     #[test]
     fn unsupported_object_types_are_rejected() {
         for ty in [
-            "{ x?: number }",
             "{ f(): number }",
+            "{ x: number | string }",
             "{ xs: string[][] }",
             "Missing",
             "R",
@@ -523,6 +523,30 @@ mod tests {
             ));
             assert!(!m.errors.is_empty(), "{ty} should be rejected");
         }
+    }
+
+    #[test]
+    fn unions_and_optionals_lower_to_types() {
+        let m = parse_module(
+            "type S = { kind: \"a\"; n: number } | { kind: \"b\" };\n/** @verify */\nfunction f(s: S, m: \"u\" | \"v\", o: { y?: string }, x?: number): number { return 1; }\n",
+        );
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        let ps = &m.functions[0].params;
+        assert!(
+            matches!(&ps[0].1, ir::Ty::Union { tag, variants } if tag == "kind" && variants.len() == 2)
+        );
+        assert_eq!(ps[3].1, ir::Ty::Optional(Box::new(ir::Ty::Number)));
+        assert_eq!(
+            ps[1].1,
+            ir::Ty::Lits(vec![ir::Lit::Str("u".into()), ir::Lit::Str("v".into())])
+        );
+        assert_eq!(
+            ps[2].1,
+            ir::Ty::Object(vec![(
+                "y".into(),
+                ir::Ty::Optional(Box::new(ir::Ty::String))
+            )])
+        );
     }
 
     #[test]

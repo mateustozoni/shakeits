@@ -279,6 +279,31 @@ lets recursion through, at the price of proving partial correctness only.
   terminates on its own, checked by the DFS of A24). Loops inside a recursive
   function keep their own `@decreases`; the entry measure is a function of the
   parameters' entry values, so it stays valid inside loops.
+- **A26. Optional values, literal unions and discriminated unions are
+  flattened values, and narrowing is just the path condition.** `T | undefined`
+  (and `T | null`, `x?: T`) is a presence flag (SMT Bool) plus the payload of
+  `T`, flattened like objects (A18); while absent the payload is unconstrained.
+  `null` and `undefined` are one absent value (a type with both is rejected,
+  and `typeof x === "object"` on an optional is rejected). Where a definite
+  value is needed (arithmetic, a field, an argument of a plain type) the
+  verifier emits an obligation that the flag holds; `===`/`!==` against
+  `undefined`/`null`, `typeof`, `??` and `?.` read the flag instead. There is
+  no separate narrowing machinery: `if (x !== undefined)`, `@requires`,
+  `&&` and `?:` all put the condition on the path, and the obligation is
+  discharged under it, so any proof Z3 can do works. A literal union is a
+  String (or Int) constant plus the fact `t = l1 or t = l2 ...`, assumed for
+  parameters, fields and call results and an obligation wherever a value flows
+  into a declared type (return, argument, `const x: T = e`, assignment to an
+  optional variable). A discriminated union is its tag (a literal union) plus
+  the fields of every variant, one constant each (`p_s~i__f`); reading a field
+  of only some variants is an obligation that the tag selects one of them, and
+  a field shared by several is an `ite` over the tag. A union value is built
+  from an object literal whose tag is a literal; the other variants' fields are
+  fresh constants. `switch` is lowered to an if/else chain (cases must end in
+  `break` or `return`, no fallthrough), so an exhaustive `switch` needs no
+  `default`: the unmatched path contradicts the tag's membership fact. Arrays
+  cannot hold optional or union elements, and these values introduce no new
+  SMT sort, so Lean export behaves as before.
 
 ## Open questions
 

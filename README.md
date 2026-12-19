@@ -145,8 +145,9 @@ yourself, and an agent can use the MCP tools `shakeits_context_prompt` and
 Supported types: `number`, `boolean`, `string`, arrays `T[]` / `readonly T[]` /
 `Array<T>` / `ReadonlyArray<T>` (see [Arrays](#arrays)), `void`, and immutable objects: a type literal, or a `type` / `interface`
 declared in the same file, whose fields are `number`, `boolean`, `string`,
-arrays or nested objects (`readonly` is accepted and ignored; optional
-fields, methods, `extends` and generics are not). In `.js`, write objects
+arrays or nested objects (`readonly` is accepted and ignored; methods,
+`extends` and generics are not; optional fields are, see
+[Unions and optional values](#unions-and-optional-values)). In `.js`, write objects
 inline in JSDoc: `@param {{x: number, name: string}} p`.
 
 ```ts
@@ -179,6 +180,54 @@ field, so `p.x`, `result.x`, object literals (also nested) and `c ? p : q`
 work, and an object can be passed to and returned from other verified
 functions. `===` on objects is reference equality in JS, so it is rejected:
 compare fields. Assigning to a field is rejected: build a new object.
+
+## Unions and optional values
+
+Three of the most common TypeScript type shapes beyond records, all in `.sts`,
+`.ts` and `.js` (in JSDoc: `@param {number | undefined} x`,
+`{"a" | "b"}`, `{{kind: "a", n: number} | {kind: "b"}}`).
+
+- **`T | undefined`, `T | null`, `x?: T` (parameters and fields).** Using a
+  possibly-undefined value where a `number`, `string`, ... is needed is a proof
+  obligation, `` `x` is not undefined ``: TypeScript's strictNullChecks, but
+  proved, so every way of narrowing works, including `@requires`:
+  `x === undefined`, `x !== undefined`, `x == null` / `x != null`,
+  `typeof x === "number"`, `x ?? d`, `p?.x` (and `p?.a.b`, which short-circuits
+  as in JS), and a contract such as `@requires x !== undefined`. `null` and
+  `undefined` are one "absent" value; a type with both is rejected. Call a
+  function with fewer arguments when the missing parameters are optional.
+- **Discriminated unions** of object types with a literal tag field:
+  `type Shape = { kind: "circle"; r: number } | { kind: "rect"; w: number; h: number }`.
+  `s.kind` is always readable; reading `s.r` is an obligation that the tag is
+  `"circle"`, discharged by `if (s.kind === "circle")`, an `else` after it, a
+  `switch (s.kind)` or a `@requires`. Build one from an object literal with a
+  literal tag (`{ kind: "rect", w: 1, h: 2 }`).
+  `switch` is supported as long as every case ends in `break` or `return` (or
+  several `case` labels share a body) and `default` comes last.
+- **Literal unions**, `"fast" | "slow"` and `0 | 1 | 2` (integers only):
+  assumed for parameters and fields, proved for results, arguments and
+  `const m: Mode = ...`, with the counterexample when a value can fall outside.
+
+```ts
+@ensures result >= 0
+export function orZero(x: number | undefined): number {
+  if (x === undefined) { return 0; }
+  return x > 0 ? x : 0;
+}
+
+export function area(s: Shape): number {
+  switch (s.kind) {
+    case "circle": return 3 * s.r * s.r;
+    case "rect": return s.w * s.h;
+  }
+}
+```
+
+A returned `number | undefined` is written with `return undefined`; the
+postcondition can say `result === undefined`. An optional local is declared
+with its type: `let best: number | undefined;`. See `examples/unions.sts` and
+`examples/unions.js`, and the case in `examples/bugs.sts`. Design in
+[DESIGN A26](docs/DESIGN.md).
 
 ## Arrays
 
@@ -639,8 +688,12 @@ v0 is a working skeleton, not a sound verifier for real code yet:
   floor/ceil/trunc` and `%` on integer-valued operands, not `**`, `toFixed` or integer-valued overflow past 2^53, and has no Lean
   export.
 - Only `number`, `boolean`, `string`, arrays of those or of immutable
-  objects, `void` and immutable objects. No classes, generics, unions,
-  optional fields, arrays of arrays, or object/array equality.
+  objects, `void`, immutable objects, `T | undefined` / `T | null` (and
+  optional fields), string/integer literal unions and discriminated unions of
+  objects. No classes, generics, other unions (`number | string`), arrays of
+  arrays or of optional/union elements, or object/array equality. `null` and
+  `undefined` are not told apart, optional chaining works on fields only
+  (no `f?.()` or `xs?.[i]`), and `switch` cases cannot fall through.
 - Strings: no `split`, `replace`, `trim`, `toUpperCase`, regular expressions,
   negative `slice` indices, or number-to-string conversion.
 - Loops: `while` and `for (init; cond; update)` only (`break`/`continue` work,

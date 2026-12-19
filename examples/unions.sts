@@ -1,0 +1,79 @@
+// Optional values, literal unions and discriminated unions.
+// Using a possibly-undefined value is an obligation; narrowing (`if`, `switch`,
+// `?? `, `@requires x !== undefined`) is what discharges it.
+
+type Shape =
+  | { kind: "circle"; r: number }
+  | { kind: "rect"; w: number; h: number };
+
+type Mode = "fast" | "slow";
+type Options = { retries?: number; mode: Mode };
+
+// `T | undefined` narrowed with `===`.
+@ensures result >= 0
+export function orZero(x: number | undefined): number {
+  if (x === undefined) {
+    return 0;
+  }
+  return x > 0 ? x : 0;
+}
+
+// Narrowing in the contract: the caller must prove `x` is defined.
+@requires x !== undefined
+@ensures result === x + 1
+export function inc(x: number | undefined): number {
+  return x + 1;
+}
+
+// Optional parameters, `??` and optional chaining.
+@ensures result === (o.retries ?? 3)
+export function retries(o: Options): number {
+  return o.retries ?? 3;
+}
+
+@ensures result === (extra !== undefined ? n + extra : n)
+export function plus(n: number, extra?: number): number {
+  return extra !== undefined ? n + extra : n;
+}
+
+@ensures typeof x === "number" ? result === x : result === 0
+export function numberOrZero(x: number | undefined): number {
+  if (typeof x === "number") {
+    return x;
+  }
+  return 0;
+}
+
+// A discriminated union: reading `r` needs the tag to be "circle".
+@ensures result >= 0 && (s.kind === "rect" ? result === s.w * s.h : true)
+@requires (s.kind === "rect" ? s.w >= 0 && s.h >= 0 : s.r >= 0)
+export function area(s: Shape): number {
+  switch (s.kind) {
+    case "circle":
+      return 3 * s.r * s.r;
+    case "rect":
+      return s.w * s.h;
+  }
+}
+
+@ensures result.kind === "rect" && result.w === side && result.h === side
+export function square(side: number): Shape {
+  return { kind: "rect", w: side, h: side };
+}
+
+// String literal unions: assumed for parameters, proved for results.
+@ensures result === (m === "fast" ? 1 : 10)
+export function delay(m: Mode): number {
+  if (m === "fast") {
+    return 1;
+  }
+  return 10;
+}
+
+@ensures result === 0 || result === 1 || result === 2
+export function level(n: number): 0 | 1 | 2 {
+  if (n > 100) {
+    return 2;
+  }
+  return n > 10 ? 1 : 0;
+}
