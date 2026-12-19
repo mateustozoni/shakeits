@@ -230,8 +230,13 @@ fn download_and_install(url: &str, asset: &str, work: &Path) -> Result<(), Strin
     })?;
     println!("  replaced {}", exe.display());
     // Keep the companions that live next to us in step.
-    for name in ["shakeits-mcp", "z3"] {
-        let file = format!("{name}{ext}");
+    for file in [
+        format!("shakeits-mcp{ext}"),
+        format!("z3{ext}"),
+        "libz3.so".to_string(),
+        "libz3.dylib".to_string(),
+        "libz3.dll".to_string(),
+    ] {
         let target = dir.join(&file);
         if target.is_file()
             && let Some(src) = find_file(&unpacked, &file)

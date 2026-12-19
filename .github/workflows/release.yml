@@ -1,0 +1,163 @@
+name: Release
+
+# Push a tag like v0.1.0 to build every platform and publish a GitHub release
+# with one archive per target:
+#   shakeits-<target>.tar.gz (.zip on Windows) + a .sha256 file, plus SHA256SUMS.
+# Each archive holds shakeits, shakeits-mcp, the official Z3 binary (and its
+# shared library) and both licenses, so no other install step is needed.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            z3: x64-glibc
+            smoke: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            z3: arm64-glibc
+            smoke: true
+          - target: x86_64-apple-darwin
+            os: macos-latest # Apple silicon runner, cross-compiling
+            z3: x64-osx
+            smoke: false
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            z3: arm64-osx
+            smoke: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            z3: x64-win
+            smoke: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag matches the crate version
+        run: |
+          want="v$(cargo metadata --no-deps --format-version 1 | python3 -c 'import sys,json; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="shakeits_cli"))')"
+          if [ "$want" != "${GITHUB_REF_NAME}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version $want"; exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl tools
+        if: contains(matrix.target, 'linux-musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }} -p shakeits_cli -p shakeits_mcp
+      - name: Download the official Z3 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          Z3_FLAVOR: ${{ matrix.z3 }}
+          # Set Z3_TAG (for example z3-4.15.3) to pin a version; default is the latest.
+          Z3_TAG: ""
+        run: |
+          if [ -n "$Z3_TAG" ]; then api="repos/Z3Prover/z3/releases/tags/$Z3_TAG"; else api="repos/Z3Prover/z3/releases/latest"; fi
+          url=$(gh api "$api" --jq "[.assets[] | select(.name | test(\"^z3-[0-9.]+-${Z3_FLAVOR}[-.0-9]*\\\\.zip$\"))][0].browser_download_url")
+          if [ -z "$url" ] || [ "$url" = "null" ]; then echo "no Z3 asset for $Z3_FLAVOR"; exit 1; fi
+          echo "Z3: $url"
+          mkdir -p z3dl
+          curl -fsSL -o z3dl/z3.zip "$url"
+          python3 - <<'PY'
+          import zipfile
+          zipfile.ZipFile("z3dl/z3.zip").extractall("z3dl/x")
+          PY
+      - name: Assemble the archive
+        id: pack
+        run: |
+          set -e
+          name="shakeits-${{ matrix.target }}"
+          out="dist/$name"
+          mkdir -p "$out"
+          ext=""; case "${{ matrix.target }}" in *windows*) ext=".exe";; esac
+          rel="target/${{ matrix.target }}/release"
+          cp "$rel/shakeits$ext" "$rel/shakeits-mcp$ext" "$out/"
+          z3root=$(find z3dl/x -maxdepth 2 -type d -name bin | head -1)
+          cp "$z3root/z3$ext" "$out/"
+          cp "$z3root"/libz3.* "$out/" 2>/dev/null || cp "$z3root"/*.dll "$out/" 2>/dev/null || true
+          z3lic=$(find z3dl/x -maxdepth 2 -iname 'LICENSE*' | head -1)
+          if [ -n "$z3lic" ]; then cp "$z3lic" "$out/LICENSE-z3.txt"; else
+            curl -fsSL -o "$out/LICENSE-z3.txt" https://raw.githubusercontent.com/Z3Prover/z3/master/LICENSE.txt; fi
+          cp LICENSE "$out/LICENSE"
+          cp README.md "$out/README.md"
+          chmod +x "$out/shakeits$ext" "$out/shakeits-mcp$ext" "$out/z3$ext"
+          cd dist
+          case "${{ matrix.target }}" in
+            *windows*)
+              asset="$name.zip"
+              python3 - "$name" "$asset" <<'PY'
+          import sys, zipfile, os
+          d, out = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+              for f in sorted(os.listdir(d)):
+                  z.write(os.path.join(d, f), f"{d}/{f}")
+          PY
+              ;;
+            *)
+              asset="$name.tar.gz"
+              tar -czf "$asset" "$name"
+              ;;
+          esac
+          if command -v sha256sum >/dev/null; then sha256sum "$asset" > "$asset.sha256"; else shasum -a 256 "$asset" > "$asset.sha256"; fi
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+      - name: Smoke test the archive
+        if: matrix.smoke
+        run: |
+          set -e
+          mkdir smoke
+          case "${{ matrix.target }}" in
+            *windows*) python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall('smoke')" "dist/${{ steps.pack.outputs.asset }}" ;;
+            *) tar -xzf "dist/${{ steps.pack.outputs.asset }}" -C smoke ;;
+          esac
+          dir=$(echo smoke/shakeits-*)
+          ext=""; case "${{ matrix.target }}" in *windows*) ext=".exe";; esac
+          "$dir/shakeits$ext" doctor
+          "$dir/shakeits$ext" init smoke-project
+          (cd smoke-project && "../$dir/shakeits$ext" check hello.sts)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.asset }}
+          path: |
+            dist/${{ steps.pack.outputs.asset }}
+            dist/${{ steps.pack.outputs.asset }}.sha256
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Combine checksums
+        run: cd dist && cat *.sha256 > SHA256SUMS && ls -l
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes
