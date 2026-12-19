@@ -7,6 +7,11 @@ verify are as useful as code.
 
 ## Development
 
+Use Rust 1.97 or later (required by the pinned oxc crates), Z3 and Git Bash
+on Windows or Bash on Unix. If your default Rust is older, install a separate
+toolchain with `rustup toolchain install 1.97.0 --component clippy,rustfmt`
+and set `RUSTUP_TOOLCHAIN=1.97.0` for your shell.
+
 ```console
 $ cargo test --workspace          # unit tests (no solver needed)
 $ ./scripts/check-examples.sh     # end-to-end, needs z3 on PATH

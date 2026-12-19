@@ -1,0 +1,3 @@
+# Embedded skills, Lean golden files and Bash scripts need the same bytes on
+# Windows and Unix, including checkouts with core.autocrlf=true.
+* text=auto eol=lf

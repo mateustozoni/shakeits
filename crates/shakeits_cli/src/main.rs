@@ -94,6 +94,10 @@ fn main() -> ExitCode {
         Some("init") => init::run(&args[1..]),
         Some("doctor") => doctor::run(&args[1..]),
         Some("update") => update::run(&args[1..]),
+        Some("--help" | "-h" | "help") => {
+            print!("{USAGE}");
+            ExitCode::SUCCESS
+        }
         Some("--version" | "-V") => {
             println!("shakeits {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS

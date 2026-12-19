@@ -68,7 +68,7 @@ pub fn scaffold(dir: &Path) -> std::io::Result<(Vec<&'static str>, Vec<&'static 
 }
 
 /// The agent skill, embedded so `init --skill` works offline.
-const SKILL_FILES: [(&str, &str); 3] = [
+const SKILL_FILES: [(&str, &str); 4] = [
     (
         "SKILL.md",
         include_str!("../../../skills/shakeits/SKILL.md"),
@@ -80,6 +80,10 @@ const SKILL_FILES: [(&str, &str); 3] = [
     (
         "references/context.md",
         include_str!("../../../skills/shakeits/references/context.md"),
+    ),
+    (
+        "references/lean.md",
+        include_str!("../../../skills/shakeits/references/lean.md"),
     ),
 ];
 
@@ -173,9 +177,14 @@ mod tests {
     fn skill_installs() {
         let dir = std::env::temp_dir().join(format!("shakeits-skill-{}", std::process::id()));
         let files = install_skill(&dir).unwrap();
-        assert_eq!(files.len(), 3);
+        assert_eq!(files.len(), 4);
         let skill = std::fs::read_to_string(dir.join(".claude/skills/shakeits/SKILL.md")).unwrap();
         assert!(skill.starts_with("---\nname: shakeits"));
+        for reference in ["errors", "context", "lean"] {
+            let relative = format!("references/{reference}.md");
+            assert!(skill.contains(&relative));
+            assert!(dir.join(".claude/skills/shakeits").join(relative).is_file());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

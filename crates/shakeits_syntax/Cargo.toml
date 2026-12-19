@@ -3,6 +3,7 @@ name = "shakeits_syntax"
 description = "TypeScript front end for ShakeIt: parses TS with oxc and lowers a verifiable subset plus JSDoc contracts to an IR."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
