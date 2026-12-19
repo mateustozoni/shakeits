@@ -420,6 +420,7 @@ const TACTICS: &str = "  first
   | rfl
   | (simp_all <;> done)
   | omega
+  | (norm_num at * <;> first | positivity | linarith | nlinarith)
   | linarith
   | positivity
   | (ring <;> done)
