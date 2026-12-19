@@ -78,10 +78,12 @@ fn lean_string_smoke_covers_utf16_and_search() {
             files.push((name, statement));
         }
     }
-    assert_eq!(files.len(), 5);
+    assert_eq!(files.len(), 6);
     let theorem = |name: &str| &files.iter().find(|(n, _)| n == name).unwrap().1;
     assert!(theorem("emojiWidth_1").contains("List.length ([55357, 56832] : List ℕ)"));
     assert!(theorem("leadingUnit_2").ends_with("= ([55357] : List ℕ))"));
     assert!(theorem("exclaim_1").contains("p_s ++ ([33] : List ℕ)"));
     assert!(theorem("firstMatch_1").contains("List.find?"));
+    let split = theorem("fieldCount_1");
+    assert!(split.contains("ℤ → List ℕ") && split.contains("ℤ → ℤ"));
 }

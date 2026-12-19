@@ -19,3 +19,9 @@ export function exclaim(s: string): string {
 export function firstMatch(): number {
   return "😀a😀a".indexOf("a");
 }
+
+// Splitting on a nonempty separator always produces at least one field.
+@ensures result >= 1
+export function fieldCount(s: string): number {
+  return s.split(",").length;
+}

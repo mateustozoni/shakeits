@@ -254,7 +254,7 @@ lets recursion through, at the price of proving partial correctness only.
   is not checked on `push`; stale elements beyond the length are never
   observable. Loops that mutate an array forget it (fresh array and length)
   and keep only the `@invariant`s. Object fields remain immutable. Lean
-  export reports an unsupported sort for `Bool`/object/string columns and for
+  export reports an unsupported sort for `Bool` columns and for
   `store`/constant arrays instead of translating them.
 - **A23. `break`, `continue`, `%` and `Math.*`.**
   *Control flow.* `continue` runs the `for` update (kept apart from the body in
@@ -420,8 +420,8 @@ lets recursion through, at the price of proving partial correctness only.
   - Not modelled and rejected: `split(sep, limit)`, a regular-expression or
     non-string separator, `slice` with more than two arguments or with
     fractional / `NaN` indices (the integer obligation fails, as in A27), and
-    `concat`, `splice`, `join` and the other array methods. Lean export reports
-    the usual unsupported array sorts (A22).
+    `concat`, `splice`, `join` and the other array methods. Lean export treats
+    string columns as `ℤ → List ℕ` and split offsets as `ℤ → ℤ` (A19, A22).
 
 - **A29. Class methods are functions over an immutable `this` object.**
   A method of a `class` declaration (also `export class`) is verified like a

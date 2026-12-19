@@ -43,6 +43,6 @@ jobs:
         run: |
           set -eo pipefail
           target/debug/shakeits lean prove --json proofs examples/lean.sts examples/lean_strings.sts | tee prove.json
-          jq -e '.ok and .lean_available and .summary.generated == 8 and .summary.proved == 8' prove.json
+          jq -e '.ok and .lean_available and .summary.generated == 9 and .summary.proved == 9' prove.json
           target/debug/shakeits lean check --require-lean --json proofs examples/lean.sts examples/lean_strings.sts | tee checked.json
-          jq -e '.ok and .summary.proved == 8 and .summary.unchecked == 0' checked.json
+          jq -e '.ok and .summary.proved == 9 and .summary.unchecked == 0' checked.json

@@ -147,6 +147,8 @@ enum Sort {
     Int,
     Bool,
     Array,
+    StringArray,
+    IntArray,
     String,
 }
 
@@ -155,12 +157,17 @@ fn sort_of(s: &Sexp) -> Result<Sort, String> {
         Sexp::Atom(a) if a == "Real" => Ok(Sort::Real),
         Sexp::Atom(a) if a == "Int" => Ok(Sort::Int),
         Sexp::Atom(a) if a == "Bool" => Ok(Sort::Bool),
-        Sexp::List(l)
-            if matches!(l.as_slice(), [Sexp::Atom(a), Sexp::Atom(i), Sexp::Atom(r)]
-                if a == "Array" && i == "Int" && r == "Real") =>
-        {
-            Ok(Sort::Array)
-        }
+        Sexp::List(l) => match l.as_slice() {
+            [Sexp::Atom(a), Sexp::Atom(i), Sexp::Atom(r)] if a == "Array" && i == "Int" => {
+                match r.as_str() {
+                    "Real" => Ok(Sort::Array),
+                    "String" => Ok(Sort::StringArray),
+                    "Int" => Ok(Sort::IntArray),
+                    _ => Err(format!("unsupported sort {s:?}")),
+                }
+            }
+            _ => Err(format!("unsupported sort {s:?}")),
+        },
         Sexp::Atom(a) if a == "String" => Ok(Sort::String),
         other => Err(format!("unsupported sort {other:?}")),
     }
@@ -172,6 +179,8 @@ fn lean_sort(s: Sort) -> &'static str {
         Sort::Int => "ℤ",
         Sort::Bool => "Prop",
         Sort::Array => "ℤ → ℝ",
+        Sort::StringArray => "ℤ → List ℕ",
+        Sort::IntArray => "ℤ → ℤ",
         Sort::String => "List ℕ",
     }
 }
@@ -332,7 +341,7 @@ impl Tr {
                                 return Err("malformed binder".into());
                             };
                             let s = sort_of(sort)?;
-                            if s == Sort::String {
+                            if matches!(s, Sort::String | Sort::StringArray) {
                                 return Err("unsupported quantified String binder".into());
                             }
                             if s == Sort::Bool {
@@ -773,7 +782,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("foo"));
-        assert!(to_lean(&ob("(declare-const x (Array Int String))"), "f_1", "").is_err());
+        assert!(to_lean(&ob("(declare-const x (Array Int Bool))"), "f_1", "").is_err());
         assert!(to_lean(&ob("(declare-const p_a$b Real)(declare-const p_a_b Real)(assert (not (= p_a$b p_a_b)))"), "f_1", "").is_err());
     }
 

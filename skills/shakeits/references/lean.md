@@ -48,7 +48,9 @@ theorem max_8
 
 - `p_x` is parameter `x`; `p_xs__len` is `xs.length`; `vN_x` a variable at some
   point of the loop; `qN_x` an unused quantifier witness.
-- Arrays are functions `ℤ → ℝ`: `xs[i]` is `p_xs i`.
+- Array columns are functions of an integer index. Numeric columns use
+  `ℤ → ℝ`, UTF-16 strings use `ℤ → List ℕ` and split offsets use `ℤ → ℤ`.
+  A read such as `xs[i]` becomes `p_xs i`.
 - Strings are `List ℕ` of UTF-16 code units. For example, `"😀"` becomes
   `[55357, 56832]`, and its first unit is `[55357]`. The range hypothesis
   `∀ c ∈ p_s, 0 ≤ c ∧ c ≤ 65535` lets the list contain lone surrogates.
