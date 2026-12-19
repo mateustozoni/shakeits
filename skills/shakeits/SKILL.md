@@ -1,0 +1,200 @@
+---
+name: shakeits
+description: Write, check and fix TypeScript and JavaScript with @requires/@ensures contracts proved by Z3 (.sts files, or .ts/.js with contracts in doc comments). Use for contracts, loop invariants, proof failures, counterexamples and stale @context blocks.
+license: Apache-2.0
+---
+
+# Writing and proving with ShakeITS
+
+ShakeITS proves that a function meets its contract. You write `@requires`
+(what callers must guarantee) and `@ensures` (what the function promises), and
+`shakeits check` asks Z3 to prove it for every input. A failed proof comes with
+a counterexample: concrete values that break the contract. A human reviews the
+contracts; the machine checks the code. Read `shakeits --help` once.
+
+| File | Where the contract goes |
+| --- | --- |
+| `.sts` | `@requires` / `@ensures` lines directly above the function. `shakeits build` makes plain `.ts`. |
+| `.ts` | the same tags inside the function's `/** ... */` comment |
+| `.js`, `.mjs` | the same, plus `@param {number[]} xs` and `@returns {number}` for types |
+
+Prerequisite: `shakeits doctor` must show z3. If not, tell the user to run
+`shakeits update` or install z3; do not try to work around it.
+
+## The loop
+
+1. Write the contract first: `@requires` for what the function assumes,
+   `@ensures` for what it promises, then the code, then a `@context` block.
+2. Run `shakeits check FILE` after every edit. Add `--json` if you parse the
+   output (`ok`, `summary`, per function `obligations` with `verdict` and
+   `counterexample`). Go by the exit status: 0 only when everything proved.
+3. Read the counterexample. Never guess: `x = -1` is an input that breaks it.
+   Decide which side is wrong, the code or the contract (see "Reading
+   counterexamples").
+4. Fix, and re-run until exit status 0. Expect several rounds.
+5. Run `shakeits context FILE`. Update each stale or missing `@context`, then
+   stamp it only after you read it again (see the guardrails).
+6. Done when `shakeits check --require-context FILE` exits 0.
+
+With the MCP server (`shakeits-mcp`) the same steps are the tools
+`shakeits_check`, `shakeits_context_status`, `shakeits_context_prompt` and
+`shakeits_stamp`.
+
+## Guardrails
+
+Never get a pass by:
+
+- weakening an `@ensures` (for example `result >= 0` into `true`);
+- adding to `@requires` only to hide a counterexample, unless the user wants
+  that precondition and every caller can meet it;
+- deleting a function, a `console.assert` or an obligation-producing line
+  (an array read, a division) to make the proof go away;
+- turning the file into one ShakeITS skips (a skipped function proves nothing).
+
+If a contract is truly unprovable, stop and report the failing obligation, the
+counterexample and why, instead of changing the contract.
+
+A contract can also be too weak and still prove. Break the body on purpose
+(return the wrong value) and check that the proof then fails.
+
+`@context` says why a function exists and what it relies on. Keep it current:
+whenever you change a function, rewrite its context to match. The stamp
+(`#1a2b3c4d`) is a fingerprint of code and contracts; run
+`shakeits context --stamp FILE` only after you reviewed the text against the
+new code. Stamping unreviewed text defeats the check. See
+`references/context.md`.
+
+## A whole file
+
+`price.sts`, from first draft to proof.
+
+```ts
+// Prices are in cents. Discounts are whole percents.
+@context
+Applies a coupon discount. Checkout validates the coupon first, so percent is
+already in 0..100; the contract still says so, because the next caller may not.
+@end
+@requires price >= 0 && percent >= 0 && percent <= 100
+@ensures result >= 0 && result <= price
+export function applyDiscount(price: number, percent: number): number {
+  return price - (price * percent) / 100;
+}
+
+@requires price >= 0 && percent >= 0 && percent <= 100 && lo <= hi
+@ensures result >= lo && result <= hi
+export function discountedWithin(price: number, percent: number, lo: number, hi: number): number {
+  const d = applyDiscount(price, percent);
+  return d < lo ? lo : d > hi ? hi : d;
+}
+```
+
+```console
+$ shakeits check price.sts
+price.sts
+  ✓ applyDiscount (2 obligations)
+  ✓ discountedWithin (2 obligations)
+
+4 proved, 0 failed, 0 unknown, 0 functions skipped
+```
+
+Now a bug: change the last line of `discountedWithin` to `return d < lo ? lo : d;`
+and run again.
+
+```console
+  ✗ discountedWithin (2 obligations)
+      ✗ price.sts:16: postcondition on line 13 (returning at line 16) — counterexample: price = 0, percent = 0, lo = -1, hi = -1
+```
+
+The counterexample has `d` = 0 above `hi` = -1, so the code forgot the upper
+bound. The fix is in the code (restore `d > hi ? hi : d`), not in the
+`@ensures`. Calls are proved against the callee's contract only: the call to
+`applyDiscount` adds an obligation that `price` and `percent` meet its
+`@requires`, and afterwards only its `@ensures` is known about `d`.
+
+## How clauses see values
+
+| In code | In a clause |
+| --- | --- |
+| `number` | a mathematical real (floating point rounding, `NaN` and `Infinity` are ignored) |
+| `boolean` | a boolean |
+| `number[]`, `readonly number[]` | an array; `xs.length`, `xs[i]` |
+| the return value | `result` (only in `@ensures`) |
+| a parameter | its value on entry |
+| `Number.isInteger(x)` | true when `x` is a whole number |
+
+Points that surprise people:
+
+- `@ensures` mentions parameters by their entry values. Do not reassign
+  parameters: the check reads variables where the `return` is, so a reassigned
+  parameter would show its new value. Copy it into a `let` first.
+- `@requires` cannot mention `result`.
+- An index `xs[i]` needs `Number.isInteger(i) && i >= 0 && i < xs.length` in
+  scope, because in JS `xs[0.5]` and `xs[-1]` silently give `undefined`.
+  Division needs a divisor provably non-zero.
+- Several `@ensures` lines are all required. Use `||` inside one for a choice.
+- Operators in clauses: `&& || !`, `=== !==`, `< <= > >=`, `+ - * /`, `?:`.
+  Use `===`, never `==`.
+- Quantifiers and loop clauses (when your `shakeits --help` mentions them):
+  `forall(lo, hi, k => body)`, `exists(lo, hi, k => body)`, `implies(a, b)`.
+
+## Loops and invariants
+
+A loop needs an `@invariant`: a boolean fact that is true before the loop,
+stays true after each iteration, and, together with the loop condition being
+false, implies what you need afterwards. Write it above the `while` / `for`.
+Start from the postcondition: if the result is "the sum of the first `i`
+items", the invariant is `s === sum of the first i items` plus the range of
+`i` (`0 <= i && i <= xs.length`). Without the range of the counter, index
+reads inside the loop will fail. Termination is not proved, only that the
+result is right if the function returns.
+
+If a loop fails, find which part broke: the invariant does not hold on entry
+(initialize differently), is not preserved (strengthen it with a fact the
+body relies on), or is too weak to give the postcondition (add the missing
+fact). Check `examples/` in the ShakeITS repo for the exact current syntax.
+
+## Reading counterexamples
+
+| You see | It means |
+| --- | --- |
+| `x = -1` on a postcondition | with that input the code returns something the `@ensures` forbids; fix the code if the contract is right |
+| `xs.length = 0` on an index | the code reads `xs[...]` of an empty array; add a guard or an `@requires xs.length > 0` the callers can meet |
+| `index = 0.25` | the index is not an integer; require `Number.isInteger(index)` |
+| a name you do not recognise | a callee's result; the callee's `@ensures` is too weak for what you need |
+| `?` instead of `✗` | Z3 gave up: see `references/errors.md` (timeouts, nonlinear arithmetic) |
+
+Values are reals, so a counterexample like `x = 0.5` is legitimate unless the
+contract demands an integer. Add `Number.isInteger(x)` to `@requires` if the
+function is meant for whole numbers.
+
+## TypeScript habits that fail
+
+- Types other than `number`, `boolean`, `number[]`, `readonly number[]`,
+  `void`: strings, objects, classes, generics and unions make the function
+  skipped for now.
+- Destructuring, spread, optional chaining calls, `??`, loose `==`.
+- Shadowing a variable (a `let` with the name of a parameter or earlier local).
+- `xs[i]` without a proven integer in-bounds index; `/` without a non-zero
+  divisor.
+- Functions that return arrays cannot be called from verified code yet.
+- Methods other than the ones above and calls to functions not in the same file.
+- Mutating arrays.
+
+## What to copy
+
+| Task | Start from |
+| --- | --- |
+| first file | `shakeits init`, then `hello.sts` |
+| numeric functions and calls between them | `examples/abs_clamp.sts` |
+| array indexing | `examples/safe_index.sts`, `examples/safe_index.js` |
+| contracts in a plain `.ts` doc comment | `examples/safe_index_jsdoc.ts` |
+| `@context` | `examples/context.sts` |
+| what failure looks like | `examples/bugs.sts` |
+
+## Where to read more
+
+| For | Read |
+| --- | --- |
+| a message from `shakeits check` | `references/errors.md` |
+| writing and refreshing `@context` | `references/context.md` |
+| design, assumptions and what is not proved | `docs/DESIGN.md` in the ShakeITS repo |
