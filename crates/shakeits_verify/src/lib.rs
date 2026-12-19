@@ -11,12 +11,16 @@
 //! caller must prove the callee's `@requires`, and may then assume its
 //! `@ensures` about a fresh result value. The callee's body is never inlined.
 
+mod lean;
 mod smt;
 
 use std::collections::HashMap;
 
 use shakeits_syntax::ir::*;
 
+pub use lean::{
+    Sexp, ident, parse_sexps, project_files, theorem_name, to_lean, write_project, write_theorem,
+};
 pub use smt::{Verdict, check};
 
 /// One thing that must be proved, as a self-contained SMT-LIB script.

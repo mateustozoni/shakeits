@@ -35,5 +35,12 @@ if $bin check --require-context "$tmp/ctx.sts" > /dev/null; then echo "edited co
 $bin context --prompt "$tmp/ctx.sts" | grep -q "applyDiscount" || { echo "prompt should cover the stale function"; exit 1; }
 rm -rf "$tmp"
 
+# Lean export: --lean-all writes one theorem per obligation, plus the Lake stubs.
+lean=$(mktemp -d)
+$bin check --emit-lean "$lean" --lean-all examples/loops.sts > /dev/null
+test -f "$lean/lakefile.lean" && test -f "$lean/lean-toolchain" && test -f "$lean/README.md"
+grep -q "theorem max_8" "$lean/Obligations/max_8.lean"
+rm -rf "$lean"
+
 $bin build examples/safe_index.sts > /dev/null
 echo "examples OK"

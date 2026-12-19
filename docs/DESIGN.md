@@ -96,7 +96,6 @@ lets recursion through, at the price of proving partial correctness only.
   negated condition are known. No termination proof (partial correctness).
 - **A14. `@ensures` sees parameters as the caller passed them.** Reassigning
   a parameter inside the body does not change what `@ensures` means.
-
 - **A15. Strict mode checks the file, not the program.** `--strict` (or
   `[check] strict = true`) reports, in each checked file, every use of
   `any`, `as` casts and `<T>x` assertions (except `as const`), non-null `!`
@@ -151,10 +150,22 @@ lets recursion through, at the price of proving partial correctness only.
   field. Objects with `number[]` fields work in code and contracts, but
   `===` on the arrays is not supported and a called function cannot return
   an array field.
+- **A19. The Lean translation is trusted; Lean proofs are not checked back.**
+  `--emit-lean` turns the SMT-LIB script of an obligation into a Lean 4
+  theorem (`Real` to `ℝ`, `Int` to `ℤ`, `(Array Int Real)` to `ℤ → ℝ`,
+  `to_real` to a cast, `to_int` to `Int.floor`, `is_int` to `∃ k : ℤ`, asserts
+  to hypotheses, the negated final assert to the goal). If that translation
+  were wrong, a Lean proof could prove something other than the obligation.
+  ShakeITS also does not run Lean or look for `sorry`: a finished proof counts
+  only as far as the person or agent who ran `lake build` is trusted. Closing
+  this gap (running Lean, rejecting `sorry` and axioms, re-checking the
+  statement against the obligation) is future work. Obligations that mention
+  strings (A16) are not translated yet: `--emit-lean` warns and skips them.
 
 ## Open questions
 
-- Lean 4, Z3, or both in layers (Z3 first, Lean for what Z3 can't do)?
+- Lean 4, Z3, or both in layers? Current answer: Z3 first, and obligations it
+  cannot close are exported to Lean 4 (A19); proofs are not yet checked back.
 - Compete or collaborate with [LemmaScript](https://github.com/midspiral/LemmaScript)?
 - Fork tsc-rs or tsrs for the front end?
 - Integers: a branded `int` type, or always `Number.isInteger` in contracts?
