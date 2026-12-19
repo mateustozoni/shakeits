@@ -348,6 +348,85 @@ obligation, plus `@context` staleness; optional `z3`, `timeout` and `strict`),
 `shakeits_stamp` (`path` only; rewrites the file). It finds the bundled Z3, or
 one on `PATH` (or set `SHAKEITS_Z3`).
 
+## Editor (LSP)
+
+`shakeits lsp` is a Language Server over stdio. It runs the same check as
+`shakeits check` on the text in your editor (settings from the `shakeits.toml`
+above the file: `[z3]`, `[check] strict`, `float`, `require_context`, and
+`typecheck_contracts` for `--typecheck-contracts`) and publishes diagnostics on
+open, on save, and, after a pause, while you type:
+
+- a failed obligation is an Error on its line, with the counterexample in the
+  message; `?` (undecided) is a Warning; proved obligations show nothing
+- a stale `@context` is a Warning; missing or unstamped ones on verified
+  functions are Information (Errors with `require_context`)
+- `--strict` findings and contract type errors are Errors
+- a code lens above each verified function: `✓ 3 proved`, or `2 of 3 proved`
+- a quick fix, "Stamp @context of `f`", that makes the edit of
+  `shakeits context --stamp` for that function (plus one to stamp the whole file)
+- the command `shakeits.contextPrompt` (arguments: document URI, optional
+  function name) returns the prompt text of `shakeits context --prompt`, since
+  a server cannot reach the clipboard
+
+Z3 runs on a worker thread; a result for a document that has changed since is
+dropped. Options (as `initializationOptions`): `debounceMs` (default 400),
+`checkOnChange` (default true; false checks only on open and save), `codeLens`
+(default true). `.sts` files use the language id `shakeits`; `.ts` and `.js`
+work as they are. `shakeits` and `z3` must be on `PATH` (or next to
+`shakeits`, as in the release archives).
+
+**VS Code**: an unpublished client skeleton is in
+[`editors/vscode`](editors/vscode) (`npm install`, then
+`code --extensionDevelopmentPath=editors/vscode .`).
+
+**Neovim** (0.8+, no plugin):
+
+```lua
+vim.filetype.add({ extension = { sts = "shakeits" } })
+vim.api.nvim_create_autocmd("FileType", {
+  pattern = { "shakeits", "typescript", "javascript" },
+  callback = function(args)
+    vim.lsp.start({
+      name = "shakeits",
+      cmd = { "shakeits", "lsp" },
+      root_dir = vim.fs.root(args.buf, { "shakeits.toml", ".git" }),
+    })
+  end,
+})
+```
+
+**Helix** (`languages.toml`):
+
+```toml
+[language-server.shakeits]
+command = "shakeits"
+args = ["lsp"]
+
+[[language]]
+name = "shakeits"
+scope = "source.sts"
+file-types = ["sts"]
+roots = ["shakeits.toml"]
+comment-token = "//"
+language-servers = ["shakeits"]
+grammar = "typescript"
+
+# To also check .ts files, add it next to the TypeScript server:
+# [[language]]
+# name = "typescript"
+# language-servers = ["typescript-language-server", "shakeits"]
+```
+
+**Zed** (`settings.json`; Zed has no generic language-server entry, so a
+server for `.sts` needs an extension. For `.ts`/`.js`, which Zed already
+knows, point a custom binary at it through `lsp`):
+
+```json
+{ "lsp": { "shakeits": { "binary": { "path": "shakeits", "arguments": ["lsp"] } } } }
+```
+
+This is a research preview: Zed and Helix snippets are untested.
+
 ## Hard obligations: Lean 4
 
 When Z3 answers `unknown` or times out (nonlinear arithmetic, tricky
@@ -446,7 +525,8 @@ v0 is a working skeleton, not a sound verifier for real code yet:
 ## Roadmap
 
 1. Move the front end to a fork of [tsc-rs](https://github.com/pingdotgg/ts-rust)
-   so contracts are real syntax, type-checked like any expression, with an LSP.
+   so contracts are real syntax, type-checked like any expression. The LSP
+   part is done without the fork: see [Editor (LSP)](#editor-lsp).
    Spike done: contracts can already be type-checked with tsc-rs
    (`shakeits check --typecheck-contracts`, experimental); the verdict on
    forking is in [docs/tsc-rs.md](docs/tsc-rs.md).

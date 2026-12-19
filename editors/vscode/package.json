@@ -1,0 +1,52 @@
+{
+  "name": "shakeits-vscode",
+  "displayName": "ShakeITS (unpublished skeleton)",
+  "description": "Language client for `shakeits lsp`. Not published to the marketplace.",
+  "version": "0.0.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "publisher": "local",
+  "engines": { "vscode": "^1.80.0" },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:shakeits",
+    "onLanguage:typescript",
+    "onLanguage:javascript"
+  ],
+  "contributes": {
+    "commands": [
+      { "command": "shakeits.copyContextPrompt", "title": "ShakeITS: Copy @context prompt" }
+    ],
+    "languages": [
+      { "id": "shakeits", "aliases": ["ShakeITS", "sts"], "extensions": [".sts"] }
+    ],
+    "configuration": {
+      "title": "ShakeITS",
+      "properties": {
+        "shakeits.path": {
+          "type": "string",
+          "default": "shakeits",
+          "description": "The shakeits binary."
+        },
+        "shakeits.debounceMs": {
+          "type": "number",
+          "default": 400,
+          "description": "Wait this long after the last keystroke before re-checking."
+        },
+        "shakeits.checkOnChange": {
+          "type": "boolean",
+          "default": true,
+          "description": "Re-check while typing. When off, only on open and save."
+        },
+        "shakeits.codeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a \"proved\" count above each verified function."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

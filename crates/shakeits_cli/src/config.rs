@@ -20,6 +20,8 @@ pub struct Config {
     pub strict: Option<bool>,
     /// `[check] float`: model `number` as an IEEE 754 double (see `shakeits check --float`).
     pub float: Option<bool>,
+    /// `[check] typecheck_contracts`: type-check contracts (needs `shakeits-tsc`).
+    pub typecheck_contracts: Option<bool>,
 }
 
 pub fn parse(text: &str) -> Result<Config, String> {
@@ -58,6 +60,10 @@ pub fn parse(text: &str) -> Result<Config, String> {
             }
             ("check", "float") => {
                 cfg.float = Some(parse_bool(value).ok_or_else(|| at("expected true or false"))?)
+            }
+            ("check", "typecheck_contracts") => {
+                cfg.typecheck_contracts =
+                    Some(parse_bool(value).ok_or_else(|| at("expected true or false"))?)
             }
             // Unknown keys are ignored so newer config files still load.
             _ => {}
@@ -107,6 +113,19 @@ pub fn load() -> Result<(Option<PathBuf>, Config), String> {
         return Ok((None, Config::default()));
     };
     match find(&cwd) {
+        None => Ok((None, Config::default())),
+        Some(p) => {
+            let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            let cfg = parse(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+            Ok((Some(p), cfg))
+        }
+    }
+}
+
+/// Load the nearest config from `dir` upward (what an editor wants: the
+/// settings of the file being edited, not of the server's cwd).
+pub fn load_from(dir: &Path) -> Result<(Option<PathBuf>, Config), String> {
+    match find(dir) {
         None => Ok((None, Config::default())),
         Some(p) => {
             let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
