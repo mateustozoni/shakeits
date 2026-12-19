@@ -210,8 +210,11 @@ lets recursion through, at the price of proving partial correctness only.
   call); `const b = a` of a mutable array, putting one inside an object
   literal, and re-pointing a mutable variable at an alias are rejected; a
   returned array (or object holding one) must be fresh, so that a callee
-  result never aliases a caller's array. Results of calls are trusted to be
-  fresh by that rule. Assumptions: `xs[i] = v` requires `0 <= i < length`
+  result never aliases a caller's array. Type annotations, field access and
+  the branches of `??` and `?:` can preserve an existing reference. Calls
+  accepting or returning arrays or objects must target a verified function
+  so the callee's mutation and freshness rules are checked too. A `void`
+  call cannot stand for a value. Assumptions: `xs[i] = v` requires `0 <= i < length`
   (JS would extend the array, not modelled); `pop` requires a non-empty array;
   `new Array(n)` requires an integer `0 <= n < 2^32`; the 2^32-1 length limit
   is not checked on `push`; stale elements beyond the length are never
@@ -280,7 +283,10 @@ lets recursion through, at the price of proving partial correctness only.
   as terminating. Calls leaving the component need no obligation (the callee
   terminates on its own, checked by the DFS of A24). Loops inside a recursive
   function keep their own `@decreases`; the entry measure is a function of the
-  parameters' entry values, so it stays valid inside loops.
+  parameters' entry values, so it stays valid inside loops. The call graph
+  includes calls in array literals and both arguments of array construction.
+  Calls in contracts must have a finite expansion. An assumption which
+  refers back to itself through another contract is rejected.
 - **A26. Optional values, literal unions and discriminated unions are
   flattened values, and narrowing is just the path condition.** `T | undefined`
   (and `T | null`, `x?: T`) is a presence flag (SMT Bool) plus the payload of

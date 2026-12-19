@@ -129,17 +129,18 @@ fn collect_calls(stmts: &[Stmt], out: &mut Vec<String>) {
             | ExprKind::TypeIs(a, _)
             | ExprKind::Ascribe(a, _)
             | ExprKind::Field(a, _) => expr(a, out),
-            ExprKind::Coalesce(a, b) => {
-                expr(a, out);
-                expr(b, out);
-            }
             ExprKind::Object(fs) => fs.iter().for_each(|(_, a)| expr(a, out)),
             ExprKind::Method(a, _, args) => {
                 expr(a, out);
                 args.iter().for_each(|a| expr(a, out));
             }
-            ExprKind::Math(_, args) => args.iter().for_each(|a| expr(a, out)),
-            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+            ExprKind::Math(_, args) | ExprKind::ArrayLit(args, _) => {
+                args.iter().for_each(|a| expr(a, out));
+            }
+            ExprKind::Index(a, b)
+            | ExprKind::Coalesce(a, b)
+            | ExprKind::ArrayFill(a, b)
+            | ExprKind::Binary(_, a, b) => {
                 expr(a, out);
                 expr(b, out);
             }
@@ -153,7 +154,14 @@ fn collect_calls(stmts: &[Stmt], out: &mut Vec<String>) {
                 expr(hi, out);
                 expr(body, out);
             }
-            _ => {}
+            // Keep this exhaustive. Missing an expression that contains a
+            // call could turn a recursive function into a termination proof.
+            ExprKind::Num(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Var(_)
+            | ExprKind::Result
+            | ExprKind::Undef => {}
         }
     }
     for s in stmts {
@@ -181,7 +189,11 @@ fn collect_calls(stmts: &[Stmt], out: &mut Vec<String>) {
                 collect_calls(body, out);
                 collect_calls(step, out);
             }
-            _ => {}
+            Stmt::Pop { .. }
+            | Stmt::Return { value: None, .. }
+            | Stmt::Continue { .. }
+            | Stmt::Break { .. }
+            | Stmt::InvariantCheck { .. } => {}
         }
     }
 }
@@ -676,6 +688,9 @@ struct Gen<'m> {
     scc: HashSet<String>,
     /// The function's own `@decreases` and its value at entry.
     entry_measure: Option<(Expr, String)>,
+    /// Contracts currently being instantiated. A call in a contract can
+    /// depend on other contracts, but a cycle has no finite expansion.
+    expanding: HashSet<String>,
 }
 
 /// What `break` and `continue` need to know about the enclosing loop.
@@ -704,6 +719,7 @@ impl<'m> Gen<'m> {
             loops: Vec::new(),
             scc: scc_of(&f.name, funcs),
             entry_measure: None,
+            expanding: HashSet::new(),
         }
     }
 
@@ -1006,6 +1022,7 @@ impl<'m> Gen<'m> {
     /// an owned local, which is fine for `return` since nothing runs after.
     fn is_fresh(&mut self, e: &Expr, st: &State, allow_var: bool) -> bool {
         match &e.kind {
+            ExprKind::Ascribe(a, _) => self.is_fresh(a, st, allow_var),
             ExprKind::ArrayLit(..) | ExprKind::ArrayFill(..) | ExprKind::Call(..) => true,
             ExprKind::Method(_, name, args) => name == "slice" && args.is_empty(),
             ExprKind::Var(n) => allow_var && st.owned.contains(n),
@@ -1020,7 +1037,15 @@ impl<'m> Gen<'m> {
     fn aliases_owned(e: &Expr, st: &State) -> bool {
         match &e.kind {
             ExprKind::Var(n) => st.owned.contains(n),
-            ExprKind::Cond(_, a, b) => Self::aliases_owned(a, st) || Self::aliases_owned(b, st),
+            // An annotation does not copy an array. Both ?? and ?: may pass
+            // through the original reference, even under a narrowed type.
+            ExprKind::Ascribe(a, _)
+            | ExprKind::Field(a, _)
+            | ExprKind::OptField(a, _)
+            | ExprKind::Length(a) => Self::aliases_owned(a, st),
+            ExprKind::Cond(_, a, b) | ExprKind::Coalesce(a, b) => {
+                Self::aliases_owned(a, st) || Self::aliases_owned(b, st)
+            }
             _ => false,
         }
     }
@@ -2433,6 +2458,32 @@ impl<'m> Gen<'m> {
         let Some(callee) = self.funcs.get(name).copied() else {
             return err(line, format!("call to unknown function `{name}`"));
         };
+        // Only a checked body enforces our no-mutation and fresh-return
+        // rules. TypeScript alone allows a helper to change a parameter
+        // or return it unchanged, including through optional values.
+        fn reference(ty: &Ty) -> bool {
+            match ty {
+                Ty::Optional(t) => reference(t),
+                Ty::Object(_) | Ty::Array(_) | Ty::Union { .. } => true,
+                Ty::Number | Ty::Boolean | Ty::String | Ty::Void | Ty::Lits(_) => false,
+            }
+        }
+        if !callee.verify
+            && (reference(&callee.ret) || callee.params.iter().any(|(_, ty)| reference(ty)))
+        {
+            return err(
+                line,
+                format!(
+                    "add `@verify` to `{name}` so its object or array arguments and results are checked for mutation and aliasing"
+                ),
+            );
+        }
+        if callee.ret == Ty::Void {
+            return err(
+                line,
+                format!("void function `{name}` cannot be used as a value"),
+            );
+        }
         let required = callee
             .params
             .iter()
@@ -2465,6 +2516,11 @@ impl<'m> Gen<'m> {
         }
         callee_st.path = st.path.clone();
 
+        // Do this after argument evaluation: f(f(x)) is fine, f's contract
+        // referring back to itself (directly or indirectly) is not.
+        if !self.expanding.insert(name.to_owned()) {
+            return err(line, format!("circular contract reference to `{name}`"));
+        }
         let saved = std::mem::replace(&mut self.assume_mode, true);
         let mut pres = Vec::new();
         for req in &callee.requires {
@@ -2513,13 +2569,8 @@ impl<'m> Gen<'m> {
 
         self.fresh += 1;
         let r = format!("r{}_{name}", self.fresh);
-        let result = match &callee.ret {
-            Ty::Void => Val::Bool("true".into()),
-            ty => {
-                let int = *ty == Ty::Number && !self.float && result_is_integer(&callee.ensures);
-                self.declare_val(ty, &r, "", &mut st.path, int, false, line)?
-            }
-        };
+        let int = callee.ret == Ty::Number && !self.float && result_is_integer(&callee.ensures);
+        let result = self.declare_val(&callee.ret, &r, "", &mut st.path, int, false, line)?;
         callee_st.result = Some(result.clone());
         let saved = std::mem::replace(&mut self.assume_mode, true);
         for ens in &callee.ensures {
@@ -2533,6 +2584,7 @@ impl<'m> Gen<'m> {
             }
         }
         self.assume_mode = saved;
+        self.expanding.remove(name);
         Ok(result)
     }
 }
@@ -3105,6 +3157,48 @@ mod array_tests {
     }
 
     #[test]
+    fn optional_types_and_coalescing_do_not_copy_arrays() {
+        for binding in [
+            "const b: number[] | undefined = a;",
+            "const b = a ?? [3];",
+            "const b = undefined ?? a;",
+            "const b = undefined ?? (a ?? [4]);",
+        ] {
+            let src = format!(
+                "@ensures result === 1\nfunction f(): number {{\n\
+                   const a = [1]; {binding} a[0] = 2; return b[0];\n}}"
+            );
+            let message = skipped(&src);
+            assert!(message.contains("two names"), "{binding}: {message}");
+        }
+        ok("@ensures result === 1\nfunction f(): number {
+            const a = [1];
+            const b: number[] | undefined = a.slice();
+            a[0] = 2;
+            return b[0];
+        }");
+    }
+
+    #[test]
+    fn a_reference_crossing_a_call_needs_a_checked_callee() {
+        for src in [
+            "function touch(xs: number[]): number { xs[0] = 2; return 0; }
+             @ensures result === 1
+             function f(): number { const xs = [1]; const tmp = touch(xs); return xs[0]; }",
+            "function wrap(xs: number[]): number[] { return xs; }
+             @ensures result === 1
+             function f(): number { const xs = [1]; const ys = wrap(xs); ys[0] = 2; return xs[0]; }",
+            "function edit(p: {x: number}): number { p.x = 2; return 0; }
+             @ensures result === 1
+             function f(): number { const p = {x: 1}; const tmp = edit(p); return p.x; }",
+        ] {
+            assert!(skipped(src).contains("add `@verify`"), "{src}");
+        }
+        ok("@verify\nfunction copy(xs: number[]): number[] { return xs.slice(); }
+            @verify\nfunction f(): number { const a = [1]; const b = copy(a); b[0] = 2; return a[0]; }");
+    }
+
+    #[test]
     fn returning_a_parameter_is_rejected() {
         let e = skipped("/** @verify */\nfunction f(xs: number[]): number[] { return xs; }\n");
         assert!(e.contains("freshly built"), "{e}");
@@ -3530,6 +3624,71 @@ mod recursion_tests {
                 .unwrap()
                 .1
                 .contains("no @decreases")
+        );
+    }
+
+    #[test]
+    fn calls_in_array_construction_participate_in_termination() {
+        for expr in [
+            "[f()][0]",
+            "new Array(1).fill(f())[0]",
+            "new Array(f()).fill(0).length",
+        ] {
+            let src = format!("@ensures result === 0\nfunction f(): number {{ return {expr}; }}");
+            let p = &plans(&src)[0];
+            assert!(p.obligations.is_ok(), "{expr}: {:?}", p.obligations);
+            assert!(p.recursive && !p.terminates, "{expr}");
+        }
+        let src = "@requires Number.isInteger(n) && n >= 0
+                   @decreases n
+                   @ensures result >= 0
+                   function f(n: number): number {
+                       if (n === 0) { return 0; }
+                       return [f(n - 1)][0];
+                   }";
+        let p = &plans(src)[0];
+        assert!(p.recursive && p.terminates);
+        assert!(
+            p.obligations
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|o| o.what.contains("decreases the measure"))
+        );
+        if let Some(v) = proves(src) {
+            assert_eq!(v, [true]);
+            assert_eq!(proves(&src.replace("f(n - 1)", "f(n)")), Some(vec![false]));
+        }
+    }
+
+    #[test]
+    fn circular_specs_are_rejected_but_nested_calls_work() {
+        for src in [
+            "@ensures result === f(x)\nfunction f(x: number): number { return x; }",
+            "@ensures result === g(x)\nfunction f(x: number): number { return x; }
+             @ensures result === f(x)\nfunction g(x: number): number { return x; }",
+        ] {
+            for p in plans(src) {
+                let err = p.obligations.unwrap_err();
+                assert!(err.message.contains("circular contract"), "{err:?}");
+            }
+        }
+        let nested = "@ensures result === x\nfunction id(x: number): number { return x; }
+                      @ensures result === y\nfunction twice(y: number): number { return id(id(y)); }";
+        assert!(plans(nested).iter().all(|p| p.obligations.is_ok()));
+    }
+
+    #[test]
+    fn void_result_cannot_be_assumed_true() {
+        let src =
+            "function noop(): void {}\n@ensures result\nfunction f(): boolean { return noop(); }";
+        assert!(
+            plans(src)[0]
+                .obligations
+                .as_ref()
+                .unwrap_err()
+                .message
+                .contains("void function")
         );
     }
 
