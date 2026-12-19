@@ -92,3 +92,25 @@ export function lastOfRange(n: number): number {
   const r = range(n);
   return r[n - 1];
 }
+
+// `xs.slice(a, b)` follows JS: negative indices count from the end, out of
+// range indices are clamped, `from >= to` gives `[]` (DESIGN A28). The result
+// is a fresh array.
+@requires xs.length >= 1
+@ensures result.length === xs.length - 1
+@ensures forall(0, result.length, i => result[i] === xs[i + 1])
+export function tail(xs: readonly number[]): number[] {
+  return xs.slice(1);
+}
+
+@requires Number.isInteger(n) && 0 < n && n <= xs.length
+@ensures result.length === n && result[0] === xs[xs.length - n]
+export function lastN(xs: readonly string[], n: number): string[] {
+  return xs.slice(-n);
+}
+
+@requires Number.isInteger(a) && Number.isInteger(b)
+@ensures result.length <= xs.length
+export function window(xs: readonly boolean[], a: number, b: number): boolean[] {
+  return xs.slice(a, b);
+}

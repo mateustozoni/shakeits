@@ -1025,7 +1025,7 @@ impl<'m> Gen<'m> {
         match &e.kind {
             ExprKind::Ascribe(a, _) => self.is_fresh(a, st, allow_var),
             ExprKind::ArrayLit(..) | ExprKind::ArrayFill(..) | ExprKind::Call(..) => true,
-            ExprKind::Method(_, name, args) => name == "slice" && args.is_empty(),
+            ExprKind::Method(_, name, _) => name == "slice" || name == "split",
             ExprKind::Var(n) => allow_var && st.owned.contains(n),
             ExprKind::Object(fields) => fields
                 .iter()
@@ -1295,7 +1295,7 @@ impl<'m> Gen<'m> {
                 {
                     return err(
                         *line,
-                        "a returned array must be freshly built (an array you created, a call, or `xs.slice()`): returning a parameter would alias the caller's array",
+                        "a returned array must be freshly built (an array you created, a call, `xs.slice(..)` or `s.split(..)`): returning a parameter would alias the caller's array",
                     );
                 }
                 self.check_ensures(f, &st, v, *line)
@@ -2372,12 +2372,13 @@ impl<'m> Gen<'m> {
         let s = match v {
             Val::Str(s) => s,
             v @ Val::Arr { .. } if name == "slice" && args.is_empty() => return Ok(v),
+            Val::Arr { elem, len } if name == "slice" => {
+                return self.array_slice(elem, len, args, st, line);
+            }
             _ => {
                 return err(
                     line,
-                    format!(
-                        "`.{name}(...)` is only supported on strings (and `xs.slice()` with no arguments on arrays)"
-                    ),
+                    format!("`.{name}(...)` is only supported on strings (and `slice` on arrays)"),
                 );
             }
         };
