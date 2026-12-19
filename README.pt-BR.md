@@ -182,8 +182,10 @@ Strings: literais, template literals, `===`/`!==`, `+`, `< <= > >=`, `.length`,
 (preenchimento literal), `trim`/`trimStart`/`trimEnd` (conjunto exato de
 espaços do ECMAScript), `toUpperCase`/`toLowerCase` só para ASCII
 (`@requires isAscii(s)`), `replace`/`replaceAll` (padrão string; sem padrões
-`$`) e `String(n)` / `` `${n}` `` para inteiros. `split` e expressões regulares
-são rejeitados. Strings são sequências de unidades de código UTF-16, como em
+`$`) e `String(n)` / `` `${n}` `` para inteiros. `split(sep)` devolve um array
+de strings com a semântica do JS (A28 em DESIGN; `.length` e `result[i]`
+funcionam; sem `limit`). Expressões regulares são rejeitadas. Em arrays,
+`xs.slice(a, b?)` segue a semântica do JS (índices negativos, limitação). Strings são sequências de unidades de código UTF-16, como em
 JavaScript (veja A16 em DESIGN).
 
 Objetos não são valores do SMT: cada um é achatado em uma constante do solver
@@ -513,7 +515,7 @@ A v0 é um esqueleto funcional, não um verificador sólido para código real ai
 - Só `number`, `boolean`, `string`, `number[]` / `readonly number[]`, `void` e
   objetos imutáveis desses tipos. Classes só as simples (veja acima), sem herança, genéricos, uniões, campos
   opcionais, arrays de strings ou de objetos, nem igualdade de objetos.
-- Strings: sem `split`, expressões regulares, `localeCompare`, conversão de
+- Strings: sem `split` com `limit` ou separador regex, expressões regulares, `localeCompare`, conversão de
   caixa não ASCII, padrões `$` em `replace`, `repeat` simbólico nem conversão de
   número não inteiro para string.
 - Laços: só `while` e `for (init; cond; update)` (`break`/`continue`

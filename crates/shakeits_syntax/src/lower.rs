@@ -1695,16 +1695,19 @@ impl<'t> Lower<'_, '_, 't> {
                             args.is_empty()
                         }
                         "split" => {
-                            return err(
-                                line,
-                                "`.split(...)` is not supported: the result array has no bounded, sound SMT encoding (DESIGN A27); use indexOf/slice to take the pieces you need",
-                            );
+                            if args.len() > 1 {
+                                return err(
+                                    line,
+                                    "`.split(sep, limit)` is not supported: drop the limit and take the pieces you need (DESIGN A28)",
+                                );
+                            }
+                            true
                         }
                         _ => {
                             return err(
                                 line,
                                 format!(
-                                    "method `.{name}(...)` is not supported (strings: charAt, at, startsWith, endsWith, includes, indexOf, lastIndexOf, slice, substring, repeat, padStart, padEnd, trim, trimStart, trimEnd, toUpperCase, toLowerCase, replace, replaceAll); calls to class methods (`C.m(...)`) are not supported either (DESIGN A29)"
+                                    "method `.{name}(...)` is not supported (strings: charAt, at, startsWith, endsWith, includes, indexOf, lastIndexOf, slice, substring, split, repeat, padStart, padEnd, trim, trimStart, trimEnd, toUpperCase, toLowerCase, replace, replaceAll); calls to class methods (`C.m(...)`) are not supported either (DESIGN A29)"
                                 ),
                             );
                         }

@@ -10,6 +10,11 @@ ShakeITS is a research preview: expect breaking changes between minor versions.
   on exit of every instance method and at the end of the constructor. Calls
   between methods, field assignment, `extends`, generics, accessors and private
   fields are rejected with an error.
+- `xs.slice(a, b?)` on arrays and `s.split(sep)` / `s.split()` on strings, with
+  integer indices, clamping, negative offsets and UTF-16 separators (`"".split(",")` evaluates
+  to `[""]` and `"".split("")` to `[]`). Both return fresh arrays usable with `.length`,
+  indexing and `forall` in contracts (DESIGN A28). `split` with a limit or a
+  regular expression is rejected.
 
 ## 0.4.0
 
