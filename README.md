@@ -434,10 +434,10 @@ functions with a contract:
 | --- | --- |
 | `no-any` | an `any` type annotation |
 | `no-cast` | an `as` cast (except `as const`) or a `<T>x` assertion |
-| `no-non-null` | a non-null `!`, except directly on an index: `xs[i]!` |
+| `no-non-null` | a definite assignment assertion on a field or variable (`items!: string[]`, `let n!: number`), or a non-null assertion except directly on an index (`xs[i]!`) |
 | `no-ts-ignore` | `@ts-ignore`, `@ts-expect-error` or `@ts-nocheck` comments |
 | `no-eval` | `eval(...)`, `Function(...)` or `new Function(...)` |
-| `no-declare` | a `declare` function, variable or ambient module (its value is trusted, not computed) |
+| `no-declare` | a `declare` class, field, function, variable or ambient module |
 
 ```console
 $ shakeits check --strict examples/strict.ts
