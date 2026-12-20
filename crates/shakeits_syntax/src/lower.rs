@@ -19,6 +19,7 @@ use crate::LineIndex;
 use crate::contracts::ContractText;
 use crate::ir::*;
 use crate::names::{Bindings, builtin_value};
+use crate::signatures::{Class, Signature, Signatures};
 use crate::sites::{Body, Callable};
 
 type R<T> = Result<T, LowerError>;
@@ -43,7 +44,7 @@ pub(crate) struct TypeEnv<'a> {
 
 /// Where a function body sits: at the top level, or in a class (DESIGN A29).
 pub(crate) enum Site<'a> {
-    Function(Option<&'a crate::signatures::Signatures>),
+    Function(Option<&'a Signatures>),
     /// A static method: no `this`.
     Static,
     /// An instance method: `this` is an object parameter with the class's fields.
@@ -65,6 +66,11 @@ pub(crate) enum ThisMode {
     Result,
 }
 
+pub(crate) struct MethodSite<'a> {
+    name: &'a str,
+    signature: Option<&'a Signature>,
+}
+
 pub(crate) fn lower_function<'a>(
     f: &Callable<'a>,
     contract: &ContractText,
@@ -72,11 +78,11 @@ pub(crate) fn lower_function<'a>(
     loops: &LoopCtx<'_>,
     types: &TypeEnv<'a>,
     site: &Site<'_>,
-    method_name: Option<&str>,
+    method: Option<MethodSite<'_>>,
 ) -> R<Function> {
     let line = lines.line(f.span.start);
-    let name = match (method_name, &f.id) {
-        (Some(n), _) => n.to_string(),
+    let name = match (&method, &f.id) {
+        (Some(m), _) => m.name.to_string(),
         (None, Some(id)) => id.name.to_string(),
         (None, None) => return err(line, "anonymous function"),
     };
@@ -94,19 +100,22 @@ pub(crate) fn lower_function<'a>(
 
     let resolved = match (site, &f.id) {
         (Site::Function(Some(signatures)), Some(id)) => {
-            let Some(sig) = signatures.get(&id.span.start) else {
+            let Some(sig) = signatures.functions.get(&id.span.start) else {
                 return err(line, format!("missing checked signature for `{name}`"));
             };
-            if sig.name != name
-                || sig.span != (id.span.start..id.span.end)
-                || sig.parameters.len() != f.params.items.len()
-            {
+            if sig.name != name || sig.span != (id.span.start..id.span.end) {
                 return err(line, format!("checked signature does not match `{name}`"));
             }
             Some(sig)
         }
-        _ => None,
+        _ => method.and_then(|m| m.signature),
     };
+    if resolved.is_some_and(|s| s.parameters.len() != f.params.items.len()) {
+        return err(
+            line,
+            format!("checked parameter count does not match `{name}`"),
+        );
+    }
     let mut params = Vec::new();
     if let Site::Instance(fields) = site {
         params.push(("this".to_string(), Ty::Object(fields.clone())));
@@ -1916,6 +1925,7 @@ fn class_fields<'a>(
     lines: &LineIndex,
     loops: &LoopCtx<'_>,
     types: &TypeEnv<'a>,
+    checked: Option<&Class>,
 ) -> R<(Vec<(String, Ty)>, bool)> {
     let mut fields: Vec<(String, Ty)> = Vec::new();
     let mut any_init = false;
@@ -1938,10 +1948,34 @@ fn class_fields<'a>(
         let jsdoc =
             crate::contracts::doc_comment_before(loops.source, loops.comments, p.span.start)
                 .and_then(|(text, _)| jsdoc_field_type(text));
-        let ty = match (&p.type_annotation, jsdoc) {
-            (Some(t), _) => lower_type(&t.type_annotation, line, types, 0)?,
-            (None, Some(t)) => jsdoc_ty(&t, line, &types.names, p.span.start)?,
-            (None, None) => {
+        let ty = match (checked, &p.type_annotation, jsdoc) {
+            (Some(class), _, _) => {
+                let Some(field) = class.fields.get(&key.span.start) else {
+                    return err(
+                        line,
+                        format!("missing checked field `{}.{name}`", class.name),
+                    );
+                };
+                if field.name != name || field.span != (key.span.start..key.span.end) {
+                    return err(
+                        line,
+                        format!("checked field does not match `{}.{name}`", class.name),
+                    );
+                }
+                let Some(ty) = &field.ty else {
+                    return err(
+                        line,
+                        format!(
+                            "unsupported compiler type for field `{}.{name}`",
+                            class.name
+                        ),
+                    );
+                };
+                ty.clone()
+            }
+            (None, Some(t), _) => lower_type(&t.type_annotation, line, types, 0)?,
+            (None, None, Some(t)) => jsdoc_ty(&t, line, &types.names, p.span.start)?,
+            (None, None, None) => {
                 return err(
                     line,
                     format!(
@@ -1963,6 +1997,12 @@ fn class_fields<'a>(
         }
         any_init |= p.value.is_some();
         fields.push((name, ty));
+    }
+    if checked.is_some_and(|class| class.fields.len() != fields.len()) {
+        return err(
+            lines.line(c.span.start),
+            "checked class field list does not match the source",
+        );
     }
     Ok((fields, any_init))
 }
@@ -2038,6 +2078,7 @@ pub(crate) fn lower_class<'a>(
     loops: &LoopCtx<'_>,
     types: &TypeEnv<'a>,
     docs: &mut crate::contracts::Docs,
+    signatures: Option<&Signatures>,
 ) -> (Vec<Function>, Vec<LowerError>) {
     let mut fns = Vec::new();
     let mut errs = Vec::new();
@@ -2106,7 +2147,25 @@ pub(crate) fn lower_class<'a>(
         });
         return (fns, errs);
     }
-    let (fields, any_init) = match class_fields(c, lines, loops, types) {
+    let checked_class = if let Some(signatures) = signatures {
+        let checked = c.id.as_ref().and_then(|id| {
+            signatures
+                .classes
+                .get(&id.span.start)
+                .filter(|class| class.name == cname && class.span == (id.span.start..id.span.end))
+        });
+        if checked.is_none() {
+            errs.push(LowerError {
+                message: format!("no matching checked class for `{cname}`. Typed classes must be named and have no heritage clauses"),
+                line: cline,
+            });
+            return (fns, errs);
+        }
+        checked
+    } else {
+        None
+    };
+    let (fields, any_init) = match class_fields(c, lines, loops, types, checked_class) {
         Ok(f) => f,
         Err(e) => {
             errs.push(e);
@@ -2193,6 +2252,23 @@ pub(crate) fn lower_class<'a>(
         } else {
             format!("{cname}.{mname}")
         };
+        let signature = if let Some(class) = checked_class {
+            let member = class.methods.get(&key.span.start).filter(|member| {
+                member.is_static == is_static
+                    && member.signature.name == mname
+                    && member.signature.span == (key.span.start..key.span.end)
+            });
+            let Some(member) = member else {
+                errs.push(LowerError {
+                    line,
+                    message: format!("missing or mismatched checked signature for `{full}`"),
+                });
+                continue;
+            };
+            Some(&member.signature)
+        } else {
+            None
+        };
         match lower_function(
             &Callable::function(&m.value),
             &eff,
@@ -2200,7 +2276,10 @@ pub(crate) fn lower_class<'a>(
             loops,
             types,
             &site,
-            Some(&full),
+            Some(MethodSite {
+                name: &full,
+                signature,
+            }),
         ) {
             Ok(f) => fns.push(f),
             Err(e) => errs.push(e),

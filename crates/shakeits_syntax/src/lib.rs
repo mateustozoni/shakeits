@@ -216,8 +216,9 @@ fn parse_source(
                 comments: &ret.program.comments,
                 source,
             };
-            let (fns, errs) =
-                lower::lower_class(class, &contract, &lines, &loops, &types, &mut docs);
+            let (fns, errs) = lower::lower_class(
+                class, &contract, &lines, &loops, &types, &mut docs, signatures,
+            );
             module.functions.extend(fns);
             module.errors.extend(errs);
             continue;

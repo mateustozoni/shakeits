@@ -21,5 +21,24 @@ pub struct Signature {
     pub result: Option<Ty>,
 }
 
-/// Indexed by the start byte of the function's identifier.
-pub type Signatures = HashMap<u32, Signature>;
+#[derive(Debug)]
+pub struct Method {
+    pub is_static: bool,
+    pub signature: Signature,
+}
+
+#[derive(Debug)]
+pub struct Class {
+    pub name: String,
+    pub span: Range<u32>,
+    pub fields: HashMap<u32, Parameter>,
+    pub methods: HashMap<u32, Method>,
+}
+
+/// Each map is indexed by the start byte of its identifier. Methods
+/// belong to exactly one class, even when the spelling is shared.
+#[derive(Debug, Default)]
+pub struct Signatures {
+    pub functions: HashMap<u32, Signature>,
+    pub classes: HashMap<u32, Class>,
+}

@@ -1,0 +1,29 @@
+// Run: shakeits check --project examples/typed/tsconfig.json examples/typed/bounds.sts
+import type { Point, Reading } from "./units";
+
+@invariant this.lo <= this.hi
+export class Bounds {
+  readonly lo: Reading;
+  readonly hi: Reading;
+
+  @requires lo <= hi
+  public constructor(lo: Reading, hi: Reading) {
+    this.lo = lo;
+    this.hi = hi;
+  }
+
+  @ensures result >= 0
+  width() {
+    return this.hi - this.lo;
+  }
+
+  @ensures result === (this.lo <= p.x && p.x <= this.hi)
+  containsX(p: Point) {
+    return p.x >= this.lo && p.x <= this.hi;
+  }
+
+  @ensures result === p.y
+  static y(p: Point) {
+    return p.y;
+  }
+}

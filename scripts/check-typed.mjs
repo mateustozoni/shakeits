@@ -46,6 +46,57 @@ test('the documented points example proves every contract and index check', () =
   assert.equal(r.summary.skipped, 0);
 });
 
+test('class contracts use imported fields, checked parameters and inferred method results', () => {
+  const r = run('.', ['check', '--strict', '--project', 'examples/typed/tsconfig.json', 'examples/typed/bounds.sts']);
+  assert.deepEqual(r.files[0].functions.map(f => f.name),
+    ['Bounds.constructor', 'Bounds.width', 'Bounds.containsX', 'Bounds.y']);
+  assert.ok(r.summary.proved >= 6);
+  assert.equal(r.summary.skipped, 0);
+  const ordinary = run('.', ['check', '--typed', 'examples/classes.sts', 'examples/classes.ts', 'examples/classes.js']);
+  assert.ok(ordinary.files.every(f => f.functions.length >= 2));
+  assert.equal(ordinary.summary.skipped, 0);
+});
+
+test('a method with an imported parameter and an inferred result can be refuted', t => {
+  const dir = project(t, {
+    'units.ts': 'export type Count = number;',
+    'count.ts': [
+      'import type {Count} from "./units";',
+      'export class Counted {',
+      '  /** @ensures result === n + 1 */',
+      '  static echo(n: Count) {return n;}',
+      '}',
+    ].join('\n'),
+  });
+  const r = run(dir, ['check', '--typed', 'count.ts'], 1);
+  assert.equal(r.summary.failed, 1);
+  const [fn] = r.files[0].functions;
+  assert.equal(fn.name, 'Counted.echo');
+  assert.equal(fn.obligations[0].verdict, 'refuted');
+  assert.ok('n' in fn.obligations[0].counterexample);
+});
+
+test('JavaScript classes resolve imported JSDoc fields and parameters', t => {
+  const dir = project(t, {
+    'units.ts': 'export type Count = number;',
+    'count.mjs': [
+      '/** @invariant this.n >= 0 */',
+      'export class Counter {',
+      '  /** @type {import("./units").Count} */',
+      '  n;',
+      '  /** @param {import("./units").Count} n',
+      '   * @requires n >= 0 */',
+      '  constructor(n) { this.n = n; }',
+      '  /** @ensures result >= 0 */',
+      '  read() {return this.n;}',
+      '}',
+    ].join('\n'),
+  });
+  const r = run(dir, ['check', '--typed', 'count.mjs']);
+  assert.deepEqual(r.files[0].functions.map(f => f.name), ['Counter.constructor', 'Counter.read']);
+  assert.ok(r.summary.proved >= 3);
+});
+
 test('an imported alias on a const arrow reaches Z3', t => {
   const dir = project(t, {
     'types.ts': 'export type Count = number;',

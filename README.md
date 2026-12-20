@@ -572,8 +572,8 @@ In `shakeits.toml`, set `typed = true` or `project = "tsconfig.json"` under
 MCP check and Lean tools accept `typed` or `project` as input. This experimental
 mode needs ShakeITS's own compiler helper. See [supported types, project
 limits and unsaved files](docs/typed-frontend.md).
-For a worked example with imported records and a tagged union, see
-[`points.sts`](examples/typed/points.sts).
+Try [imported records and tagged unions](examples/typed/points.sts) or a
+[class with inferred method results](examples/typed/bounds.sts).
 
 `shakeits build` blanks the contract lines out instead of deleting them, so line
 numbers in the `.ts` output match the `.sts` source and no source map is needed.
@@ -865,8 +865,8 @@ Check these assumptions when reviewing a proof.
 
 ## Roadmap
 
-1. Extend the [typed front end](docs/typed-frontend.md) beyond top-level
-   signatures. The compiler already resolves imports, infers return types
+1. Extend the [typed front end](docs/typed-frontend.md) beyond function and
+   class signatures. The compiler resolves imports, infers return types
    and checks contracts in the original module. The [design notes](docs/tsc-rs.md)
    describe the remaining work on lowering and editor performance.
 2. ~~Strict mode that rejects `any`, casts and other holes in TypeScript's types.~~

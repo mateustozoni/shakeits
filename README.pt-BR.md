@@ -408,7 +408,8 @@ essas configurações. No MCP, passe `typed` ou `project` como argumento às
 ferramentas de verificação e de Lean. Esse modo experimental exige o auxiliar
 do ShakeITS. Veja [tipos aceitos, limites e arquivos não salvos](docs/typed-frontend.md).
 O exemplo [`points.sts`](examples/typed/points.sts) usa registros importados
-e uma união discriminada.
+e uma união discriminada. Em [`bounds.sts`](examples/typed/bounds.sts), o
+compilador infere os tipos de retorno dos métodos de uma classe.
 
 `shakeits build` apaga as linhas de contrato substituindo-as por espaços em
 branco, em vez de removê-las, então os números de linha da saída `.ts` batem
@@ -615,7 +616,7 @@ Ao revisar uma prova, leve em conta as hipóteses a seguir.
 ## Roteiro
 
 1. Ampliar o [uso dos tipos do projeto](docs/typed-frontend.md) para além
-   das assinaturas de funções de nível superior. O compilador já resolve
+   das assinaturas de funções e classes. O compilador já resolve
    imports, infere tipos de retorno e checa contratos no módulo original.
    Veja os [próximos passos de integração e desempenho no editor](docs/tsc-rs.md).
 2. ~~Modo estrito que rejeita `any`, casts e outros buracos nos tipos do TypeScript.~~
