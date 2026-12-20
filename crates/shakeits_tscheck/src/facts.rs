@@ -2,6 +2,7 @@
 //! Only owned JSON values leave a checker thread.
 
 mod files;
+mod references;
 mod shapes;
 
 use std::cell::{Cell, RefCell};
@@ -14,9 +15,9 @@ use serde_json::{Value, json};
 use ts_goport::execute::execute_tsc::{TscCompilationHooks, command_line};
 use ts_goport::execute::tsc::{DiagnosticReporter, ExitStatus, System};
 use ts_goport::frontend::prelude::{
-    Checker, CompilerOptions, Diagnostic, GoOffsets, Node, ParsedCommandLine, SyntaxKind, TypeId,
-    get_ecma_line_and_utf16_character_of_position, get_normalized_absolute_path,
-    get_token_pos_of_node, go_byte_offset, go_string_bytes, go_string_from_utf8,
+    Checker, CompilerOptions, Diagnostic, GoOffsets, GoUnit, Node, ParsedCommandLine, SyntaxKind,
+    TypeId, get_ecma_line_and_utf16_character_of_position, get_normalized_absolute_path,
+    get_token_pos_of_node, go_byte_offset, go_string_bytes, go_string_from_utf8, go_unit_at,
     has_ambient_modifier, has_static_modifier, is_auto_accessor_property_declaration,
     is_check_js_enabled_for_file, is_external_module, is_json_source_file,
     is_statement_but_not_declaration, is_var_const, is_var_let, normalize_path, skip_parentheses,
@@ -264,6 +265,22 @@ fn utf8(value: &str) -> String {
     String::from_utf8_lossy(&go_string_bytes(value)).into_owned()
 }
 
+// Both literal types and initializers may contain unpaired JS surrogates.
+fn string_literal(value: &str) -> Option<Value> {
+    let mut units = Vec::new();
+    let mut pos = 0;
+    while pos < value.len() {
+        let (unit, size) = go_unit_at(value, pos);
+        pos += size;
+        match unit {
+            GoUnit::Char(ch) => units.extend_from_slice(ch.encode_utf16(&mut [0; 2])),
+            GoUnit::Surrogate(cp) => units.push(u16::try_from(cp).ok()?),
+            GoUnit::InvalidByte(_) => return None,
+        }
+    }
+    Some(json!({"string": units}))
+}
+
 pub fn run(sys: Rc<dyn System>, request: Request) -> Result<(i32, Vec<u8>), String> {
     let query = Query {
         targets: request.targets,
@@ -364,7 +381,8 @@ fn file_facts(checker: &mut Checker, file: Node) -> Value {
     }
     json!({
         "path": utf8(&path), "byteLength": bytes.len(), "fnv1a64": format!("{hash:016x}"),
-        "functions": functions, "classes": classes, "locals": locals
+        "functions": functions, "classes": classes, "locals": locals,
+        "references": references::collect(checker, file, &offsets)
     })
 }
 

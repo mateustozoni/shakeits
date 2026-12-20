@@ -881,7 +881,8 @@ Check these assumptions when reviewing a proof.
 ## Roadmap
 
 1. Continue the [typed front end](docs/typed-frontend.md). The compiler
-   resolves imports, function signatures, class members and local declarations.
+   resolves imports, function signatures, class members, local declarations
+   and [references to module constants](examples/typed/fees.sts).
    The [design notes](docs/tsc-rs.md) describe the remaining work on lowering,
    cross-module contracts and editor performance.
 2. ~~Strict mode that rejects `any`, casts and other holes in TypeScript's types.~~

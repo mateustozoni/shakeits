@@ -1,10 +1,14 @@
 //! Types supplied by a compiler outside the oxc dependency graph. Match by
 //! byte spans AND spelling, including each parameter, before using any type.
-//! The signature never supplies statements or contracts.
+//! The compiler never supplies statements or contracts.
 
 use crate::ir::Ty;
 use std::collections::HashMap;
 use std::ops::Range;
+
+mod references;
+pub use references::References;
+pub(crate) use references::{Literals, Reference};
 
 #[derive(Debug)]
 pub struct Parameter {
@@ -48,4 +52,6 @@ pub struct Signatures {
     pub functions: HashMap<u32, Signature>,
     pub classes: HashMap<u32, Class>,
     pub locals: HashMap<u32, Local>,
+    /// Older v1 checkers cannot resolve references or supply constants.
+    pub references: Option<References>,
 }

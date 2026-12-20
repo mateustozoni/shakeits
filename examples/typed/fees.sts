@@ -1,0 +1,14 @@
+// Run with shakeits check --typed examples/typed/fees.sts
+const fee = 3;
+
+@ensures result === (premium ? 10 : 0)
+export function charge(premium: boolean): number {
+  let subtotal = 0;
+  if (premium) {
+    const fee = 7;
+    subtotal += fee;
+  } else {
+    return 0;
+  }
+  return subtotal + fee;
+}

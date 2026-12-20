@@ -642,8 +642,9 @@ Ao revisar uma prova, leve em conta as hipóteses a seguir.
 ## Roteiro
 
 1. Avançar na [integração com o compilador](docs/typed-frontend.md). Ele
-   resolve imports, assinaturas de funções, membros de classes e variáveis
-   locais. Os [próximos passos](docs/tsc-rs.md) incluem verificar chamadas
+   resolve imports, assinaturas de funções, membros de classes, variáveis
+   locais e [referências a constantes do módulo](examples/typed/fees.sts).
+   Os [próximos passos](docs/tsc-rs.md) incluem verificar chamadas
    entre arquivos e melhorar o desempenho no editor.
 2. ~~Modo estrito que rejeita `any`, casts e outros buracos nos tipos do TypeScript.~~
    Feito: veja [Modo estrito](#modo-estrito).

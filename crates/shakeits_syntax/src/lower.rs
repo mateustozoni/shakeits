@@ -7,7 +7,7 @@ use oxc_ast::ast::{
     TSTypeOperatorOperator,
 };
 use oxc_parser::Parser;
-use oxc_span::{GetSpan, SourceType};
+use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator, UpdateOperator};
 
 use std::cell::RefCell;
@@ -19,7 +19,7 @@ use crate::LineIndex;
 use crate::contracts::ContractText;
 use crate::ir::*;
 use crate::names::{Bindings, builtin_value};
-use crate::signatures::{Class, Local, Signature, Signatures};
+use crate::signatures::{Class, Literals, Local, References, Signature, Signatures};
 use crate::sites::{Body, Callable};
 
 type R<T> = Result<T, LowerError>;
@@ -41,6 +41,7 @@ pub(crate) struct TypeEnv<'a> {
     pub defs: HashMap<String, TypeDef<'a>>,
     pub names: Bindings,
     pub locals: Option<&'a HashMap<u32, Local>>,
+    pub references: Option<(&'a References, Literals)>,
 }
 
 /// Where a function body sits: at the top level, or in a class (DESIGN A29).
@@ -252,7 +253,7 @@ pub(crate) fn lower_function<'a>(
         in_ensures: false,
         loops: Some(loops),
         types,
-        contract_at: None,
+        origin: Origin::Body(f.span),
         this: if matches!(site, Site::Instance(_)) {
             ThisMode::Param
         } else {
@@ -763,7 +764,7 @@ fn lower_contract_expr(
         in_ensures,
         loops: None,
         types,
-        contract_at: Some(at),
+        origin: Origin::Contract(at),
         this,
     }
     .expr(&expr)
@@ -824,14 +825,20 @@ fn set_line(e: &mut Expr, line: Line) {
     }
 }
 
+/// A parsed contract has its own offsets. Never look up those offsets
+/// in the original compiler program, even when the spelling agrees.
+enum Origin {
+    Body(Span),
+    Contract(u32),
+}
+
 struct Lower<'l, 'c, 't> {
     lines: &'l LineIndex,
     in_ensures: bool,
     loops: Option<&'l LoopCtx<'c>>,
     /// The file's type declarations, to read `const xs: T[] = []`.
     types: &'l TypeEnv<'t>,
-    /// An independently parsed clause uses the scope of its attachment site.
-    contract_at: Option<u32>,
+    origin: Origin,
     /// What `this` means here (DESIGN A29).
     this: ThisMode,
 }
@@ -846,9 +853,27 @@ pub(crate) struct LoopCtx<'l> {
 
 impl<'t> Lower<'_, '_, 't> {
     fn builtin(&self, name: &str, at: u32, line: Line) -> R<()> {
-        self.types
-            .names
-            .check_value(name, self.contract_at.unwrap_or(at), line)
+        let site = match self.origin {
+            Origin::Body(_) => at,
+            Origin::Contract(site) => site,
+        };
+        self.types.names.check_value(name, site, line)
+    }
+
+    fn reference(&self, id: &ast::IdentifierReference<'_>, line: Line) -> R<ExprKind> {
+        if let Origin::Body(span) = self.origin
+            && let Some((refs, literals)) = &self.types.references
+        {
+            return refs.resolve(id, span, &self.types.names, literals, line);
+        }
+        Ok(ExprKind::Var(id.name.to_string()))
+    }
+
+    fn target(&self, id: &ast::IdentifierReference<'_>, line: Line) -> R<String> {
+        match self.reference(id, line)? {
+            ExprKind::Var(name) => Ok(name),
+            _ => err(line, format!("cannot modify module constant `{}`", id.name)),
+        }
     }
 
     fn line(&self, node: &impl GetSpan) -> Line {
@@ -1111,7 +1136,7 @@ impl<'t> Lower<'_, '_, 't> {
                 && matches!(init, Expression::CallExpression(c) if c.arguments.is_empty())
             {
                 out.push(Stmt::Pop {
-                    name: arr,
+                    name: self.target(arr, line)?,
                     bind: Some(name),
                     line,
                 });
@@ -1236,7 +1261,10 @@ impl<'t> Lower<'_, '_, 't> {
     }
 
     /// `xs.push(..)` / `xs.pop()`: the array's name and the method.
-    fn array_method(&self, e: &Expression<'t>) -> Option<(String, &'static str)> {
+    fn array_method<'a>(
+        &self,
+        e: &'a Expression<'t>,
+    ) -> Option<(&'a ast::IdentifierReference<'t>, &'static str)> {
         let Expression::CallExpression(c) = e else {
             return None;
         };
@@ -1251,7 +1279,7 @@ impl<'t> Lower<'_, '_, 't> {
             "pop" => "pop",
             _ => return None,
         };
-        Some((id.name.to_string(), method))
+        Some((id, method))
     }
 
     /// `x = e`, `x += e`, `x++`, `xs[i] = e`, `xs.push(e)`, `xs.pop()`,
@@ -1266,7 +1294,7 @@ impl<'t> Lower<'_, '_, 't> {
                 if let AssignmentTarget::ComputedMemberExpression(m) = &a.left
                     && let Expression::Identifier(id) = &m.object
                 {
-                    let name = id.name.to_string();
+                    let name = self.target(id, line)?;
                     let index = self.expr(&m.expression)?;
                     let rhs = self.expr(&a.right)?;
                     let value = match a.operator {
@@ -1306,7 +1334,7 @@ impl<'t> Lower<'_, '_, 't> {
                         "only assignment to local variables and `xs[i] = v` on local arrays is supported: object fields are immutable (build a new object instead of assigning a field)",
                     );
                 };
-                let name = id.name.to_string();
+                let name = self.target(id, line)?;
                 let rhs = self.expr(&a.right)?;
                 let op = match a.operator {
                     AssignmentOperator::Assign => None,
@@ -1333,7 +1361,7 @@ impl<'t> Lower<'_, '_, 't> {
                         "`++`/`--` only on local variables (object fields cannot be mutated)",
                     );
                 };
-                let name = id.name.to_string();
+                let name = self.target(id, line)?;
                 let op = match u.operator {
                     UpdateOperator::Increment => BinOp::Add,
                     UpdateOperator::Decrement => BinOp::Sub,
@@ -1351,7 +1379,8 @@ impl<'t> Lower<'_, '_, 't> {
                     line,
                 });
             }
-            Expression::CallExpression(c) if let Some((name, method)) = self.array_method(e) => {
+            Expression::CallExpression(c) if let Some((id, method)) = self.array_method(e) => {
+                let name = self.target(id, line)?;
                 match (method, c.arguments.as_slice()) {
                     ("push", [arg]) => {
                         let Some(arg) = arg.as_expression() else {
@@ -1637,7 +1666,7 @@ impl<'t> Lower<'_, '_, 't> {
                 } else if id.name == "Infinity" {
                     ExprKind::Num(f64::INFINITY)
                 } else {
-                    ExprKind::Var(id.name.to_string())
+                    self.reference(id, line)?
                 }
             }
             Expression::ThisExpression(_) => match self.this {

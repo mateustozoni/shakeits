@@ -3,9 +3,8 @@
 
 use serde_json::{Value, json};
 use ts_goport::frontend::prelude::{
-    Checker, GoUnit, LanguageVariant, Node, ObjectFlags, SymbolFlags, SyntaxKind, TypeFlags,
-    TypeId, get_source_file_of_node, go_string_bytes, go_unit_at, is_identifier_text,
-    source_file_info,
+    Checker, LanguageVariant, Node, ObjectFlags, SymbolFlags, SyntaxKind, TypeFlags, TypeId,
+    get_source_file_of_node, go_string_bytes, is_identifier_text, source_file_info,
 };
 use ts_goport::program;
 
@@ -66,18 +65,7 @@ impl Walk {
         if flags == TypeFlags::STRING_LITERAL && !in_array {
             let value = c.get_string_literal_value_ref(ty);
             self.text_left = self.text_left.checked_sub(value.len())?;
-            let mut units = Vec::new();
-            let mut pos = 0;
-            while pos < value.len() {
-                let (unit, size) = go_unit_at(value, pos);
-                pos += size;
-                match unit {
-                    GoUnit::Char(ch) => units.extend_from_slice(ch.encode_utf16(&mut [0; 2])),
-                    GoUnit::Surrogate(cp) => units.push(u16::try_from(cp).ok()?),
-                    GoUnit::InvalidByte(_) => return None,
-                }
-            }
-            return Some(json!({"string": units}));
+            return super::string_literal(value);
         }
         if flags == TypeFlags::NUMBER_LITERAL && !in_array {
             let n = c.get_number_literal_value(ty).0;
