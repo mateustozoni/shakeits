@@ -5,6 +5,8 @@ mod files;
 mod shapes;
 
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -16,17 +18,18 @@ use ts_goport::frontend::prelude::{
     get_ecma_line_and_utf16_character_of_position, get_normalized_absolute_path,
     get_token_pos_of_node, go_byte_offset, go_string_bytes, go_string_from_utf8,
     has_ambient_modifier, has_static_modifier, is_auto_accessor_property_declaration,
-    is_check_js_enabled_for_file, is_json_source_file, is_statement_but_not_declaration,
-    is_var_const, is_var_let, normalize_path, skip_parentheses, source_file_file_name,
-    source_file_info, source_file_is_js, source_file_text, to_path,
+    is_check_js_enabled_for_file, is_external_module, is_json_source_file,
+    is_statement_but_not_declaration, is_var_const, is_var_let, normalize_path, skip_parentheses,
+    source_file_file_name, source_file_info, source_file_is_js, source_file_text, to_path,
 };
 use ts_goport::frontend::scanner::scanner_ls::get_scanner_for_source_file;
+use ts_goport::frontend::tspath::Path as TsPath;
 use ts_goport::gostd::context;
 use ts_goport::program;
 
 pub struct Request {
     args: Vec<String>,
-    target: Option<String>,
+    targets: Vec<String>,
 }
 
 fn absolute(name: &str) -> Result<String, String> {
@@ -39,40 +42,76 @@ fn absolute(name: &str) -> Result<String, String> {
     )))
 }
 
+fn source_path(name: &str) -> Result<String, String> {
+    if name.contains('\0')
+        || name.ends_with(['/', '\\'])
+        || !matches!(
+            Path::new(name).extension().and_then(|s| s.to_str()),
+            Some("ts" | "mts" | "cts" | "js" | "mjs" | "cjs")
+        )
+    {
+        return Err("expected a TypeScript or JavaScript source file".into());
+    }
+    absolute(name)
+}
+
+fn stdin() -> Result<String, String> {
+    io::read_to_string(io::stdin().lock()).map_err(|e| format!("expected UTF-8 on stdin: {e}"))
+}
+
+fn buffers() -> Result<Vec<(String, String)>, String> {
+    let input = stdin()?;
+    let entries: Vec<HashMap<String, String>> =
+        serde_json::from_str(input.strip_prefix('\u{feff}').unwrap_or(&input))
+            .map_err(|e| format!("expected an array of source buffers: {e}"))?;
+    if entries.is_empty() {
+        return Err("--buffers requires at least one source buffer".into());
+    }
+    entries
+        .into_iter()
+        .map(|mut entry| {
+            let (2, Some(path), Some(source)) =
+                (entry.len(), entry.remove("path"), entry.remove("source"))
+            else {
+                return Err("each buffer must contain only path and source strings".into());
+            };
+            Ok((source_path(&path)?, source))
+        })
+        .collect()
+}
+
 /// Only accept paths. In particular, neither response files nor arbitrary
 /// compiler flags (watch, build, emit, tracing, ...) may enter this mode.
 pub fn prepare(args: &[String]) -> Result<Request, String> {
     let mut flags = vec!["--noEmit", "--pretty", "false"];
-    let (project, file, stdin) = match args {
-        [file] => (None, Some(file), false),
-        [flag, file] if flag == "--stdin" => (None, Some(file), true),
-        [flag, project] if flag == "--project" => (Some(project), None, false),
-        [flag, project, input, file] if flag == "--project" && input == "--stdin" => {
-            (Some(project), Some(file), true)
-        }
-        _ => return Err("expected --shakeits-facts [--stdin] FILE.ts or --shakeits-facts --project tsconfig.json [--stdin FILE.ts]".into()),
+    let (project, input) = match args {
+        [flag, config, rest @ ..] if flag == "--project" => (Some(absolute(config)?), rest),
+        _ => (None, args),
     };
-    if let Some(name) = file {
-        match Path::new(name).extension().and_then(|s| s.to_str()) {
-            Some("js" | "mjs" | "cjs") if project.is_none() => {
-                flags.extend(["--allowJs", "--checkJs"]);
-            }
-            Some("ts" | "mts" | "cts" | "js" | "mjs" | "cjs") => (),
-            _ => return Err("expected a TypeScript or JavaScript source file".into()),
+    let mut targets = Vec::new();
+    let overlays = match input {
+        [] if project.is_some() => Vec::new(),
+        [file] if project.is_none() => {
+            targets.push(source_path(file)?);
+            Vec::new()
         }
-    }
-    let target = file.map(|file| absolute(file)).transpose()?;
-    let path = if let Some(project) = project {
+        [flag, file] if flag == "--stdin" => vec![(source_path(file)?, stdin()?)],
+        [flag] if flag == "--buffers" && project.is_some() => buffers()?,
+        _ => return Err("expected --shakeits-facts [--stdin] FILE.ts or --shakeits-facts --project tsconfig.json [--stdin FILE.ts | --buffers]".into()),
+    };
+    targets.extend(overlays.iter().map(|(name, _)| name.clone()));
+
+    let path = if let Some(config) = project {
         flags.push("--project");
-        let path = absolute(project)?;
-        if target
-            .as_ref()
-            .is_some_and(|name| files::same_path(name, &path))
-        {
+        if targets.iter().any(|name| files::same_path(name, &config)) {
             return Err("the source file and project config must be distinct paths".into());
         }
-        path
+        config
     } else {
+        let name = &targets[0];
+        if matches!(name.rsplit('.').next(), Some("js" | "mjs" | "cjs")) {
+            flags.extend(["--allowJs", "--checkJs"]);
+        }
         flags.extend([
             "--ignoreConfig",
             "--strict",
@@ -84,19 +123,20 @@ pub fn prepare(args: &[String]) -> Result<Request, String> {
             "--types",
             "",
         ]);
-        target.clone().expect("explicit file")
+        name.clone()
     };
     let mut args: Vec<_> = flags.into_iter().map(String::from).collect();
-    files::install(target.as_deref().filter(|_| stdin)).map_err(|e| e.to_string())?;
+    files::install(overlays)?;
     args.push(path);
-    Ok(Request { args, target })
+    Ok(Request { args, targets })
 }
 
 #[derive(Default)]
 struct Query {
     diagnostics: Rc<RefCell<Vec<Value>>>,
     created: Cell<bool>,
-    target: Option<String>,
+    targets: Vec<String>,
+    roots: RefCell<Option<HashSet<TsPath>>>,
 }
 
 impl TscCompilationHooks for Query {
@@ -147,30 +187,34 @@ impl TscCompilationHooks for Query {
             .any(|setting| !opt.get_strict_option_value(setting))
         {
             "facts mode requires strict checking without individual strict options disabled"
-        } else if !config_file_name.is_empty()
-            && let Some(target) = &self.target
-            && !config.file_names_by_path().contains_key(&to_path(
-                target,
-                config.get_current_directory(),
-                config.use_case_sensitive_file_names(),
-            ))
-        {
-            // Checking loaded files alone is insufficient. Excluded paths
-            // may still be reachable through an import from another root.
-            let mut diagnostics = self.diagnostics.borrow_mut();
-            // A malformed config may itself explain the empty root list.
-            diagnostics.extend(
-                config
-                    .get_config_file_parsing_diagnostics()
-                    .iter()
-                    .map(diagnostic),
-            );
-            diagnostics.push(restriction(
-                Some(target),
-                "the stdin file is outside the project's configured root files",
-            ));
-            return Err(ExitStatus::DiagnosticsPresentOutputsSkipped);
         } else {
+            if !config_file_name.is_empty() {
+                let roots = config.file_names_by_path();
+                // Imports can pull excluded files into the program. Every
+                // requested buffer must independently match the real roots.
+                if let Some(target) = self.targets.iter().find(|target| {
+                    !roots.contains_key(&to_path(
+                        target,
+                        config.get_current_directory(),
+                        config.use_case_sensitive_file_names(),
+                    ))
+                }) {
+                    let mut diagnostics = self.diagnostics.borrow_mut();
+                    // A malformed config may itself explain the empty root list.
+                    diagnostics.extend(
+                        config
+                            .get_config_file_parsing_diagnostics()
+                            .iter()
+                            .map(diagnostic),
+                    );
+                    diagnostics.push(restriction(
+                        Some(target),
+                        "the stdin file is outside the project's configured root files",
+                    ));
+                    return Err(ExitStatus::DiagnosticsPresentOutputsSkipped);
+                }
+                self.roots.replace(Some(roots.keys().cloned().collect()));
+            }
             return Ok(());
         };
         self.diagnostics
@@ -222,7 +266,7 @@ fn utf8(value: &str) -> String {
 
 pub fn run(sys: Rc<dyn System>, request: Request) -> Result<(i32, Vec<u8>), String> {
     let query = Query {
-        target: request.target,
+        targets: request.targets,
         ..Query::default()
     };
     let result = command_line(&context::background(), sys, &request.args, &query);
@@ -234,8 +278,8 @@ pub fn run(sys: Rc<dyn System>, request: Request) -> Result<(i32, Vec<u8>), Stri
         }
         // Resolve signatures only after ordinary tsc diagnostics have run.
         // Error recovery types (including unresolved imports) are never facts.
-        let expected = query.target.as_deref().map(program::get_source_file);
-        let mut seen = expected.is_none();
+        let roots = query.roots.take();
+        let mut seen = HashSet::new();
         for file in program::source_files() {
             if source_file_info(file).is_declaration_file
                 || program::is_source_file_from_external_library(file)
@@ -254,14 +298,28 @@ pub fn run(sys: Rc<dyn System>, request: Request) -> Result<(i32, Vec<u8>), Stri
                 ));
                 break;
             }
-            seen |= expected == Some(file);
-            files.push(program::with_type_checker_for_file(file, move |checker| {
-                file_facts(checker, file)
-            }));
+            seen.insert(file);
+            let mut facts =
+                program::with_type_checker_for_file(file, move |checker| file_facts(checker, file));
+            if let Some(roots) = &roots {
+                let path = to_path(
+                    source_file_file_name(file),
+                    program::get_current_directory(),
+                    program::use_case_sensitive_file_names(),
+                );
+                facts["root"] = json!(roots.contains(&path));
+                facts["isModule"] = json!(is_external_module(file));
+            }
+            files.push(facts);
         }
-        if !seen && diagnostics.is_empty() {
+        if diagnostics.is_empty()
+            && let Some(target) = query
+                .targets
+                .iter()
+                .find(|target| !seen.contains(&program::get_source_file(target)))
+        {
             diagnostics.push(restriction(
-                query.target.as_deref(),
+                Some(target),
                 "the requested file is not a checked source implementation",
             ));
         }

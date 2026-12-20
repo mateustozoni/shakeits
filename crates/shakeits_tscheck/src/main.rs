@@ -62,7 +62,7 @@ fn main() -> ExitCode {
     if args.is_empty() {
         eprintln!("usage: shakeits-tsc FILE.ts [tsc options]");
         eprintln!(
-            "       shakeits-tsc --shakeits-facts [--stdin] FILE.ts | --project tsconfig.json [--stdin FILE.ts]"
+            "       shakeits-tsc --shakeits-facts [--stdin] FILE.ts | --project tsconfig.json [--stdin FILE.ts | --buffers]"
         );
         return ExitCode::from(2);
     }

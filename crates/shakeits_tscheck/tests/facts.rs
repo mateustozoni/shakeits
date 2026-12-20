@@ -22,6 +22,10 @@ impl Project {
     }
 
     fn invoke(&self, args: &[&str], input: &str, code: i32) -> Output {
+        self.invoke_bytes(args, input.as_bytes(), code)
+    }
+
+    fn invoke_bytes(&self, args: &[&str], input: &[u8], code: i32) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_shakeits-tsc"))
             .current_dir(&self.0)
             .args(args)
@@ -30,12 +34,7 @@ impl Project {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
         let out = child.wait_with_output().unwrap();
         assert_eq!(out.status.code(), Some(code), "{out:?}");
         out
@@ -76,6 +75,11 @@ fn virtual_source_resolves_imports_and_preserves_utf8_offsets() {
     assert!(!path.exists());
     let files = answer["files"].as_array().unwrap();
     assert_eq!(files.len(), 2);
+    assert!(
+        files
+            .iter()
+            .all(|f| f.get("root").is_none() && f.get("isModule").is_none())
+    );
     let file = files
         .iter()
         .find(|f| Path::new(f["path"].as_str().unwrap()) == path)
@@ -167,6 +171,9 @@ fn project_uses_its_own_paths_and_only_top_level_implementations() {
         }",
     );
     let answer = p.query(&["--project", "tsconfig.json"], "", 0);
+    assert_eq!(file(&answer, "/index.ts")["root"], true);
+    assert_eq!(file(&answer, "/data.ts")["root"], false);
+    assert_eq!(file(&answer, "/data.ts")["isModule"], true);
     let functions: Vec<_> = answer["files"]
         .as_array()
         .unwrap()
@@ -792,6 +799,8 @@ fn project_overlay_uses_include_paths_and_unused_checks_without_emitting() {
         .iter()
         .find(|f| f["path"].as_str().unwrap().ends_with("/virtual.sts.ts"))
         .unwrap();
+    assert_eq!(file["root"], true);
+    assert_eq!(file["isModule"], true);
     assert_eq!(file["byteLength"], input.len());
     let f = &file["functions"][0];
     assert_eq!(f["parameters"][0]["ty"], "number");
@@ -816,6 +825,197 @@ fn project_overlay_uses_include_paths_and_unused_checks_without_emitting() {
         fs::read_to_string(p.0.join("tsconfig.json")).unwrap(),
         config
     );
+}
+
+const BUFFERS: &[&str] = &["--project", "tsconfig.json", "--buffers"];
+
+fn file<'a>(answer: &'a Value, suffix: &str) -> &'a Value {
+    answer["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"].as_str().unwrap().ends_with(suffix))
+        .unwrap_or_else(|| panic!("missing {suffix}: {answer}"))
+}
+
+#[test]
+fn project_buffers_share_one_program_and_discover_virtual_directories() {
+    let p = Project::new("buffers");
+    let config = r#"{
+      "compilerOptions":{"strict":true,"outDir":"out"},
+      "include":["src/**/*.sts.ts"]
+    }"#;
+    p.write("tsconfig.json", config);
+    fs::create_dir_all(p.0.join("src/left")).unwrap();
+    let stale = "export const value: number = false;";
+    p.write("src/left/item.sts.ts", stale);
+    p.write("src/shared.ts", "export type Count = number;");
+    let left = "\u{feff}/* 🌍 */\r\nimport type {Count} from '../right/deep/item.sts';\r\nexport function taille(n: Count) {return n;}";
+    let right = "import type {Count as Id} from '../../shared';\nexport type Count = Id;\nexport function read(n: Count) {return n;}";
+    let input = json!([
+        {"path":"src/left/item.sts.ts", "source":left},
+        {"path":"src/right/deep/item.sts.ts", "source":right},
+    ]);
+    let result = p.query(BUFFERS, &input.to_string(), 0);
+    assert_eq!(result["files"].as_array().unwrap().len(), 3, "{result}");
+    let a = file(&result, "/left/item.sts.ts");
+    let b = file(&result, "/right/deep/item.sts.ts");
+    assert_eq!(a["root"], true);
+    assert_eq!(b["root"], true);
+    assert_eq!(a["isModule"], true);
+    assert_eq!(b["isModule"], true);
+    assert_eq!(file(&result, "/shared.ts")["root"], false);
+    assert_eq!(a["byteLength"], left.len());
+    assert_eq!(a["functions"][0]["start"], left.find("taille").unwrap());
+    assert_eq!(a["functions"][0]["parameters"][0]["ty"], "number");
+    assert_eq!(b["byteLength"], right.len());
+    assert_eq!(b["functions"][0]["returnType"], "number");
+    assert_eq!(
+        fs::read_to_string(p.0.join("src/left/item.sts.ts")).unwrap(),
+        stale
+    );
+    assert!(!p.0.join("src/right").exists());
+    assert!(!p.0.join("out").exists());
+    assert_eq!(
+        fs::read_to_string(p.0.join("tsconfig.json")).unwrap(),
+        config
+    );
+}
+
+#[test]
+fn project_module_status_uses_the_compiler_and_its_detection_setting() {
+    let p = Project::new("buffers-modules");
+    let source = json!([
+        {"path":"script.ts","source":"function local() {return 1;}"},
+        {"path":"module.ts","source":"export function exposed() {return 2;}"},
+    ]);
+    for (mode, is_module) in [("legacy", false), ("force", true)] {
+        let config = json!({
+            "compilerOptions": {"strict":true, "moduleDetection":mode},
+            "files":["script.ts","module.ts"],
+        });
+        p.write("tsconfig.json", &config.to_string());
+        let answer = p.query(BUFFERS, &source.to_string(), 0);
+        assert_eq!(file(&answer, "/module.ts")["isModule"], true);
+        assert_eq!(file(&answer, "/script.ts")["isModule"], is_module);
+    }
+}
+
+#[test]
+fn project_buffers_report_errors_from_the_second_source_without_partial_facts() {
+    let p = Project::new("buffers-diagnostics");
+    p.write("tsconfig.json", r#"{"files":["a.ts","b.ts"]}"#);
+    let b = "\u{feff}import {value} from './a';\r\n/* 🧪 */ export const wrong: string = value;";
+    let input = json!([
+        {"path":"a.ts","source":"export const value = 42;"},
+        {"path":"b.ts","source":b},
+    ]);
+    let answer = p.query(BUFFERS, &input.to_string(), 1);
+    let d = &answer["diagnostics"][0];
+    assert_eq!(d["code"], 2322, "{answer}");
+    assert!(d["path"].as_str().unwrap().ends_with("/b.ts"));
+    let start = b.find("wrong").unwrap();
+    assert_eq!(d["start"], start);
+    assert_eq!(d["line"], 2);
+    assert_eq!(
+        d["column"],
+        b[..start]
+            .rsplit_once('\n')
+            .unwrap()
+            .1
+            .encode_utf16()
+            .count()
+            + 1
+    );
+    assert!(!p.0.join("a.ts").exists() && !p.0.join("b.ts").exists());
+}
+
+#[test]
+fn project_buffers_must_all_be_selected_checked_implementations() {
+    let p = Project::new("buffers-checks");
+    let query = |name, source| {
+        let input = json!([
+            {"path":"a.ts","source":"import './b'; export const ok = true;"},
+            {"path":name,"source":source},
+        ]);
+        let answer = p.query(BUFFERS, &input.to_string(), 1);
+        let d = &answer["diagnostics"][0];
+        assert_eq!(d["code"], 0, "{answer}");
+        assert!(d["path"].as_str().unwrap().ends_with(name), "{answer}");
+        d["message"].as_str().unwrap().to_string()
+    };
+    p.write("tsconfig.json", r#"{"files":["a.ts"]}"#);
+    assert!(query("b.ts", "export const value = 1;").contains("root files"));
+    p.write("tsconfig.json", r#"{"files":["a.ts","b.ts"]}"#);
+    assert!(query("b.ts", "// @ts-nocheck\nexport const value = 1;").contains("checked sources"));
+    p.write("tsconfig.json", r#"{"files":["a.ts","b.d.ts"]}"#);
+    assert!(
+        query("b.d.ts", "export declare const value: number;")
+            .contains("checked source implementation")
+    );
+    p.write(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"allowJs":true,"checkJs":false},"files":["a.ts","b.js"]}"#,
+    );
+    assert!(query("b.js", "export const value = 1;").contains("checked sources"));
+}
+
+#[test]
+fn malformed_project_buffers_do_not_start_a_compilation() {
+    let p = Project::new("buffers-invalid");
+    p.write("tsconfig.json", r#"{"include":["*.ts"]}"#);
+    let args = [&["--shakeits-facts"][..], BUFFERS].concat();
+    for input in [
+        "",
+        "[",
+        "{}",
+        "[]",
+        "[null]",
+        r#"[{"path":"a.ts"}]"#,
+        r#"[{"path":"a.ts","source":1}]"#,
+        r#"[{"path":"a.ts","source":"","extra":""}]"#,
+        r#"[{"path":"","source":""}]"#,
+        r#"[{"path":"a.ts","source":""},{"path":"b.sts","source":""}]"#,
+        r#"[{"path":"a.ts","source":""},{"path":"folder/../a.ts","source":""}]"#,
+        r#"[{"path":"src/a.ts","source":""},{"path":"src\\a.ts","source":""}]"#,
+        r#"[{"path":"a.ts","source":""},{"path":"a.ts/b.ts","source":""}]"#,
+        r#"[{"path":"a.ts/b.ts","source":""},{"path":"a.ts","source":""}]"#,
+    ] {
+        let out = p.invoke(&args, input, 2);
+        assert!(out.stdout.is_empty() && !out.stderr.is_empty(), "{out:?}");
+    }
+    let duplicate = json!([
+        {"path":"a.ts","source":"export const value = 1;"},
+        {"path":p.0.join("a.ts"),"source":"export const value = 2;"},
+    ]);
+    let out = p.invoke(&args, &duplicate.to_string(), 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("duplicate source buffer path"));
+    if cfg!(any(windows, target_os = "macos")) {
+        let case_only = r#"[{"path":"a.ts","source":""},{"path":"A.ts","source":""}]"#;
+        assert!(p.invoke(&args, case_only, 2).stdout.is_empty());
+    }
+    let bad_utf8 = p.invoke_bytes(&args, b"[{\"path\":\"a.ts\",\"source\":\"\xff\"}]", 2);
+    assert!(bad_utf8.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad_utf8.stderr).contains("UTF-8"));
+    for flags in [
+        &["--shakeits-facts", "--buffers"][..],
+        &[
+            "--shakeits-facts",
+            "--project",
+            "tsconfig.json",
+            "--buffers",
+            "a.ts",
+        ],
+        &[
+            "--shakeits-facts",
+            "--project",
+            "tsconfig.json",
+            "--buffers",
+            "--watch",
+        ],
+    ] {
+        assert!(p.invoke(flags, "", 2).stdout.is_empty());
+    }
 }
 
 #[test]
