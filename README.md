@@ -881,10 +881,11 @@ Check these assumptions when reviewing a proof.
 ## Roadmap
 
 1. Continue the [typed front end](docs/typed-frontend.md). The compiler
-   resolves imports, function signatures, class members, local declarations
-   and [references to module constants](examples/typed/fees.sts).
-   The [design notes](docs/tsc-rs.md) describe the remaining work on lowering,
-   cross-module contracts and editor performance.
+   resolves imports, signatures, class members, local declarations and
+   [references to module constants](examples/typed/fees.sts). Checked
+   function bodies now supply the proof instructions. A second translation
+   checks that they agree with the ordinary parser. The [design notes](docs/tsc-rs.md)
+   cover cross-module contracts and editor performance.
 2. ~~Strict mode that rejects `any`, casts and other holes in TypeScript's types.~~
    Done: see [Strict mode](#strict-mode).
 3. ~~Strings, objects and immutable records; IEEE 754 numbers.~~ Done: see

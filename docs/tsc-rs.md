@@ -10,7 +10,7 @@ alone. Both modes lower contracts and supported bodies to the same proof IR.
 | --- | --- | --- |
 | `check` | No compiler process | Local TypeScript annotations and JSDoc |
 | `check --typecheck-contracts` | An isolated temporary copy with predicate checks | Local annotations and JSDoc |
-| `check --typed` | The original module with imports, then a predicate overlay | Checked signatures, local types and value references |
+| `check --typed` | The original module with imports, then a predicate overlay | Checked signatures, local types, value references and bodies |
 | `check --project tsconfig.json` | One strict project with aliases and all selected roots in memory | Same as `--typed` |
 
 A successful type check leaves proof obligations for Z3 or Lean. For
@@ -177,14 +177,20 @@ Both parsers now produce a [common representation](../crates/shakeits_body/src/l
 of the runtime syntax in function bodies. In typed mode, a proof needs
 agreement on statement structure, expression order, literal values and
 token positions. The compiler reads the pristine input. Contract checks
-in a separate overlay cannot provide any of these nodes. This comparison
-precedes use of the proof IR. The verifier still relies on oxc for
-contract extraction and lowering.
+in a separate overlay cannot provide any of these nodes.
+
+The [compiler translation](../crates/shakeits_syntax/src/lower/checked.rs)
+builds the proof IR directly from that sequence. It handles both expressions
+and statements, including class constructors, loop steps and switch arms.
+The existing oxc path translates its own tree independently. Only when
+the resulting instructions agree does the verifier use the compiler
+translation. The two paths share contract extraction, resolved types and
+the binding checks. This keeps the ordinary parser useful as a reference
+while compiler coverage evolves.
 
 ## Next steps
 
-1. Lower checked runtime syntax directly where both projections agree.
-   Verification across modules will also need to bind calls to the exact
+1. Verification across modules will need to bind calls to the exact
    declarations whose contracts were proved and invalidate stale dependencies.
 2. Measure repeated checks in large editor projects. Each typed request
    currently creates a fresh program for each pass. Reusing a compiler

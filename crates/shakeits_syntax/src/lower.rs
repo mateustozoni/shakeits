@@ -1,4 +1,7 @@
-//! oxc AST → ShakeITS IR.
+//! Lower source syntax to the proof IR. Checked implementations also take
+//! an independent path from the TypeScript compiler through `checked`.
+
+mod checked;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -252,6 +255,7 @@ pub(crate) fn lower_function<'a>(
         lines,
         in_ensures: false,
         loops: Some(loops),
+        annotations: RefCell::default(),
         types,
         origin: Origin::Body(f.span),
         this: if matches!(site, Site::Instance(_)) {
@@ -260,7 +264,7 @@ pub(crate) fn lower_function<'a>(
             ThisMode::Off
         },
     };
-    let body = match f.body {
+    let mut body = match f.body {
         Body::Block(b) => match site {
             Site::Ctor(fields) => lower.ctor_body(&b.statements, fields, line),
             _ => lower.stmts(&b.statements),
@@ -276,10 +280,20 @@ pub(crate) fn lower_function<'a>(
     // Keep the existing diagnostic for unsupported syntax. For every
     // accepted body, independently check the two runtime trees, including
     // operands, binding sites and control flow, before exposing its IR.
-    if body.is_ok()
+    if let Ok(reference) = &body
         && let Some(checked) = resolved.and_then(|sig| sig.body.as_ref())
     {
         compare_body(checked, &crate::body::project(&f.body), &name, lines, line)?;
+        let compiled = checked::lower(&lower, checked, site, line)?;
+        if reference != &compiled {
+            return err(
+                line,
+                format!(
+                    "compiler and proof parser disagree on the proof instructions for `{name}`"
+                ),
+            );
+        }
+        body = Ok(compiled);
     }
 
     Ok(Function {
@@ -803,6 +817,7 @@ fn lower_contract_expr(
         lines: &lines,
         in_ensures,
         loops: None,
+        annotations: RefCell::default(),
         types,
         origin: Origin::Contract(at),
         this,
@@ -872,10 +887,15 @@ enum Origin {
     Contract(u32),
 }
 
+type LoopAnnotations = (Vec<Expr>, Option<Expr>);
+
 struct Lower<'l, 'c, 't> {
     lines: &'l LineIndex,
     in_ensures: bool,
     loops: Option<&'l LoopCtx<'c>>,
+    /// Parse loop contracts once. Each lowering attaches the same clauses
+    /// at the original loop token, independently of traversal order.
+    annotations: RefCell<HashMap<u32, LoopAnnotations>>,
     /// The file's type declarations, to read `const xs: T[] = []`.
     types: &'l TypeEnv<'t>,
     origin: Origin,
@@ -904,7 +924,13 @@ impl<'t> Lower<'_, '_, 't> {
         if let Origin::Body(span) = self.origin
             && let Some((refs, literals)) = &self.types.references
         {
-            return refs.resolve(id, span, &self.types.names, literals, line);
+            return refs.resolve(
+                (id.name.as_str(), id.span),
+                span,
+                &self.types.names,
+                literals,
+                line,
+            );
         }
         Ok(ExprKind::Var(id.name.to_string()))
     }
@@ -1500,6 +1526,11 @@ impl<'t> Lower<'_, '_, 't> {
                 }
             })
             .transpose()?;
+        if self.types.references.is_some() {
+            self.annotations
+                .borrow_mut()
+                .insert(start, (invariants.clone(), decreases.clone()));
+        }
         Ok((invariants, decreases))
     }
 

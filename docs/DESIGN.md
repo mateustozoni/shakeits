@@ -539,9 +539,12 @@ lets recursion through, at the price of proving partial correctness only.
   proof parser independently project the implementation into a [shared
   sequence of operations](../crates/shakeits_body/src/lib.rs). Compare
   every node, including the start position, values, operator and child
-  counts. A disagreement prevents proof. The projection omits types,
-  which the compiler checks separately. Agreement is necessary for a
-  typed proof but cannot detect a modelling error shared by both paths.
+  counts. The projection omits types, which the compiler checks separately.
+  A second comparison covers the proof instructions, including variable
+  lifetimes, inserted checks, source lines and the exact bits of numerical
+  literals. Only matching compiler-derived instructions enter verification.
+  Both translations share the source contracts, checked bindings and type
+  model. Agreement cannot detect an error shared by both paths.
 
 ## Open questions
 

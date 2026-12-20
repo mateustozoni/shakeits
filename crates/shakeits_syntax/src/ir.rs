@@ -1,8 +1,8 @@
 //! The ShakeITS intermediate representation.
 //!
 //! This is a deliberately small, owned (lifetime-free) IR for the subset of
-//! TypeScript that ShakeITS can verify today. The front end lowers oxc's AST
-//! into it; the verifier never sees TypeScript syntax.
+//! TypeScript that ShakeITS can verify today. The verifier receives the
+//! same IR from ordinary and compiler-checked source files.
 
 /// 1-based source line, used for diagnostics.
 pub type Line = u32;
@@ -116,7 +116,7 @@ pub struct Expr {
     pub line: Line,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
     Num(f64),
     Bool(bool),
@@ -179,7 +179,19 @@ pub enum ExprKind {
     },
 }
 
-#[derive(Clone, Debug)]
+// Compare IR structurally, including signed zero and NaN payloads. Runtime
+// equality in the verified program is a separate operation.
+impl PartialEq for Expr {
+    fn eq(&self, other: &Self) -> bool {
+        self.line == other.line
+            && match (&self.kind, &other.kind) {
+                (ExprKind::Num(a), ExprKind::Num(b)) => a.to_bits() == b.to_bits(),
+                _ => self.kind == other.kind,
+            }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Stmt {
     /// Constructor-only `this.name = value`, evaluated in source order.
     InitField {

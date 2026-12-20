@@ -4,8 +4,7 @@
 use std::collections::HashMap;
 
 use oxc_ast::ast::{
-    BindingPattern, Declaration, Expression, IdentifierReference, Program, Statement,
-    VariableDeclarationKind,
+    BindingPattern, Declaration, Expression, Program, Statement, VariableDeclarationKind,
 };
 use oxc_span::{GetSpan, Span};
 use serde::Deserialize;
@@ -130,19 +129,18 @@ impl References {
 
     pub(crate) fn resolve(
         &self,
-        id: &IdentifierReference<'_>,
+        (name, span): (&str, Span),
         body: Span,
         names: &Bindings,
         literals: &Literals,
         line: Line,
     ) -> Result<ExprKind, LowerError> {
-        let name = id.name.as_str();
         let mismatch = || LowerError {
             line,
             message: format!("checked reference does not match `{name}`"),
         };
-        let fact = self.0.get(&id.span.start).ok_or_else(mismatch)?;
-        if !fact.site.matches(name, id.span) {
+        let fact = self.0.get(&span.start).ok_or_else(mismatch)?;
+        if !fact.site.matches(name, span) {
             return Err(mismatch());
         }
         let external = || LowerError {
@@ -152,7 +150,7 @@ impl References {
             ),
         };
         let decl = fact.declaration.as_ref().ok_or_else(external)?;
-        let binding = names.declaration(id).ok_or_else(mismatch)?;
+        let binding = names.declaration(name, span.start).ok_or_else(mismatch)?;
         if !decl.matches(name, binding) {
             return Err(mismatch());
         }
