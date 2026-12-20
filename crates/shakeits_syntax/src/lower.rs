@@ -18,6 +18,7 @@ use oxc_ast::Comment;
 use crate::LineIndex;
 use crate::contracts::ContractText;
 use crate::ir::*;
+use crate::names::{Bindings, builtin_value};
 use crate::sites::{Body, Callable};
 
 type R<T> = Result<T, LowerError>;
@@ -35,7 +36,10 @@ pub(crate) enum TypeDef<'a> {
     Interface(&'a ast::TSInterfaceDeclaration<'a>),
 }
 
-pub(crate) type TypeEnv<'a> = HashMap<String, TypeDef<'a>>;
+pub(crate) struct TypeEnv<'a> {
+    pub defs: HashMap<String, TypeDef<'a>>,
+    pub names: Bindings,
+}
 
 /// Where a function body sits: at the top level, or in a class (DESIGN A29).
 pub(crate) enum Site<'a> {
@@ -161,7 +165,7 @@ pub(crate) fn lower_function<'a>(
             (None, Some(t), _) => {
                 lower_type(&t.type_annotation, lines.line(t.span.start), types, 0)?
             }
-            (None, None, Some(t)) => jsdoc_ty(t, line)?,
+            (None, None, Some(t)) => jsdoc_ty(t, line, &types.names, f.span.start)?,
             (None, None, None) => {
                 return err(
                     line,
@@ -195,7 +199,7 @@ pub(crate) fn lower_function<'a>(
             return err(line, format!("`{name}`: unsupported compiler return type"));
         }
         (None, Some(t), _) => lower_type(&t.type_annotation, lines.line(t.span.start), types, 0)?,
-        (None, None, Some(t)) => jsdoc_ty(t, line)?,
+        (None, None, Some(t)) => jsdoc_ty(t, line, &types.names, f.span.start)?,
         (None, None, None) => {
             return err(
                 line,
@@ -207,12 +211,12 @@ pub(crate) fn lower_function<'a>(
     let requires = contract
         .requires
         .iter()
-        .map(|(text, l)| lower_contract_expr(text, *l, false, req_this))
+        .map(|(text, l)| lower_contract_expr(text, *l, false, req_this, types, f.span.start))
         .collect::<R<Vec<_>>>()?;
     let ensures = contract
         .ensures
         .iter()
-        .map(|(text, l)| lower_contract_expr(text, *l, true, ens_this))
+        .map(|(text, l)| lower_contract_expr(text, *l, true, ens_this, types, f.span.start))
         .collect::<R<Vec<_>>>()?;
 
     if contract.decreases.len() > 1 {
@@ -228,7 +232,7 @@ pub(crate) fn lower_function<'a>(
             if text.is_empty() {
                 err(*l, "`@decreases` needs an expression")
             } else {
-                lower_contract_expr(text, *l, false, req_this)
+                lower_contract_expr(text, *l, false, req_this, types, f.span.start)
             }
         })
         .transpose()?;
@@ -237,7 +241,8 @@ pub(crate) fn lower_function<'a>(
         lines,
         in_ensures: false,
         loops: Some(loops),
-        types: Some(types),
+        types,
+        contract_at: None,
         this: if matches!(site, Site::Instance(_)) {
             ThisMode::Param
         } else {
@@ -493,18 +498,24 @@ fn lower_type<'a>(t: &TSType<'a>, line: Line, env: &TypeEnv<'a>, depth: u32) -> 
                 && let Some(args) = &r.type_arguments
                 && let [inner] = args.params.as_slice()
             {
+                env.names.check_type(name, id.span.start, line)?;
                 return lower_type(inner, line, env, depth + 1);
             }
             if (name == "Array" || name == "ReadonlyArray")
                 && let Some(args) = &r.type_arguments
                 && let [inner] = args.params.as_slice()
             {
+                env.names.check_type(name, id.span.start, line)?;
                 return array_of(lower_type(inner, line, env, depth + 1)?, line);
             }
             if r.type_arguments.is_some() {
                 return err(line, format!("generic type `{name}<...>` is not supported"));
             }
-            match env.get(name) {
+            let def = env.defs.get(name);
+            if def.is_some() {
+                env.names.check_alias(name, id.span.start, line)?;
+            }
+            match def {
                 Some(TypeDef::Alias(t)) => lower_type(t, line, env, depth + 1)?,
                 Some(TypeDef::Interface(i)) => {
                     if !i.extends.is_empty() || i.type_parameters.is_some() {
@@ -577,7 +588,7 @@ fn object_fields<'a>(
 
 /// A JSDoc type string, for `.js` files. Objects are written inline:
 /// `{x: number, y: string}`.
-fn jsdoc_ty(t: &str, line: Line) -> R<Ty> {
+fn jsdoc_ty(t: &str, line: Line, names: &Bindings, at: u32) -> R<Ty> {
     let t = t.trim();
     let alts = split_union(t);
     if alts.len() > 1 {
@@ -587,7 +598,7 @@ fn jsdoc_ty(t: &str, line: Line) -> R<Ty> {
             match a.trim() {
                 "undefined" => nulls |= 1,
                 "null" => nulls |= 2,
-                a => members.push(jsdoc_ty(a, line)?),
+                a => members.push(jsdoc_ty(a, line, names, at)?),
             }
         }
         return make_union(members, nulls, line);
@@ -633,7 +644,7 @@ fn jsdoc_ty(t: &str, line: Line) -> R<Ty> {
                     format!("JSDoc object field `{name}` is not a plain identifier"),
                 );
             }
-            let mut ty = jsdoc_ty(ty, line)?;
+            let mut ty = jsdoc_ty(ty, line, names, at)?;
             if optional && !matches!(ty, Ty::Optional(_)) {
                 ty = Ty::Optional(Box::new(ty));
             }
@@ -648,14 +659,15 @@ fn jsdoc_ty(t: &str, line: Line) -> R<Ty> {
         return Ok(Ty::Object(fields));
     }
     if let Some(rest) = t.strip_prefix("readonly ") {
-        return jsdoc_ty(rest, line);
+        return jsdoc_ty(rest, line, names, at);
     }
     if let Some(inner) = t.strip_suffix("[]") {
-        return array_of(jsdoc_ty(inner, line)?, line);
+        return array_of(jsdoc_ty(inner, line, names, at)?, line);
     }
     for head in ["Array<", "ReadonlyArray<"] {
         if let Some(inner) = t.strip_prefix(head).and_then(|r| r.strip_suffix('>')) {
-            return array_of(jsdoc_ty(inner, line)?, line);
+            names.check_type(head.trim_end_matches('<'), at, line)?;
+            return array_of(jsdoc_ty(inner, line, names, at)?, line);
         }
     }
     Ok(match t.replace(' ', "").as_str() {
@@ -710,11 +722,13 @@ fn split_top_level(s: &str) -> Vec<&str> {
 }
 
 /// Contract expressions are parsed on their own with oxc's expression parser.
-pub(crate) fn lower_contract_expr(
+fn lower_contract_expr(
     text: &str,
     line: Line,
     in_ensures: bool,
     this: ThisMode,
+    types: &TypeEnv<'_>,
+    at: u32,
 ) -> R<Expr> {
     if text.is_empty() {
         return err(line, "empty contract clause");
@@ -736,10 +750,12 @@ pub(crate) fn lower_contract_expr(
         lines: &lines,
         in_ensures,
         loops: None,
-        types: None,
+        types,
+        contract_at: Some(at),
         this,
     }
-    .expr(&expr)?;
+    .expr(&expr)
+    .map_err(|e| LowerError { line, ..e })?;
     set_line(&mut e, line);
     Ok(e)
 }
@@ -800,7 +816,9 @@ struct Lower<'l, 'c, 't> {
     in_ensures: bool,
     loops: Option<&'l LoopCtx<'c>>,
     /// The file's type declarations, to read `const xs: T[] = []`.
-    types: Option<&'l TypeEnv<'t>>,
+    types: &'l TypeEnv<'t>,
+    /// An independently parsed clause uses the scope of its attachment site.
+    contract_at: Option<u32>,
     /// What `this` means here (DESIGN A29).
     this: ThisMode,
 }
@@ -814,6 +832,12 @@ pub(crate) struct LoopCtx<'l> {
 }
 
 impl<'t> Lower<'_, '_, 't> {
+    fn builtin(&self, name: &str, at: u32, line: Line) -> R<()> {
+        self.types
+            .names
+            .check_value(name, self.contract_at.unwrap_or(at), line)
+    }
+
     fn line(&self, node: &impl GetSpan) -> Line {
         self.lines.line(node.span().start)
     }
@@ -980,8 +1004,8 @@ impl<'t> Lower<'_, '_, 't> {
                 BindingPattern::BindingIdentifier(b) => b.name.to_string(),
                 _ => return err(line, "destructuring is not supported yet"),
             };
-            let declared = match (&d.type_annotation, self.types) {
-                (Some(ann), Some(env)) => lower_type(&ann.type_annotation, line, env, 0)
+            let declared = match &d.type_annotation {
+                Some(ann) => lower_type(&ann.type_annotation, line, self.types, 0)
                     .ok()
                     .filter(needs_ascription),
                 _ => None,
@@ -1027,9 +1051,8 @@ impl<'t> Lower<'_, '_, 't> {
             if let (Some(ann), ExprKind::ArrayLit(es, ty @ None)) =
                 (&d.type_annotation, &mut init_expr.kind)
                 && es.is_empty()
-                && let Some(env) = self.types
             {
-                *ty = Some(lower_type(&ann.type_annotation, line, env, 0)?);
+                *ty = Some(lower_type(&ann.type_annotation, line, self.types, 0)?);
             }
             if let Some(ty) = declared {
                 init_expr = Expr {
@@ -1279,6 +1302,7 @@ impl<'t> Lower<'_, '_, 't> {
                 }
             }
             Expression::CallExpression(c) if is_member(&c.callee, "console", "assert") => {
+                self.builtin("console", c.span.start, line)?;
                 let [arg] = c.arguments.as_slice() else {
                     return err(line, "console.assert takes exactly one argument here");
                 };
@@ -1322,7 +1346,7 @@ impl<'t> Lower<'_, '_, 't> {
         }
         let invariants = clauses
             .iter()
-            .map(|(text, l)| lower_contract_expr(text, *l, false, self.this))
+            .map(|(text, l)| lower_contract_expr(text, *l, false, self.this, self.types, start))
             .collect::<R<Vec<_>>>()?;
         let decreases = decreases
             .first()
@@ -1330,7 +1354,7 @@ impl<'t> Lower<'_, '_, 't> {
                 if text.is_empty() {
                     err(*l, "`@decreases` needs an expression")
                 } else {
-                    lower_contract_expr(text, *l, false, self.this)
+                    lower_contract_expr(text, *l, false, self.this, self.types, start)
                 }
             })
             .transpose()?;
@@ -1350,12 +1374,21 @@ impl<'t> Lower<'_, '_, 't> {
             return err(line, format!("expected {usage}"));
         };
         let var = match f.params.items.as_slice() {
-            [p] => match &p.pattern {
-                BindingPattern::BindingIdentifier(b) => b.name.to_string(),
-                _ => return err(line, format!("expected {usage}")),
-            },
+            [p] if !f.r#async && p.initializer.is_none() && f.params.rest.is_none() => {
+                match &p.pattern {
+                    BindingPattern::BindingIdentifier(b) => b.name.to_string(),
+                    _ => return err(line, format!("expected {usage}")),
+                }
+            }
+            [_] => return err(line, format!("expected {usage}")),
             _ => return err(line, format!("the function in {name} takes one parameter")),
         };
+        if var == "result" || builtin_value(&var) {
+            return err(
+                line,
+                format!("`{var}` is reserved in a {name} binder; use another parameter name"),
+            );
+        }
         let body = match f.body.as_expression() {
             Some(e) => self.expr(e)?,
             None => {
@@ -1434,6 +1467,7 @@ impl<'t> Lower<'_, '_, 't> {
             }
             _ => return Ok(None),
         };
+        self.builtin("Array", c.span.start, line)?;
         let ([len], [val]) = (ctor_args.as_slice(), c.arguments.as_slice()) else {
             return err(
                 line,
@@ -1526,6 +1560,9 @@ impl<'t> Lower<'_, '_, 't> {
                 ExprKind::Object(fields)
             }
             Expression::Identifier(id) => {
+                if matches!(id.name.as_str(), "undefined" | "NaN" | "Infinity") {
+                    self.builtin(id.name.as_str(), id.span.start, line)?;
+                }
                 if self.in_ensures && id.name == "result" {
                     ExprKind::Result
                 } else if id.name == "undefined" {
@@ -1668,6 +1705,7 @@ impl<'t> Lower<'_, '_, 't> {
                 if let Expression::Identifier(id) = &c.callee
                     && (id.name == "forall" || id.name == "exists")
                 {
+                    self.builtin(id.name.as_str(), id.span.start, line)?;
                     return self.quantifier(id.name == "forall", &c.arguments, line);
                 }
 
@@ -1695,6 +1733,7 @@ impl<'t> Lower<'_, '_, 't> {
                 if let Expression::StaticMemberExpression(m) = &c.callee
                     && matches!(&m.object, Expression::Identifier(id) if id.name == "Math")
                 {
+                    self.builtin("Math", c.span.start, line)?;
                     let (f, arity) = match m.property.name.as_str() {
                         "abs" => (MathFn::Abs, 1..=1),
                         "min" => (MathFn::Min, 2..=usize::MAX),
@@ -1729,6 +1768,7 @@ impl<'t> Lower<'_, '_, 't> {
                     .into_iter()
                     .find(|p| is_member(&c.callee, "Number", p));
                 if let Some(pred) = number_pred {
+                    self.builtin("Number", c.span.start, line)?;
                     let [a] = <[Expr; 1]>::try_from(args).map_err(|_| LowerError {
                         message: format!("Number.{pred} takes one argument"),
                         line,
@@ -1777,6 +1817,7 @@ impl<'t> Lower<'_, '_, 't> {
                     && matches!(id.name.as_str(), "String" | "isAscii")
                     && args.len() == 1
                 {
+                    self.builtin(id.name.as_str(), id.span.start, line)?;
                     // `String(n)` converts integers (DESIGN A27); `isAscii(s)` is
                     // a contract predicate.
                     let name = if id.name == "String" {
@@ -1789,6 +1830,7 @@ impl<'t> Lower<'_, '_, 't> {
                 } else if let Expression::Identifier(id) = &c.callee
                     && id.name == "implies"
                 {
+                    self.builtin("implies", id.span.start, line)?;
                     let [a, b] = <[Expr; 2]>::try_from(args).map_err(|_| LowerError {
                         message: "implies takes two arguments".into(),
                         line,
@@ -1898,7 +1940,7 @@ fn class_fields<'a>(
                 .and_then(|(text, _)| jsdoc_field_type(text));
         let ty = match (&p.type_annotation, jsdoc) {
             (Some(t), _) => lower_type(&t.type_annotation, line, types, 0)?,
-            (None, Some(t)) => jsdoc_ty(&t, line)?,
+            (None, Some(t)) => jsdoc_ty(&t, line, &types.names, p.span.start)?,
             (None, None) => {
                 return err(
                     line,
@@ -2072,7 +2114,7 @@ pub(crate) fn lower_class<'a>(
         }
     };
     for (text, l) in &contract.invariants {
-        if let Err(e) = lower_contract_expr(text, *l, false, ThisMode::Param)
+        if let Err(e) = lower_contract_expr(text, *l, false, ThisMode::Param, types, c.span.start)
             .and_then(|expr| check_invariant_scope(&expr, &mut Vec::new()))
         {
             errs.push(e);
