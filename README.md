@@ -565,6 +565,8 @@ it using `shakeits update --with-tsc`.
 ```sh
 npx --yes @gadoscript/shakeits check --typed examples/typed/measure.sts
 npx --yes @gadoscript/shakeits check --project examples/typed/tsconfig.json examples/typed/track.sts
+npx --yes @gadoscript/shakeits check --project examples/typed/tsconfig.json
+npx --yes @gadoscript/shakeits check --project examples/typed/tsconfig.json examples/typed/range.sts examples/typed/cap.sts
 ```
 
 The compiler resolves `Readings` from another module and infers the return
@@ -572,6 +574,11 @@ types. ShakeITS checks the contracts in memory, then asks Z3 to prove the
 array access is safe and both results meet their specifications. Type errors
 stop verification. `--project` implies `--typed` and uses the project's
 strict settings, module resolution and path aliases.
+
+Omit the file names to verify the TypeScript and checked JavaScript roots
+selected by the config. Supply several paths to verify those files together.
+In the last command, [cap.sts](examples/typed/cap.sts) imports a type from
+[range.sts](examples/typed/range.sts). Both files stay in memory.
 
 In `shakeits.toml`, set `typed = true` or `project = "tsconfig.json"` under
 `[check]`. The CLI, Lean commands and editor understand these settings. The
@@ -876,7 +883,7 @@ Check these assumptions when reviewing a proof.
 1. Continue the [typed front end](docs/typed-frontend.md). The compiler
    resolves imports, function signatures, class members and local declarations.
    The [design notes](docs/tsc-rs.md) describe the remaining work on lowering,
-   multi-file verification and editor performance.
+   cross-module contracts and editor performance.
 2. ~~Strict mode that rejects `any`, casts and other holes in TypeScript's types.~~
    Done: see [Strict mode](#strict-mode).
 3. ~~Strings, objects and immutable records; IEEE 754 numbers.~~ Done: see
