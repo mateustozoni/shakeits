@@ -4,10 +4,11 @@
 //! 2025-06-18). Synchronous: one request is handled at a time.
 
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use shakeits_syntax::ir::{ContextStatus, FunctionDoc};
+use shakeits_syntax::compiler;
+use shakeits_syntax::ir::{ContextStatus, FunctionDoc, Module};
 use shakeits_syntax::prompts::context_prompt;
 use shakeits_syntax::{Lang, parse_for_context, parse_module_as, stamp_contexts, try_build};
 use shakeits_verify::{
@@ -96,6 +97,16 @@ fn tool_list() -> Value {
         }
         json!({"type": "object", "properties": props})
     };
+    let verification = |extra: Value| {
+        let mut schema = input(extra, true);
+        let props = &mut schema["properties"];
+        props["typed"] = json!({"type": "boolean", "description": "Use shakeits-tsc to resolve imports and inferred signatures and check contracts before verification. Defaults to false."});
+        props["project"] = json!({"type": "string", "minLength": 1, "description": "Path to a strict tsconfig.json. Implies typed and requires path, even for inline source."});
+        props["source"]["description"] = json!(
+            "Inline text. In typed mode, path supplies its location for imports without reading or writing the source file. Without path, the virtual file is __shakeits_mcp.sts, .ts or .js in the working directory."
+        );
+        schema
+    };
     let solver = json!({
         "z3": {"type": "string", "description": "Path to the z3 binary (default: $SHAKEITS_Z3 or `z3` on PATH)."},
         "timeout": {"type": "integer", "minimum": 1, "description": "Per-obligation solver timeout in seconds (default 10)."},
@@ -112,7 +123,7 @@ fn tool_list() -> Value {
         {
             "name": "shakeits_check",
             "description": "Prove each function with a contract meets its @requires/@ensures (plus bounds, division and assert checks) using Z3. Returns each obligation's verdict, line, description and counterexample, plus @context staleness. With `strict`, also returns the TypeScript holes found in the file.",
-            "inputSchema": input(Value::Object(check_props), true)
+            "inputSchema": verification(Value::Object(check_props))
         },
         {
             "name": "shakeits_build",
@@ -132,17 +143,17 @@ fn tool_list() -> Value {
         {
             "name": "shakeits_lean_check",
             "description": "Check finished Lean 4 proofs of exported obligations back. `dir` is the Lake project written by shakeits_check with `lean`/--emit-lean. For each obligation of the source it regenerates the theorem statement and requires the proof file to state exactly that, rejects sorry/admit/axiom/unsafe/native_decide/implemented_by, and (when `lake` is on PATH) runs Lean and requires only the standard axioms. Status per obligation: proved, sorry, statement-mismatch, forbidden, lean-error, missing, not-exportable, unchecked.",
-            "inputSchema": input(json!({
+            "inputSchema": verification(json!({
                 "dir": {"type": "string", "description": "Lake project directory holding Obligations/*.lean."},
                 "require_lean": {"type": "boolean", "description": "Treat a missing `lake` as an error (default false: the textual checks still run and proofs are reported `unchecked`)."}
-            }), true)
+            }))
         },
         {
             "name": "shakeits_lean_prove",
             "description": "Try arithmetic tactics on untouched exported Lean placeholders in a trusted Lake project. Runs lake and replaces only successful, checked placeholders. Leaves hand-written proofs for shakeits_lean_check. Refuted goals and failed attempts stay unproved. Returns ok=false if no automatic proof passes.",
-            "inputSchema": input(json!({
+            "inputSchema": verification(json!({
                 "dir": {"type": "string", "description": "Trusted Lake project with Mathlib and exported Obligations/*.lean."}
-            }), true)
+            }))
         },
         {
             "name": "shakeits_stamp",
@@ -170,12 +181,7 @@ fn load(args: &Value) -> Result<Input, String> {
     let Some(src) = args.get("source").and_then(Value::as_str) else {
         return Err("give either `path` or `source` (with `lang`)".into());
     };
-    let lang = match args.get("lang").and_then(Value::as_str).unwrap_or("sts") {
-        "sts" => Lang::ShakeTs,
-        "ts" => Lang::TypeScript,
-        "js" => Lang::JavaScript,
-        other => return Err(format!("unknown lang `{other}` (use sts, ts or js)")),
-    };
+    let lang = language(args.get("lang").and_then(Value::as_str).unwrap_or("sts"))?;
     let label = match lang {
         Lang::ShakeTs => "<source>.sts",
         Lang::TypeScript => "<source>.ts",
@@ -188,11 +194,136 @@ fn load(args: &Value) -> Result<Input, String> {
     })
 }
 
+fn language(name: &str) -> Result<Lang, String> {
+    match name {
+        "sts" => Ok(Lang::ShakeTs),
+        "ts" => Ok(Lang::TypeScript),
+        "js" => Ok(Lang::JavaScript),
+        other => Err(format!("unknown lang `{other}` (use sts, ts or js)")),
+    }
+}
+
 type ToolResult = Result<(String, Option<Value>), String>;
+
+struct TypedInput<'a> {
+    input: Input,
+    project: Option<&'a Path>,
+}
+
+/// A typed inline buffer can live at a real source path. The path anchors
+/// imports and never becomes an output file.
+fn typed_input(args: &Value) -> Result<Option<TypedInput<'_>>, String> {
+    let project = match args.get("project") {
+        None => None,
+        Some(Value::String(p)) if !p.trim().is_empty() => Some(Path::new(p)),
+        Some(_) => return Err("`project` must be a nonempty tsconfig path".into()),
+    };
+    match args.get("typed") {
+        None | Some(Value::Bool(false)) if project.is_none() => return Ok(None),
+        Some(Value::Bool(false)) => return Err("`project` conflicts with `typed: false`".into()),
+        Some(Value::Bool(true)) | None => {}
+        Some(_) => return Err("`typed` must be a boolean".into()),
+    }
+    let path = match args.get("path") {
+        None if project.is_some() => return Err("`project` requires a source `path`".into()),
+        None => None,
+        Some(Value::String(p)) if !p.trim().is_empty() => Some(p.as_str()),
+        Some(_) => return Err("`path` must be a nonempty file path".into()),
+    };
+    let lang = match args.get("lang") {
+        Some(Value::String(s)) => language(s)?,
+        Some(_) => return Err("`lang` must be sts, ts or js".into()),
+        None => path.map_or(Lang::ShakeTs, Lang::from_path),
+    };
+    if path.is_some_and(|p| Lang::from_path(p) != lang) {
+        return Err("`lang` must match the extension of `path`".into());
+    }
+    let input = match args.get("source") {
+        Some(Value::String(src)) => Input {
+            label: path
+                .unwrap_or(match lang {
+                    Lang::ShakeTs => "__shakeits_mcp.sts",
+                    Lang::TypeScript => "__shakeits_mcp.ts",
+                    Lang::JavaScript => "__shakeits_mcp.js",
+                })
+                .into(),
+            src: src.clone(),
+            lang,
+        },
+        Some(_) => return Err("`source` must be a string".into()),
+        None => load(args)?,
+    };
+    Ok(Some(TypedInput { input, project }))
+}
+
+fn verify(name: &str, args: &Value) -> ToolResult {
+    let lean_dir = if name == "shakeits_check" {
+        None
+    } else {
+        Some(args["dir"].as_str().ok_or("Lean tools need `dir`")?)
+    };
+    let (i, module) = if let Some(TypedInput { input, project }) = typed_input(args)? {
+        let analysis = compiler::analyze(Path::new(&input.label), &input.src, input.lang, project)
+            .map_err(|e| format!("{}: {e}", input.label))?;
+        if !analysis.issues.is_empty() || !analysis.module.errors.is_empty() {
+            return Ok(typed_failure(name, args, &input, &analysis));
+        }
+        (input, analysis.module)
+    } else {
+        let input = load(args)?;
+        let module = parse_module_as(&input.src, input.lang);
+        (input, module)
+    };
+    match lean_dir {
+        None => tool_check(args, i, module),
+        Some(dir) => tool_lean(args, dir, name == "shakeits_lean_prove", i, module),
+    }
+}
+
+// Keep compiler diagnostics in both MCP representations without invoking
+// Z3, Lean or the proof exporter on an ill-typed module.
+fn typed_failure(
+    name: &str,
+    args: &Value,
+    input: &Input,
+    analysis: &compiler::Analysis,
+) -> (String, Option<Value>) {
+    let file = &input.label;
+    let mut text = file.to_string();
+    let mut errors = Vec::new();
+    for e in &analysis.issues {
+        text.push_str(&format!(
+            "\n  ✗ {file}:{}:{}: {}",
+            e.line, e.column, e.message
+        ));
+        errors.push(json!({"line": e.line, "column": e.column, "message": e.message}));
+    }
+    for e in &analysis.module.errors {
+        text.push_str(&format!("\n  ! {file}:{}: {}", e.line, e.message));
+        errors.push(json!({"line": e.line, "message": e.message}));
+    }
+    let mut report = json!({"file": file, "ok": false, "errors": errors});
+    if name == "shakeits_check" {
+        let strict = strict_report(args, input, &mut text);
+        report["summary"] =
+            json!({"proved": 0, "failed": errors.len() + strict.len(), "unknown": 0, "skipped": 0});
+        report["functions"] = json!([]);
+        report["contexts_needing_work"] = json!([]);
+        report["strict"] = Value::Array(strict);
+        if args["lean"] == true {
+            report["lean"] = json!([]);
+        }
+    } else {
+        report["obligations"] = json!([]);
+        report["summary"] = json!({"proved": 0, "rejected": 0, "generated": 0,
+            "preserved": 0, "sorry": 0, "missing": 0, "unchecked": 0});
+    }
+    (text, Some(report))
+}
 
 fn call_tool(name: &str, args: &Value) -> ToolResult {
     match name {
-        "shakeits_check" => tool_check(args),
+        "shakeits_check" | "shakeits_lean_check" | "shakeits_lean_prove" => verify(name, args),
         "shakeits_build" => {
             let i = load(args)?;
             if i.lang != Lang::ShakeTs {
@@ -201,8 +332,6 @@ fn call_tool(name: &str, args: &Value) -> ToolResult {
             let ts = try_build(&i.src).map_err(|e| format!("{}:{e}", i.label))?;
             Ok((ts.clone(), Some(json!({"typescript": ts}))))
         }
-        "shakeits_lean_check" => tool_lean(args, false),
-        "shakeits_lean_prove" => tool_lean(args, true),
         "shakeits_context_status" => tool_context_status(args),
         "shakeits_context_prompt" => {
             let i = load(args)?;
@@ -243,20 +372,15 @@ fn call_tool(name: &str, args: &Value) -> ToolResult {
     }
 }
 
-fn tool_lean(args: &Value, automatic: bool) -> ToolResult {
-    let i = load(args)?;
-    let Some(dir) = args.get("dir").and_then(Value::as_str) else {
-        return Err("Lean tools need `dir`".into());
-    };
+fn tool_lean(args: &Value, dir: &str, automatic: bool, i: Input, module: Module) -> ToolResult {
     let require = args
         .get("require_lean")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let module = parse_module_as(&i.src, i.lang);
     if let Some(e) = module.errors.first() {
         return Err(format!("{}:{}: {}", i.label, e.line, e.message));
     }
-    let mut checker = ProofChecker::new(std::path::Path::new(dir));
+    let mut checker = ProofChecker::new(Path::new(dir));
     let lean = checker.lean_available();
     if require && !lean {
         return Err("`lake` not found on PATH (require_lean is set)".into());
@@ -378,8 +502,21 @@ fn default_z3() -> String {
         .map_or_else(|| "z3".into(), |p| p.to_string_lossy().into_owned())
 }
 
-fn tool_check(args: &Value) -> ToolResult {
-    let i = load(args)?;
+fn strict_report(args: &Value, i: &Input, text: &mut String) -> Vec<Value> {
+    let mut findings = Vec::new();
+    if args["strict"] == true {
+        for f in shakeits_syntax::strict::strict_findings(&i.src, i.lang) {
+            text.push_str(&format!(
+                "\n  ✗ {}:{}: [{}] {}",
+                i.label, f.line, f.rule, f.message
+            ));
+            findings.push(json!({"line": f.line, "rule": f.rule, "message": f.message}));
+        }
+    }
+    findings
+}
+
+fn tool_check(args: &Value, i: Input, module: Module) -> ToolResult {
     let z3 = PathBuf::from(
         args.get("z3")
             .and_then(Value::as_str)
@@ -388,7 +525,6 @@ fn tool_check(args: &Value) -> ToolResult {
             .unwrap_or_else(default_z3),
     );
     let timeout = args.get("timeout").and_then(Value::as_u64).unwrap_or(10) as u32;
-    let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(false);
     let float = args.get("float").and_then(Value::as_bool).unwrap_or(false);
     let want_lean = args.get("lean").and_then(Value::as_bool).unwrap_or(false);
     let lean_all = args
@@ -397,7 +533,6 @@ fn tool_check(args: &Value) -> ToolResult {
         .unwrap_or(false);
     let mut lean_out: Vec<Value> = Vec::new();
     let mut lean_text = String::new();
-    let module = parse_module_as(&i.src, i.lang);
     let file = &i.label;
     let (mut proved, mut failed, mut unknown, mut skipped) = (0u32, 0u32, 0u32, 0u32);
     let mut text = file.clone();
@@ -407,17 +542,8 @@ fn tool_check(args: &Value) -> ToolResult {
         errors.push(json!({"line": e.line, "message": e.message}));
         failed += 1;
     }
-    let mut strict_findings = Vec::new();
-    if strict {
-        for f in shakeits_syntax::strict::strict_findings(&i.src, i.lang) {
-            text.push_str(&format!(
-                "\n  ✗ {file}:{}: [{}] {}",
-                f.line, f.rule, f.message
-            ));
-            strict_findings.push(json!({"line": f.line, "rule": f.rule, "message": f.message}));
-            failed += 1;
-        }
-    }
+    let strict_findings = strict_report(args, &i, &mut text);
+    failed += strict_findings.len() as u32;
     let mut functions = Vec::new();
     for f in plan_with(&module, shakeits_verify::Options { float }) {
         let context = module
@@ -621,6 +747,117 @@ mod tests {
                 "shakeits_stamp"
             ]
         );
+    }
+
+    #[test]
+    fn only_verification_tools_advertise_compiler_options() {
+        for tool in tool_list().as_array().unwrap() {
+            let props = &tool["inputSchema"]["properties"];
+            if matches!(
+                tool["name"].as_str().unwrap(),
+                "shakeits_check" | "shakeits_lean_check" | "shakeits_lean_prove"
+            ) {
+                assert_eq!(props["typed"]["type"], "boolean");
+                assert_eq!(props["project"]["type"], "string");
+            } else {
+                assert!(props.get("typed").is_none() && props.get("project").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn typed_buffers_use_the_original_path_for_imports() {
+        let args = json!({"source": "new text", "path": "src/module.mjs", "project": "configs/tsconfig.json"});
+        let typed = typed_input(&args).unwrap().unwrap();
+        assert_eq!(typed.input.label, "src/module.mjs");
+        assert_eq!(typed.input.src, "new text");
+        assert_eq!(typed.input.lang, Lang::JavaScript);
+        assert_eq!(typed.project, Some(Path::new("configs/tsconfig.json")));
+        for lang in ["sts", "ts", "js"] {
+            let args = json!({"source": "", "lang": lang, "typed": true});
+            let typed = typed_input(&args).unwrap().unwrap();
+            assert_eq!(typed.input.label, format!("__shakeits_mcp.{lang}"));
+            assert!(typed.project.is_none());
+        }
+        assert!(typed_input(&json!({"source": ""})).unwrap().is_none());
+        assert!(
+            typed_input(&json!({"source": "", "typed": false}))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn invalid_compiler_arguments_are_tool_errors() {
+        for mut args in [
+            json!({"typed": "false"}),
+            json!({"typed": false, "project": "tsconfig.json", "path": "src.ts"}),
+            json!({"project": "tsconfig.json"}),
+            json!({"project": ""}),
+            json!({"project": true}),
+            json!({"typed": true, "path": "src.ts", "lang": "js"}),
+            json!({"typed": true, "source": false, "path": "src.ts"}),
+            json!({"typed": true, "path": ""}),
+        ] {
+            if args.get("source").is_none() {
+                args["source"] = json!("");
+            }
+            args["dir"] = json!("proofs");
+            for name in [
+                "shakeits_check",
+                "shakeits_lean_check",
+                "shakeits_lean_prove",
+            ] {
+                let r = rpc("tools/call", json!({"name": name, "arguments": args}));
+                assert_eq!(r["result"]["isError"], true, "{r}");
+            }
+        }
+    }
+
+    #[test]
+    fn typed_errors_preserve_positions_and_block_proofs() {
+        let analysis = compiler::Analysis {
+            module: Module::default(),
+            issues: vec![
+                compiler::Issue {
+                    line: 2,
+                    column: 17,
+                    message: "TS2551: typo".into(),
+                },
+                compiler::Issue {
+                    line: 4,
+                    column: 31,
+                    message: "TS2339: missing".into(),
+                },
+            ],
+        };
+        let args = json!({"typed": true, "source": "let n: any = 0;", "lang": "ts", "strict": true, "lean": true, "lean_all": true});
+        let i = typed_input(&args).unwrap().unwrap().input;
+        for name in [
+            "shakeits_check",
+            "shakeits_lean_check",
+            "shakeits_lean_prove",
+        ] {
+            let (text, structured) = typed_failure(name, &args, &i, &analysis);
+            let report = structured.unwrap();
+            assert!(text.contains("__shakeits_mcp.ts:2:17: TS2551"));
+            assert!(text.contains("__shakeits_mcp.ts:4:31: TS2339"));
+            assert_eq!(report["ok"], false);
+            assert_eq!(
+                report["errors"][1],
+                json!({"line":4, "column":31, "message":"TS2339: missing"})
+            );
+            assert_eq!(report["summary"]["proved"], 0);
+            if name == "shakeits_check" {
+                assert_eq!(report["functions"], json!([]));
+                assert_eq!(report["lean"], json!([]));
+                assert_eq!(report["strict"][0]["rule"], "no-any");
+                assert_eq!(report["summary"]["failed"], 3);
+            } else {
+                assert_eq!(report["obligations"], json!([]));
+                assert_eq!(report["summary"]["generated"], 0);
+            }
+        }
     }
 
     #[test]

@@ -17,11 +17,13 @@
 //! In plain `.ts` and `.js` files the same tags go inside a `/** ... */`
 //! doc comment, so the file stays valid and runs unchanged.
 
+pub mod compiler;
 pub mod contracts;
 mod ctxwrite;
 pub mod ir;
 mod lower;
 pub mod prompts;
+pub mod signatures;
 pub mod sites;
 pub mod strict;
 pub mod typecheck;
@@ -113,7 +115,16 @@ fn top_level_class<'a>(stmt: &'a Statement<'a>) -> Option<&'a Class<'a>> {
 
 /// Parse `source` as `lang` and lower it to a [`Module`].
 pub fn parse_module_as(source: &str, lang: Lang) -> Module {
-    parse_source(source, lang).unwrap_or_else(|errors| Module {
+    parse_source(source, lang, None).unwrap_or_else(|errors| Module {
+        errors,
+        ..Default::default()
+    })
+}
+
+/// Lower a checked source buffer using its compiler-resolved signatures.
+/// Callers must check the file identity and its byte fingerprint first.
+pub fn parse_typed(source: &str, lang: Lang, signatures: &signatures::Signatures) -> Module {
+    parse_source(source, lang, Some(signatures)).unwrap_or_else(|errors| Module {
         errors,
         ..Default::default()
     })
@@ -122,10 +133,14 @@ pub fn parse_module_as(source: &str, lang: Lang) -> Module {
 /// Contexts can describe functions outside the proof subset. Refuse a
 /// broken file, but keep docs when only individual functions fail lowering.
 pub fn parse_for_context(source: &str, lang: Lang) -> Result<Module, LowerError> {
-    parse_source(source, lang).map_err(|mut errors| errors.remove(0))
+    parse_source(source, lang, None).map_err(|mut errors| errors.remove(0))
 }
 
-fn parse_source(source: &str, lang: Lang) -> Result<Module, Vec<LowerError>> {
+fn parse_source(
+    source: &str,
+    lang: Lang,
+    signatures: Option<&signatures::Signatures>,
+) -> Result<Module, Vec<LowerError>> {
     let stripped = match lang {
         Lang::ShakeTs => contracts::strip_native(source),
         Lang::TypeScript | Lang::JavaScript => contracts::Stripped {
@@ -259,11 +274,7 @@ fn parse_source(source: &str, lang: Lang) -> Result<Module, Vec<LowerError>> {
             &lines,
             &loops,
             &types,
-            &if func.arrow {
-                lower::Site::Arrow
-            } else {
-                lower::Site::Function
-            },
+            &lower::Site::Function(signatures),
             None,
         );
         match lowered {

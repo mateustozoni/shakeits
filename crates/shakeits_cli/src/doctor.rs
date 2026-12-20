@@ -63,7 +63,10 @@ pub fn run(_args: &[String]) -> ExitCode {
         }
     }
     match typecheck::checker() {
-        Some(p) => println!("  tsc:     {} (for --typecheck-contracts)", p.display()),
+        Some(p) => println!(
+            "  tsc:     {} (--typed requires a matching shakeits-tsc, --typecheck-contracts accepts tsc)",
+            p.display()
+        ),
         None => println!(
             "  tsc:     shakeits-tsc not found (optional; `shakeits update --with-tsc` installs it)"
         ),

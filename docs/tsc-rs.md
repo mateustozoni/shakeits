@@ -1,9 +1,22 @@
-# Evaluating tsc-rs as the front end
+# Integrating tsc-rs
 
-Status: feasibility spike (research preview). This answers the open question
-"Fork tsc-rs or tsrs for the front end?" in [DESIGN.md](DESIGN.md) and README
-roadmap item 1. Nothing here changes how ShakeITS verifies code: the default
-workspace still parses with oxc.
+ShakeITS uses the pinned tsc-rs parser, binder and checker for the optional
+[typed front end](typed-frontend.md). The default build still uses oxc
+alone. Both modes lower contracts and supported bodies to the same proof IR.
+
+## Which mode to use
+
+| Command | What the compiler sees | Types used for verification |
+| --- | --- | --- |
+| `check` | No compiler process | Local TypeScript annotations and JSDoc |
+| `check --typecheck-contracts` | An isolated temporary copy with predicate checks | Local annotations and JSDoc |
+| `check --typed` | The original module with imports, then a predicate overlay | Checked signatures and explicit local types |
+| `check --project tsconfig.json` | One strict project, including aliases and the selected buffer | Same as `--typed` |
+
+A successful type check leaves proof obligations for Z3 or Lean. For
+example, TypeScript accepts an out-of-range array access in many projects.
+ShakeITS still asks for evidence that the index is in bounds.
+
 
 ## What tsc-rs is
 
@@ -133,41 +146,30 @@ cp crates/shakeits_tscheck/target/release/shakeits-tsc ~/.local/bin/   # or set 
 | C. Fork tsc-rs, add contract nodes to the scanner/parser/checker | yes | yes | yes, inherited | Highest. We would own a 17k-line parser inside an 862k-line machine-written port that rebases onto TypeScript every few weeks; verification then needs a new lowering from the Go-style AST (`ast`, `astdata`) instead of oxc's |
 | D. Fork or extend oxc's parser for contracts | yes | no (still needs A) | no | Medium. Parser is small and Rust-native, but oxc has no checker |
 
-## Recommendation
+## Current approach
 
-**Stay on oxc for parsing and verification, and use option A for type
-checking.** Concretely:
+The verifier now consumes compiler output across the process boundary.
+We use tsc-rs as a library inside the optional helper and pin its source
+revision. Its internal API gives access to actual checker identities and
+identifier spans. Parsing diagnostic text or matching the printed spelling
+of a type cannot distinguish a local alias from a built-in declaration.
 
-1. Keep `--typecheck-contracts` as an experimental flag; it gives the most
-   valuable part of "contracts are type-checked like any expression" for a
-   few hundred lines of code and no fork.
-2. Do not fork tsc-rs yet. The parts we would need (a contract node in the
-   parser, `result` binding in the checker) are small, but the maintenance
-   cost of carrying a patch set against a fast-moving 862k-line port is not,
-   and nothing in the verifier needs checker output today.
-3. Revisit a fork only if one of these becomes true: we need types from the
-   checker inside the verifier (for example to prove things about generics or
-   narrowing instead of requiring annotations), or users ask for editor
-   support strong enough that a proper LSP is worth owning.
+The release workflow builds `shakeits-tsc` separately for Linux x64/arm64
+musl, macOS arm64/x64 and Windows x64. Each archive includes its licenses,
+third-party notices and a matching SHA-256 sidecar. A missing build does
+not block publication of the core verifier. Install it with `shakeits update
+--with-tsc` or set `SHAKEITS_WITH_TSC=1` for the platform installers.
 
 ## Next steps
 
-1. ~~Make the helper easy to get.~~ Done: the release workflow builds
-   `shakeits-tsc` in separate, best-effort jobs (Linux x64/arm64 musl, macOS
-   arm64/x64, Windows x64) and uploads `shakeits-tsc-<target>.tar.gz` (`.zip` on
-   Windows) plus `.sha256` to the release; a failure there does not block the
-   release. `shakeits update --with-tsc` (or `SHAKEITS_WITH_TSC=1` for
-   `install.sh` / `install.ps1`) puts it next to `shakeits`, and `shakeits doctor`
-   reports whether it is found. Stripped and with LTO it is 29.8 MB (was 42 MB).
-   Open: build it on a schedule against upstream to notice breakage early.
-2. Resolve imported types using the project's module resolution settings.
-3. Measure latency for repeated checks from the editor before considering a
-   persistent TypeScript language service.
-4. Ask upstream (pingdotgg/ts-rust) whether a stable embedding API and
-   relaxed dependency pins are planned; both would turn option B into a
-   realistic path.
-5. Track upstream: re-run the spike when tsc-rs reaches 1.0 or when TypeScript
-   gets a native contracts/assertions proposal.
+1. Extend coverage of checked signatures and compare compiler and oxc
+   lowering before replacing the proof parser.
+2. Measure repeated checks in large editor projects. Each typed request
+   currently creates a fresh program for each pass. Reusing a compiler
+   service would require invalidation for every changed dependency.
+3. Evaluate a stable embedding API or a parser fork when upstream dependency
+   constraints and the cost of maintaining contract syntax are better understood.
+
 
 ## Risks
 
@@ -175,8 +177,8 @@ checking.** Concretely:
   the code) and moves with TypeScript 7 dev builds; behaviour and flags can
   change under us. The subprocess boundary and the `SHAKEITS_TSC` escape
   hatch limit the blast radius.
-- A 42 MB binary and a 2.5 minute cold build for one feature. Mitigated by
-  keeping it optional and out of the default workspace and CI.
+- The compiler adds significant binary size and build time. It has a
+  separate workspace and a dedicated integration workflow for relevant PRs.
 - Exact dependency pins make any in-process integration with other crates
   fragile.
 - The checker may report errors in synthetic code for reasons that have

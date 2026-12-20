@@ -13,6 +13,7 @@ mod update;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use shakeits_syntax::compiler as typed;
 use shakeits_syntax::ir::ContextStatus;
 use shakeits_syntax::prompts::context_prompt;
 use shakeits_syntax::strict::strict_findings;
@@ -61,6 +62,9 @@ OPTIONS (check):
                          is recursive or calls something that may not terminate
     --strict             also fail on TypeScript holes: any, `as` casts, non-null `!`,
                          @ts-ignore, eval, declare (see README, \"Strict mode\")
+    --typed              resolve imports and inferred signatures, then check contracts
+                         with the matching shakeits-tsc helper (experimental)
+    --project <CONFIG>   use a strict tsconfig.json for --typed (implies --typed)
     --typecheck-contracts
                          require boolean @requires/@ensures/@invariant in TS or JS
                          (experimental, needs `shakeits-tsc`; see docs/tsc-rs.md)
@@ -380,6 +384,8 @@ fn run_check(args: &[String]) -> ExitCode {
     let mut strict = cfg.strict.unwrap_or(false);
     let mut float = cfg.float.unwrap_or(false);
     let mut typecheck_contracts = cfg.typecheck_contracts.unwrap_or(false);
+    let mut typed = cfg.typed.unwrap_or(false);
+    let mut project = cfg.project.clone();
     let mut json = false;
     let mut files = Vec::new();
     let mut it = args.iter();
@@ -396,10 +402,19 @@ fn run_check(args: &[String]) -> ExitCode {
             "--strict" => strict = true,
             "--float" => float = true,
             "--typecheck-contracts" => typecheck_contracts = true,
+            "--typed" => typed = true,
+            "--project" => {
+                let Some(p) = it.next().filter(|s| !s.is_empty() && !s.starts_with("--")) else {
+                    eprintln!("error: --project needs a tsconfig path");
+                    return ExitCode::from(2);
+                };
+                project = Some(PathBuf::from(p));
+            }
             "--json" => json = true,
             f => files.push(f.to_string()),
         }
     }
+    typed |= project.is_some();
     let z3 = config::resolve_z3(z3_flag.as_deref(), &cfg);
     if files.is_empty() {
         eprint!("{USAGE}");
@@ -429,15 +444,43 @@ fn run_check(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let module = parse_module_as(&src, Lang::from_path(file));
         say!("{file}");
         let mut jfile = jsonout::FileReport::new(file);
+        let lang = Lang::from_path(file);
+        let module = if typed {
+            match typed::analyze(file.as_ref(), &src, lang, project.as_deref()) {
+                Ok(analysis) => {
+                    for issue in analysis.issues {
+                        say!(
+                            "  ✗ {file}:{}:{}: {}",
+                            issue.line,
+                            issue.column,
+                            issue.message
+                        );
+                        jfile
+                            .errors
+                            .push((issue.line.into(), Some(issue.column), issue.message));
+                        failed += 1;
+                    }
+                    analysis.module
+                }
+                Err(error) => {
+                    say!("  ! {file}: {error}");
+                    jfile.errors.push((1, None, error));
+                    failed += 1;
+                    json_files.push(jfile);
+                    continue;
+                }
+            }
+        } else {
+            parse_module_as(&src, lang)
+        };
         for e in &module.errors {
             say!("  ! {file}:{}: {}", e.line, e.message);
             jfile.errors.push((e.line as u64, None, e.message.clone()));
             failed += 1;
         }
-        if typecheck_contracts {
+        if typecheck_contracts && !typed {
             match typecheck::check_contracts(&src, Lang::from_path(file)) {
                 Ok(diags) => {
                     for d in diags {

@@ -7,7 +7,7 @@ name: Release
 # shared library) and both licenses, so no other install step is needed.
 #
 # Optional extra: the `shakeits-tsc` helper (tsc-rs, for
-# `shakeits check --typecheck-contracts`) is built by separate jobs and
+# `shakeits check --typed` and `--typecheck-contracts`) is built by separate jobs and
 # uploaded to the same release as shakeits-tsc-<target>.tar.gz (.zip on
 # Windows) + .sha256. It is best effort: if it fails to build, the main
 # release still goes out and the asset is simply missing.
@@ -275,6 +275,18 @@ jobs:
           printf '%s\n' "$out"
           [[ "$code" == 1 || "$code" == 2 ]]
           grep -q 'TS2322' <<< "$out"
+          printf 'function inc(n: number) { return n + 1; }\n' |
+            "$dir/shakeits-tsc$ext" --shakeits-facts --stdin "$f" > "$RUNNER_TEMP/facts.json"
+          python3 - "$RUNNER_TEMP/facts.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as src:
+              report = json.load(src)
+          assert report["version"] == 1 and not report["diagnostics"]
+          [file] = report["files"]
+          [fn] = file["functions"]
+          assert fn["name"] == "inc" and fn["returnType"] == "number"
+          assert fn["parameters"][0]["ty"] == "number"
+          PY
           grep -q 'TypeScript-NOTICE.txt' "$dir/NOTICE-tsc-rs.txt"
       - uses: actions/upload-artifact@v4
         with:

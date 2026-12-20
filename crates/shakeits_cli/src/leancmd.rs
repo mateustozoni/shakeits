@@ -9,8 +9,8 @@ use shakeits_verify::{ProofChecker, ProofStatus, ProofSummary, plan};
 
 pub const USAGE: &str = "\
 USAGE:
-    shakeits lean check [--require-lean] [--json] <DIR> <FILE>...
-    shakeits lean prove [--json] <DIR> <FILE>...
+    shakeits lean check [--require-lean] [--typed] [--json] <DIR> <FILE>...
+    shakeits lean prove [--typed] [--json] <DIR> <FILE>...
 
 Checks the Lean proofs in DIR (the Lake project `shakeits check --emit-lean` wrote)
 of each obligation of FILE...: the theorem statement must be exactly the one
@@ -22,6 +22,8 @@ The prove command tries arithmetic tactics on untouched exports in a trusted
 Lake project. Saves only checked proofs. Exits 1 for failed attempts, missing
 Lean or no automatic proofs. Hand-written proofs are left to lean check.
     --require-lean   also exit 1 when `lake` is missing (proofs would go unchecked)
+    --typed          use the compiler-resolved signatures used during export
+    --project FILE   use this strict tsconfig.json (implies --typed)
     --json           print one JSON document
 ";
 
@@ -39,11 +41,27 @@ pub fn run(args: &[String]) -> ExitCode {
         }
     };
     let mut require = false;
+    let (mut typed, mut project) = match crate::config::load() {
+        Ok((_, cfg)) => (cfg.typed.unwrap_or(false), cfg.project),
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let mut json = false;
     let mut pos = Vec::new();
-    for a in &args[1..] {
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
         match a.as_str() {
             "--require-lean" => require = true,
+            "--typed" => typed = true,
+            "--project" => {
+                let Some(p) = it.next().filter(|s| !s.is_empty() && !s.starts_with("--")) else {
+                    eprintln!("error: --project needs a tsconfig path");
+                    return ExitCode::from(2);
+                };
+                project = Some(p.into());
+            }
             "--json" => json = true,
             "--help" | "-h" => {
                 print!("{USAGE}");
@@ -78,7 +96,27 @@ pub fn run(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let module = parse_module_as(&src, Lang::from_path(file));
+        let lang = Lang::from_path(file);
+        let module = if typed || project.is_some() {
+            match crate::typed::analyze(Path::new(file), &src, lang, project.as_deref()) {
+                Ok(analysis) if analysis.issues.is_empty() => analysis.module,
+                Ok(analysis) => {
+                    errors.extend(
+                        analysis
+                            .issues
+                            .into_iter()
+                            .map(|d| format!("{file}:{}:{}: {}", d.line, d.column, d.message)),
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    errors.push(format!("{file}: {e}"));
+                    continue;
+                }
+            }
+        } else {
+            parse_module_as(&src, lang)
+        };
         if !json {
             println!("{file}");
         }

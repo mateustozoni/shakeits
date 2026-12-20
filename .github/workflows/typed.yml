@@ -1,0 +1,57 @@
+name: Typed front end
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/typed.yml
+      - .github/workflows/release.yml
+      - crates/shakeits_tscheck/**
+      - crates/shakeits_syntax/src/**
+      - crates/shakeits_cli/src/**
+      - crates/shakeits_mcp/src/**
+      - examples/typed/**
+      - scripts/check-typed*.mjs
+      - third_party/tsc-rs
+
+permissions:
+  contents: read
+
+jobs:
+  typed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '3'
+      HELPER: crates/shakeits_tscheck/Cargo.toml
+    steps:
+      - uses: actions/checkout@v4
+      - run: git submodule update --init --depth 1 third_party/tsc-rs
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            crates/shakeits_tscheck -> target
+          key: typed
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Z3
+        run: |
+          python3 -m venv "$RUNNER_TEMP/z3"
+          "$RUNNER_TEMP/z3/bin/pip" install --quiet z3-solver==5.5.0.0
+          echo "$RUNNER_TEMP/z3/bin" >> "$GITHUB_PATH"
+      - name: Check the separate compiler workspace
+        run: |
+          cargo fmt --manifest-path "$HELPER" --check
+          cargo clippy --locked --manifest-path "$HELPER" --all-targets -- -D warnings
+          cargo test --locked --manifest-path "$HELPER" -- --test-threads=2
+      - name: Exercise CLI, Lean export, LSP and MCP with the pinned compiler
+        run: |
+          cargo build --locked --manifest-path "$HELPER"
+          cargo build --locked -p shakeits_cli -p shakeits_mcp
+          node --test scripts/check-typed*.mjs

@@ -386,6 +386,28 @@ ativar a opção na CLI e no editor. Essa checagem experimental requer
 como `SHAKEITS_TSC=tsc`. Algumas versões podem vir sem o auxiliar. Veja
 [como a checagem difere da prova](docs/tsc-rs.md#checking-contracts).
 
+### Verificar com os tipos do projeto TypeScript
+
+Com o `shakeits-tsc` da mesma versão instalado, rode o [exemplo de dois
+arquivos](examples/typed/measure.sts) na raiz do repositório.
+
+```sh
+shakeits check --typed examples/typed/measure.sts
+shakeits check --project examples/typed/tsconfig.json examples/typed/measure.sts
+```
+
+O compilador resolve o tipo `Readings` importado e infere os tipos de retorno.
+O ShakeITS confere os contratos em memória. Em seguida, pede ao Z3 que prove
+que o acesso ao array é seguro e que os dois resultados satisfazem seus
+contratos. Erros de tipo interrompem a verificação. A opção `--project` ativa
+`--typed` com as configurações estritas e os caminhos de importação do projeto.
+
+Na seção `[check]` de `shakeits.toml`, use `typed = true` ou
+`project = "tsconfig.json"`. A CLI, os comandos do Lean e o editor usam
+essas configurações. No MCP, passe `typed` ou `project` como argumento às
+ferramentas de verificação e de Lean. Esse modo experimental exige o auxiliar
+do ShakeITS. Veja [tipos aceitos, limites e arquivos não salvos](docs/typed-frontend.md).
+
 `shakeits build` apaga as linhas de contrato substituindo-as por espaços em
 branco, em vez de removê-las, então os números de linha da saída `.ts` batem
 com o código `.sts` e nenhum source map é necessário.
@@ -581,8 +603,8 @@ Ao revisar uma prova, leve em conta as hipóteses a seguir.
   [análise com oxc](docs/DESIGN.md) acompanha expressões de várias linhas
   e ignora anotações aparentes em strings, templates e comentários.
   O `build` rejeita anotações inválidas ou fora de lugar.
-- Rode também o TypeScript no projeto completo. A opção experimental
-  `--typecheck-contracts` checa os predicados em um arquivo separado.
+- Rode também o TypeScript do projeto. A opção `--typecheck-contracts` checa
+  os predicados isoladamente. Para imports, use o [modo com os tipos do projeto](#verificar-com-os-tipos-do-projeto-typescript).
 - Uma função marcada para verificação que acaba ignorada faz o comando falhar.
   Funções auxiliares que recebem ou retornam objetos ou arrays também precisam
   ser verificadas.
@@ -590,10 +612,10 @@ Ao revisar uma prova, leve em conta as hipóteses a seguir.
 
 ## Roteiro
 
-1. Usar mais informações do compilador TypeScript nas provas. O servidor
-   [LSP](README.md#editor-lsp) e a opção `--typecheck-contracts` já cobrem
-   predicados de funções, classes e laços. Veja a
-   [avaliação do tsc-rs](docs/tsc-rs.md).
+1. Ampliar o [uso dos tipos do projeto](docs/typed-frontend.md) para além
+   das assinaturas de funções de nível superior. O compilador já resolve
+   imports, infere tipos de retorno e checa contratos no módulo original.
+   Veja os [próximos passos de integração e desempenho no editor](docs/tsc-rs.md).
 2. ~~Modo estrito que rejeita `any`, casts e outros buracos nos tipos do TypeScript.~~
    Feito: veja [Modo estrito](#modo-estrito).
 3. ~~Strings, objetos, registros imutáveis e números IEEE 754.~~ Veja

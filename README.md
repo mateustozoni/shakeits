@@ -551,6 +551,28 @@ in the CLI and editor. This experimental check needs `shakeits-tsc`
 `SHAKEITS_TSC=tsc`. A release may lack the optional helper. See
 [how this differs from verification](docs/tsc-rs.md#checking-contracts).
 
+### Verify with TypeScript project types
+
+With the matching `shakeits-tsc` installed, try the [two-file example](examples/typed/measure.sts)
+from the repository root.
+
+```sh
+shakeits check --typed examples/typed/measure.sts
+shakeits check --project examples/typed/tsconfig.json examples/typed/measure.sts
+```
+
+The compiler resolves `Readings` from another module and infers the return
+types. ShakeITS checks the contracts in memory, then asks Z3 to prove the
+array access is safe and both results meet their specifications. Type errors
+stop verification. `--project` implies `--typed` and uses the project's
+strict settings, module resolution and path aliases.
+
+In `shakeits.toml`, set `typed = true` or `project = "tsconfig.json"` under
+`[check]`. The CLI, Lean commands and editor understand these settings. The
+MCP check and Lean tools accept `typed` or `project` as input. This experimental
+mode needs ShakeITS's own compiler helper. See [supported types, project
+limits and unsaved files](docs/typed-frontend.md).
+
 `shakeits build` blanks the contract lines out instead of deleting them, so line
 numbers in the `.ts` output match the `.sts` source and no source map is needed.
 
@@ -620,8 +642,8 @@ one on `PATH` (or set `SHAKEITS_Z3`).
 
 `shakeits lsp` is a Language Server over stdio. It runs the same check as
 `shakeits check` on the text in your editor (settings from the `shakeits.toml`
-above the file: `[z3]`, `[check] strict`, `float`, `require_context`, and
-`typecheck_contracts` for `--typecheck-contracts`) and publishes diagnostics on
+above the file, including `[z3]` and the `[check]` options `strict`, `float`,
+`require_context`, `typed`, `project` and `typecheck_contracts`) and publishes diagnostics on
 open, on save, and, after a pause, while you type:
 
 - a failed obligation is an Error on its line, with the counterexample in the
@@ -832,8 +854,8 @@ Check these assumptions when reviewing a proof.
 - Start each `.sts` tag on its own line. [The oxc pre-pass](docs/DESIGN.md)
   follows multiline expressions and ignores tag text in strings, template
   literals and comments. `build` rejects malformed or misplaced annotations.
-- Run the TypeScript compiler on your project too. The optional
-  `--typecheck-contracts` checks predicates in a separate file.
+- Run the project's own TypeScript compiler too. `--typecheck-contracts`
+  checks predicates in isolation. For imports, use [typed mode](#verify-with-typescript-project-types).
 - A skipped function makes the check fail. A helper that handles arrays or
   objects must also opt in so the verifier can check for aliasing and mutation.
 - Without `@decreases`, the postcondition holds *if* the function returns.
@@ -841,11 +863,10 @@ Check these assumptions when reviewing a proof.
 
 ## Roadmap
 
-1. Bring more compiler type information into verification. The
-   [editor integration](#editor-lsp) and experimental `--typecheck-contracts`
-   already support function, class and loop predicates. The
-   [front-end evaluation](docs/tsc-rs.md) explains the current split between
-   oxc and the optional tsc-rs checker.
+1. Extend the [typed front end](docs/typed-frontend.md) beyond top-level
+   signatures. The compiler already resolves imports, infers return types
+   and checks contracts in the original module. The [design notes](docs/tsc-rs.md)
+   describe the remaining work on lowering and editor performance.
 2. ~~Strict mode that rejects `any`, casts and other holes in TypeScript's types.~~
    Done: see [Strict mode](#strict-mode).
 3. ~~Strings, objects and immutable records; IEEE 754 numbers.~~ Done: see
