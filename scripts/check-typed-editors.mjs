@@ -244,8 +244,19 @@ test('LSP rechecks unsaved imports together and restores disk types on close', a
     const predicate = await pair(5);
     assert.match(errorsOf(predicate.get(units))[0].message, /TS2339.*missing/);
     assert.deepEqual(await lenses(uri), []);
-    send(change(units, 6, number));
-    await invalidLength(6);
+    // This export type-checks but cannot be lowered. Preserve the owning
+    // document's error and tell its peer why its proof lenses disappeared.
+    send(change(units, 6, label + '\n/** @ensures result === n */\nexport default (n: number) => n;'));
+    const unsupported = await pair(6);
+    const [problem] = errorsOf(unsupported.get(units));
+    assert.equal(problem.code, 'unsupported');
+    assert.match(problem.message, /default exports/);
+    assert.equal(problem.range.start.line, 1);
+    assert.ok(unsupported.get(uri).some(d => d.message.includes('units.ts:2')));
+    assert.deepEqual(await lenses(uri), []);
+    assert.deepEqual(await lenses(units), []);
+    send(change(units, 7, number));
+    await invalidLength(7);
 
     const close = frame('textDocument/didClose', { textDocument: { uri: units } });
     send(close);

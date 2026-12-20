@@ -323,5 +323,14 @@ fn analyze_inputs(config: &Path, mut inputs: Vec<Input>) -> Result<Vec<CheckedSo
         check_group(&helper, config, &mut files, &[i])?;
     }
     let checked = files.iter().all(|f| f.issues.is_empty());
-    Ok(files.into_iter().map(|f| f.finish(checked)).collect())
+    let mut sources: Vec<_> = files.into_iter().map(|f| f.finish(checked)).collect();
+    // Lowering can fail even when TypeScript accepted every predicate.
+    // Keep all original diagnostics, but expose no functions for proof or
+    // export until the whole selection is valid, regardless of input order.
+    if sources.iter().any(|s| !s.analysis.module.errors.is_empty()) {
+        for source in &mut sources {
+            source.analysis.module.functions.clear();
+        }
+    }
+    Ok(sources)
 }
