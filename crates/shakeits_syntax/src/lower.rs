@@ -388,9 +388,9 @@ fn literal_type(l: &ast::TSLiteral<'_>, line: Line) -> R<Ty> {
         }
     };
     match l {
-        ast::TSLiteral::StringLiteral(s) => Ok(Ty::Lits(vec![Lit::Str(String::from_utf16_lossy(
-            &s.value.encode_utf16().collect::<Vec<_>>(),
-        ))])),
+        ast::TSLiteral::StringLiteral(s) => {
+            Ok(Ty::Lits(vec![Lit::Str(s.value.encode_utf16().collect())]))
+        }
         ast::TSLiteral::NumericLiteral(n) => int(n.value),
         ast::TSLiteral::UnaryExpression(u)
             if u.operator == UnaryOperator::UnaryNegation
@@ -593,10 +593,15 @@ fn jsdoc_ty(t: &str, line: Line) -> R<Ty> {
         }
         return make_union(members, nulls, line);
     }
-    for q in ['"', '\''] {
-        if let Some(lit) = t.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
-            return Ok(Ty::Lits(vec![Lit::Str(lit.to_string())]));
-        }
+    if t.starts_with(['"', '\'']) {
+        // Let the same parser decode escapes in JSDoc and TypeScript.
+        let allocator = Allocator::default();
+        let Ok(Expression::StringLiteral(lit)) =
+            Parser::new(&allocator, t, SourceType::ts()).parse_expression()
+        else {
+            return err(line, "invalid JSDoc string literal type");
+        };
+        return Ok(Ty::Lits(vec![Lit::Str(lit.value.encode_utf16().collect())]));
     }
     if let Ok(n) = t.parse::<i64>() {
         return Ok(Ty::Lits(vec![Lit::Int(n)]));

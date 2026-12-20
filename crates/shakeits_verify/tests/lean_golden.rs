@@ -64,6 +64,37 @@ fn every_example_obligation_translates() {
 }
 
 #[test]
+fn lean_keeps_utf16_literal_type_distinct_from_the_replacement_character() {
+    for (lang, src) in [
+        (
+            Lang::ShakeTs,
+            r#"@ensures result === "\uFFFD"
+const typed = (x: "\uD800"): string => x;"#,
+        ),
+        (
+            Lang::JavaScript,
+            r#"/**
+ * @param {"\uD800"} x
+ * @returns {string}
+ * @ensures result === "\uFFFD"
+ */
+function typed(x) { return x; }"#,
+        ),
+    ] {
+        let module = parse_module_as(src, lang);
+        assert!(module.errors.is_empty(), "{:?}", module.errors);
+        let obs = plan(&module).remove(0).obligations.unwrap();
+        assert_eq!(obs.len(), 1);
+        let lean = to_lean(&obs[0], "typed_1", "").unwrap();
+        assert!(lean.contains("(h1 : (p_x = ([55296] : List ℕ)))"), "{lean}");
+        assert!(
+            lean.contains(": (p_x = ([65533] : List ℕ)) := by"),
+            "{lean}"
+        );
+    }
+}
+
+#[test]
 fn lean_string_smoke_covers_utf16_and_search() {
     let src = include_str!("../../../examples/lean_strings.sts");
     let module = parse_module_as(src, Lang::ShakeTs);

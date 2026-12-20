@@ -681,7 +681,10 @@ mod tests {
         assert_eq!(ps[3].1, ir::Ty::Optional(Box::new(ir::Ty::Number)));
         assert_eq!(
             ps[1].1,
-            ir::Ty::Lits(vec![ir::Lit::Str("u".into()), ir::Lit::Str("v".into())])
+            ir::Ty::Lits(vec![
+                ir::Lit::Str(vec![b'u' as u16]),
+                ir::Lit::Str(vec![b'v' as u16]),
+            ])
         );
         assert_eq!(
             ps[2].1,

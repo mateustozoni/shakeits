@@ -143,8 +143,11 @@ lets recursion through, at the price of proving partial correctness only.
   characters `<= 0xFFFF` with a regular-expression membership fact. Under that
   restriction a code point is a code unit, so `str.len`, `str.at`,
   `str.indexof`, `str.prefixof` and the others agree with `.length`,
-  `charAt`, `indexOf`, `startsWith`. Consequences: lone surrogates are legal
-  values (as in JS); no normalisation or locale comparison is modelled;
+  `charAt`, `indexOf`, `startsWith`. Lone surrogates are legal values (as
+  in JS). TypeScript and JSDoc string literal types, including discriminant
+  tags, preserve the same units as expressions. For example, `"\uD800"` and
+  `"\uFFFD"` remain distinct in the type, SMT and Lean. No normalisation or
+  locale comparison is modelled.
   `<`/`>` compare by code unit, as JS does. Counterexamples print characters as
   `\u{..}` escapes.
 - **A17. Out-of-range string access is an obligation, not `""`/`undefined`.**
