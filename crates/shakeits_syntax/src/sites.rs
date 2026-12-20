@@ -13,6 +13,7 @@ use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
 
 use crate::{Lang, LineIndex, contracts};
+use std::collections::HashSet;
 
 /// A function with contracts, as source text.
 #[derive(Clone, Debug)]
@@ -27,7 +28,9 @@ pub struct ContractSite {
     /// `(clause text, 1-based line of the clause)`.
     pub requires: contracts::Clauses,
     pub ensures: contracts::Clauses,
-    pub(crate) inferred_return: String,
+    /// Instantiation arguments in the function's scope, e.g. `<T, U>`.
+    pub(crate) type_args: String,
+    pub(crate) arrow: bool,
     pub(crate) position: Position,
 }
 
@@ -55,6 +58,21 @@ pub struct Sites {
     pub ts_source: String,
     pub sites: Vec<ContractSite>,
     pub(crate) invariants: Vec<InvariantSite>,
+    pub(crate) reserved_aliases: HashSet<String>,
+}
+
+// A textual search would miss a parameter written with a Unicode escape.
+// Use the parser's decoded binding names, including declarations later in
+// the function body that also shadow an alias at its entry.
+#[derive(Default)]
+struct ReservedAliases(HashSet<String>);
+
+impl<'a> Visit<'a> for ReservedAliases {
+    fn visit_binding_identifier(&mut self, id: &BindingIdentifier<'a>) {
+        if id.name.starts_with("__shakeits_fn_") {
+            self.0.insert(id.name.to_string());
+        }
+    }
 }
 
 /// A borrowed view of either function syntax. Keep the original identifier,
@@ -171,7 +189,6 @@ impl Collector<'_> {
             .strip_prefix('(')
             .and_then(|p| p.strip_suffix(')'))
             .unwrap_or(params);
-        let receiver = if class.is_some() { "this." } else { "" };
         // Use an instantiation expression rather than erasing T to unknown.
         let args = types
             .as_ref()
@@ -196,11 +213,8 @@ impl Collector<'_> {
                 .map(|r| slice(r.type_annotation.span()).to_owned()),
             requires: c.requires,
             ensures: c.ensures,
-            inferred_return: if class.is_some() && name == "constructor" {
-                "this".into()
-            } else {
-                format!("ReturnType<typeof {receiver}{name}{args}>")
-            },
+            type_args: args,
+            arrow: f.arrow,
             position,
         });
     }
@@ -325,9 +339,14 @@ pub fn contract_sites(source: &str, lang: Lang) -> Sites {
             }
         }
     }
+    let mut aliases = ReservedAliases::default();
+    if !collector.sites.is_empty() && (src.contains("__shakeits_fn_") || src.contains("\\u")) {
+        aliases.visit_program(&ret.program);
+    }
     Sites {
         sites: collector.sites,
         invariants: collector.invariants,
         ts_source: stripped.source,
+        reserved_aliases: aliases.0,
     }
 }

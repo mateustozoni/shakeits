@@ -173,6 +173,47 @@ test('an imported alias on a const arrow reaches Z3', t => {
   assert.deepEqual(readdirSync(dir).sort(), ['bad.ts', 'types.ts']);
 });
 
+test('inferred record returns resolve outside the result parameter and other shadowing bindings', t => {
+  const dir = project(t, {
+    'types.ts': 'export type Point = {x: number};',
+    'copy.ts': [
+      'import type {Point} from "./types";',
+      'export type ReturnType<T> = {wrong: T};',
+      '/** @ensures result.x === 0 */',
+      'export function result(\\u005f_shakeits_fn_0: Point) {return {x: 0};}',
+      '/** @ensures result.x === echo.x */',
+      'export const echo = (echo: Point) => ({x: echo.x});',
+    ].join('\n'),
+    'annotations.ts': [
+      'import type {Point} from "./types";',
+      'const result = {x: 0};',
+      '/** @ensures result.x === p.x */',
+      'export function copy(p: Point): typeof result {return {x: p.x};}',
+      '/** @ensures result.x === p.x */',
+      'export const wider: (p: Point) => unknown = (p: Point): typeof result => ({x: p.x});',
+    ].join('\n'),
+    'copy.mjs': [
+      '/** @param {import("./types").Point} p',
+      ' * @ensures result.x === p.x */',
+      'export function result(p) {return {x: p.x};}',
+    ].join('\n'),
+    'typo.js': [
+      '/** @param {import("./types").Point} echo',
+      ' * @ensures result.missing === echo.x */',
+      'export function echo(echo) {return {x: echo.x};}',
+    ].join('\n'),
+  });
+  const good = run(dir, ['check', '--typed', 'copy.ts', 'copy.mjs', 'annotations.ts']);
+  assert.equal(good.summary.proved, 5);
+  assert.equal(good.summary.skipped, 0);
+  const bad = run(dir, ['check', '--typed', 'typo.js'], 1);
+  const { errors, functions } = bad.files[0];
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /TS2339.*missing/);
+  assert.deepEqual([errors[0].line, errors[0].column], [2, 20]);
+  assert.deepEqual(functions, []);
+});
+
 test('report the contract typo in UTF-16 without running proofs against it', t => {
   const clause = ' * @ensures "😀" === "😀" && result.lenght === s.length';
   const dir = project(t, {
