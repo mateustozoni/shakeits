@@ -102,9 +102,21 @@ fn tool_list() -> Value {
         let props = &mut schema["properties"];
         props["typed"] = json!({"type": "boolean", "description": "Use shakeits-tsc to resolve imports and inferred signatures and check contracts before verification. Defaults to false."});
         props["project"] = json!({"type": "string", "minLength": 1, "description": "Path to a strict tsconfig.json. Implies typed and requires path, even for inline source."});
+        props["buffers"] = json!({
+            "type": "array", "minItems": 1,
+            "description": "Additional unsaved project roots for type resolution. Requires project and path. Paths are relative to the server's working directory. Only the main path supplies proof obligations.",
+            "items": {
+                "type": "object", "required": ["path", "source"], "additionalProperties": false,
+                "properties": {
+                    "path": {"type": "string", "minLength": 1, "description": "Distinct source path. Its extension determines the language."},
+                    "source": {"type": "string", "description": "Complete unsaved source text."}
+                }
+            }
+        });
         props["source"]["description"] = json!(
             "Inline text. In typed mode, path supplies its location for imports without reading or writing the source file. Without path, the virtual file is __shakeits_mcp.sts, .ts or .js in the working directory."
         );
+        schema["dependentRequired"] = json!({"buffers": ["project", "path"]});
         schema
     };
     let solver = json!({
@@ -208,6 +220,33 @@ type ToolResult = Result<(String, Option<Value>), String>;
 struct TypedInput<'a> {
     input: Input,
     project: Option<&'a Path>,
+    buffers: Vec<(String, String, Lang)>,
+}
+
+fn extra_buffers(value: &Value) -> Result<Vec<(String, String, Lang)>, String> {
+    let buffers = value
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or("`buffers` must be a nonempty array of {path, source} objects")?;
+    let mut inputs = Vec::with_capacity(buffers.len());
+    for (index, item) in buffers.iter().enumerate() {
+        let path = item
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|p| !p.trim().is_empty())
+            .ok_or_else(|| format!("`buffers[{index}].path` must be a nonempty file path"))?;
+        let source = item
+            .get("source")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("`buffers[{index}].source` must be a string"))?;
+        if item.as_object().is_some_and(|obj| obj.len() != 2) {
+            return Err(format!(
+                "`buffers[{index}]` accepts only `path` and `source`"
+            ));
+        }
+        inputs.push((path.to_owned(), source.to_owned(), Lang::from_path(path)));
+    }
+    Ok(inputs)
 }
 
 /// A typed inline buffer can live at a real source path. The path anchors
@@ -217,6 +256,13 @@ fn typed_input(args: &Value) -> Result<Option<TypedInput<'_>>, String> {
         None => None,
         Some(Value::String(p)) if !p.trim().is_empty() => Some(Path::new(p)),
         Some(_) => return Err("`project` must be a nonempty tsconfig path".into()),
+    };
+    let buffers = match args.get("buffers") {
+        None => Vec::new(),
+        Some(_) if project.is_none() => {
+            return Err("`buffers` requires `project` and `path`".into());
+        }
+        Some(value) => extra_buffers(value)?,
     };
     match args.get("typed") {
         None | Some(Value::Bool(false)) if project.is_none() => return Ok(None),
@@ -253,7 +299,32 @@ fn typed_input(args: &Value) -> Result<Option<TypedInput<'_>>, String> {
         Some(_) => return Err("`source` must be a string".into()),
         None => load(args)?,
     };
-    Ok(Some(TypedInput { input, project }))
+    Ok(Some(TypedInput {
+        input,
+        project,
+        buffers,
+    }))
+}
+
+// The compiler may report only the files with errors, including a dependency
+// outside the supplied buffers. Collect all diagnostics before selecting the
+// main module. Never substitute the first returned file for the requested one.
+fn analyses(
+    input: &Input,
+    project: Option<&Path>,
+    mut buffers: Vec<(String, String, Lang)>,
+) -> Result<Vec<(String, compiler::Analysis)>, String> {
+    if let Some(config) = project
+        && !buffers.is_empty()
+    {
+        buffers.insert(0, (input.label.clone(), input.src.clone(), input.lang));
+        return Ok(compiler::analyze_buffers(config, buffers)?
+            .into_iter()
+            .map(|f| (f.path, f.analysis))
+            .collect());
+    }
+    let analysis = compiler::analyze(Path::new(&input.label), &input.src, input.lang, project)?;
+    Ok(vec![(input.label.clone(), analysis)])
 }
 
 fn verify(name: &str, args: &Value) -> ToolResult {
@@ -262,12 +333,29 @@ fn verify(name: &str, args: &Value) -> ToolResult {
     } else {
         Some(args["dir"].as_str().ok_or("Lean tools need `dir`")?)
     };
-    let (i, module) = if let Some(TypedInput { input, project }) = typed_input(args)? {
-        let analysis = compiler::analyze(Path::new(&input.label), &input.src, input.lang, project)
-            .map_err(|e| format!("{}: {e}", input.label))?;
-        if !analysis.issues.is_empty() || !analysis.module.errors.is_empty() {
-            return Ok(typed_failure(name, args, &input, &analysis));
+    let (i, module) = if let Some(TypedInput {
+        input,
+        project,
+        buffers,
+    }) = typed_input(args)?
+    {
+        let files =
+            analyses(&input, project, buffers).map_err(|e| format!("{}: {e}", input.label))?;
+        if files
+            .iter()
+            .any(|(_, a)| !a.issues.is_empty() || !a.module.errors.is_empty())
+        {
+            return Ok(typed_failure(name, args, &input, &files));
         }
+        let (_, analysis) = files
+            .into_iter()
+            .find(|(path, _)| *path == input.label)
+            .ok_or_else(|| {
+                format!(
+                    "{}: missing compiler analysis for the requested path",
+                    input.label
+                )
+            })?;
         (input, analysis.module)
     } else {
         let input = load(args)?;
@@ -286,21 +374,29 @@ fn typed_failure(
     name: &str,
     args: &Value,
     input: &Input,
-    analysis: &compiler::Analysis,
+    files: &[(String, compiler::Analysis)],
 ) -> (String, Option<Value>) {
     let file = &input.label;
     let mut text = file.to_string();
     let mut errors = Vec::new();
-    for e in &analysis.issues {
-        text.push_str(&format!(
-            "\n  ✗ {file}:{}:{}: {}",
-            e.line, e.column, e.message
-        ));
-        errors.push(json!({"line": e.line, "column": e.column, "message": e.message}));
-    }
-    for e in &analysis.module.errors {
-        text.push_str(&format!("\n  ! {file}:{}: {}", e.line, e.message));
-        errors.push(json!({"line": e.line, "message": e.message}));
+    for (path, analysis) in files {
+        let start = errors.len();
+        for e in &analysis.issues {
+            text.push_str(&format!(
+                "\n  ✗ {path}:{}:{}: {}",
+                e.line, e.column, e.message
+            ));
+            errors.push(json!({"line": e.line, "column": e.column, "message": e.message}));
+        }
+        for e in &analysis.module.errors {
+            text.push_str(&format!("\n  ! {path}:{}: {}", e.line, e.message));
+            errors.push(json!({"line": e.line, "message": e.message}));
+        }
+        if args.get("buffers").is_some() {
+            for error in &mut errors[start..] {
+                error["path"] = json!(path);
+            }
+        }
     }
     let mut report = json!({"file": file, "ok": false, "errors": errors});
     if name == "shakeits_check" {
@@ -760,8 +856,19 @@ mod tests {
             ) {
                 assert_eq!(props["typed"]["type"], "boolean");
                 assert_eq!(props["project"]["type"], "string");
+                assert_eq!(props["buffers"]["type"], "array");
+                assert_eq!(props["buffers"]["minItems"], 1);
+                assert_eq!(
+                    props["buffers"]["items"]["required"],
+                    json!(["path", "source"])
+                );
+                assert_eq!(
+                    tool["inputSchema"]["dependentRequired"]["buffers"],
+                    json!(["project", "path"])
+                );
             } else {
                 assert!(props.get("typed").is_none() && props.get("project").is_none());
+                assert!(props.get("buffers").is_none());
             }
         }
     }
@@ -774,6 +881,26 @@ mod tests {
         assert_eq!(typed.input.src, "new text");
         assert_eq!(typed.input.lang, Lang::JavaScript);
         assert_eq!(typed.project, Some(Path::new("configs/tsconfig.json")));
+        assert!(typed.buffers.is_empty());
+        let mut args = args;
+        args["buffers"] = json!([
+            {"path":"lib/first.sts","source":"type N = number;"},
+            {"path":"lib/second.mts","source":""},
+            {"path":"lib/third.cjs","source":"// JS"}
+        ]);
+        let typed = typed_input(&args).unwrap().unwrap();
+        assert_eq!(
+            typed.buffers,
+            [
+                (
+                    "lib/first.sts".into(),
+                    "type N = number;".into(),
+                    Lang::ShakeTs
+                ),
+                ("lib/second.mts".into(), String::new(), Lang::TypeScript),
+                ("lib/third.cjs".into(), "// JS".into(), Lang::JavaScript),
+            ]
+        );
         for lang in ["sts", "ts", "js"] {
             let args = json!({"source": "", "lang": lang, "typed": true});
             let typed = typed_input(&args).unwrap().unwrap();
@@ -786,6 +913,31 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn project_buffers_require_a_project_path_and_explicit_source_text() {
+        let mut args = json!({"source":"", "buffers":[{"path":"extra.ts","source":""}]});
+        assert!(typed_input(&args).is_err());
+        args["project"] = json!("tsconfig.json");
+        assert!(typed_input(&args).is_err());
+        args["path"] = json!("target.sts");
+        for invalid in [
+            json!(null),
+            json!({}),
+            json!([]),
+            json!([null]),
+            json!([{"path":"  ", "source":""}]),
+            json!([{"path":"lib.ts"}]),
+            json!([{"path":"lib.ts", "source":42}]),
+            json!([{"path":"lib.ts", "source":"", "lang":"js"}]),
+        ] {
+            args["buffers"] = invalid;
+            assert!(
+                matches!(typed_input(&args), Err(msg) if msg.contains("buffers")),
+                "{args}"
+            );
+        }
     }
 
     #[test]
@@ -834,12 +986,13 @@ mod tests {
         };
         let args = json!({"typed": true, "source": "let n: any = 0;", "lang": "ts", "strict": true, "lean": true, "lean_all": true});
         let i = typed_input(&args).unwrap().unwrap().input;
+        let files = [(i.label.clone(), analysis)];
         for name in [
             "shakeits_check",
             "shakeits_lean_check",
             "shakeits_lean_prove",
         ] {
-            let (text, structured) = typed_failure(name, &args, &i, &analysis);
+            let (text, structured) = typed_failure(name, &args, &i, &files);
             let report = structured.unwrap();
             assert!(text.contains("__shakeits_mcp.ts:2:17: TS2551"));
             assert!(text.contains("__shakeits_mcp.ts:4:31: TS2339"));
