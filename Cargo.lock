@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "shakeits_cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde_json",
  "shakeits_syntax",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "shakeits_mcp"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde_json",
  "shakeits_syntax",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "shakeits_syntax"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "shakeits_verify"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "shakeits_syntax",
 ]

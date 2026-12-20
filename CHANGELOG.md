@@ -4,6 +4,28 @@ ShakeITS is a research preview: expect breaking changes between minor versions.
 
 ## Unreleased
 
+## 0.7.0
+
+- **Recheck earlier proofs involving block-local names.** A declaration
+  inside a block, switch arm or loop could incorrectly affect a later
+  read of the same name. Locals and array ownership now expire on scope
+  exit, including loop exits and updates.
+- In typed bodies, the compiler identifies each variable's declaration.
+  ShakeITS checks both ends of the reference and the original initializer
+  before using a primitive module constant. In [fees.sts](examples/typed/fees.sts)
+  the inner fee is 7 and the outer fee is 3. Expecting 14 instead of 10
+  now produces a counterexample. Verified calls assume the module has
+  finished initializing.
+- Run `shakeits check --project tsconfig.json` to verify TypeScript and
+  checked JavaScript roots. Pass explicit paths to check selected files
+  together, including native files that import types from each other.
+- The editor checks unsaved buffers in the same project together. The MCP
+  check and Lean tools accept additional project `buffers`. Diagnostics
+  track the affected source even when only one file was selected.
+- Project errors in the implementation, predicates or module lowering
+  block proof work and Lean/SMT exports for the selection. See the
+  [project examples and limits](docs/typed-frontend.md).
+
 ## 0.6.0
 
 - `check --typed` and `check --project tsconfig.json` use a pinned TypeScript
