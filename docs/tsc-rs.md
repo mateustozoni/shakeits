@@ -11,7 +11,7 @@ alone. Both modes lower contracts and supported bodies to the same proof IR.
 | `check` | No compiler process | Local TypeScript annotations and JSDoc |
 | `check --typecheck-contracts` | An isolated temporary copy with predicate checks | Local annotations and JSDoc |
 | `check --typed` | The original module with imports, then a predicate overlay | Checked signatures and explicit local types |
-| `check --project tsconfig.json` | One strict project, including aliases and the selected buffer | Same as `--typed` |
+| `check --project tsconfig.json` | One strict project with aliases and all selected roots in memory | Same as `--typed` |
 
 A successful type check leaves proof obligations for Z3 or Lean. For
 example, TypeScript accepts an out-of-range array access in many projects.

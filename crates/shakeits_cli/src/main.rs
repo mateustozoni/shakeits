@@ -4,6 +4,7 @@ mod config;
 mod doctor;
 mod fill;
 mod init;
+mod inputs;
 mod jsonout;
 mod leancmd;
 mod lsp;
@@ -17,7 +18,7 @@ use shakeits_syntax::compiler as typed;
 use shakeits_syntax::ir::ContextStatus;
 use shakeits_syntax::prompts::context_prompt;
 use shakeits_syntax::strict::strict_findings;
-use shakeits_syntax::{Lang, parse_for_context, parse_module_as, stamp_contexts, try_build};
+use shakeits_syntax::{Lang, parse_for_context, stamp_contexts, try_build};
 use shakeits_verify::{ProofStatus, Verdict, check, plan_with};
 
 const USAGE: &str = "\
@@ -25,6 +26,8 @@ shakeits: prove TypeScript/JavaScript functions meet their contracts (research p
 
 USAGE:
     shakeits check [OPTIONS] <FILE>...   verify every function that has a contract
+    shakeits check --project <CONFIG> [FILE]...
+                                        check selected files or all configured roots
     shakeits context [OPTIONS] <FILE>...
                                         list each function's @context: missing, unstamped,
                                         fresh, or stale (code changed since it was written)
@@ -64,7 +67,8 @@ OPTIONS (check):
                          @ts-ignore, eval, declare (see README, \"Strict mode\")
     --typed              resolve imports and inferred signatures, then check contracts
                          with the matching shakeits-tsc helper (experimental)
-    --project <CONFIG>   use a strict tsconfig.json for --typed (implies --typed)
+    --project <CONFIG>   use a strict tsconfig.json (implies --typed). With no
+                         files, check its TypeScript and JavaScript roots
     --typecheck-contracts
                          require boolean @requires/@ensures/@invariant in TS or JS
                          (experimental, needs `shakeits-tsc`; see docs/tsc-rs.md)
@@ -415,7 +419,7 @@ fn run_check(args: &[String]) -> ExitCode {
     }
     typed |= project.is_some();
     let z3 = config::resolve_z3(z3_flag.as_deref(), &cfg);
-    if files.is_empty() {
+    if files.is_empty() && project.is_none() {
         eprint!("{USAGE}");
         return ExitCode::from(2);
     }
@@ -455,44 +459,41 @@ fn run_check(args: &[String]) -> ExitCode {
     let (mut proved, mut failed, mut unknown, mut skipped) = (0, 0, 0, 0);
     let mut stale_elsewhere = 0;
     let mut json_files = Vec::new();
-    for file in &files {
-        let src = match std::fs::read_to_string(file) {
-            Ok(s) => s,
+    for input in inputs::load(&files, typed, project.as_deref()) {
+        let input = match input {
+            Ok(input) => input,
             Err(e) => {
-                eprintln!("error: {file}: {e}");
+                eprintln!("error: {e}");
                 return ExitCode::from(2);
             }
         };
+        let file = &input.path;
+        let src = input.source;
         say!("{file}");
         let mut jfile = jsonout::FileReport::new(file);
-        let lang = Lang::from_path(file);
-        let module = if typed {
-            match typed::analyze(file.as_ref(), &src, lang, project.as_deref()) {
-                Ok(analysis) => {
-                    for issue in analysis.issues {
-                        say!(
-                            "  ✗ {file}:{}:{}: {}",
-                            issue.line,
-                            issue.column,
-                            issue.message
-                        );
-                        jfile
-                            .errors
-                            .push((issue.line.into(), Some(issue.column), issue.message));
-                        failed += 1;
-                    }
-                    analysis.module
-                }
-                Err(error) => {
-                    say!("  ! {file}: {error}");
-                    jfile.errors.push((1, None, error));
+        let module = match input.analysis {
+            Ok(analysis) => {
+                for issue in analysis.issues {
+                    say!(
+                        "  ✗ {file}:{}:{}: {}",
+                        issue.line,
+                        issue.column,
+                        issue.message
+                    );
+                    jfile
+                        .errors
+                        .push((issue.line.into(), Some(issue.column), issue.message));
                     failed += 1;
-                    json_files.push(jfile);
-                    continue;
                 }
+                analysis.module
             }
-        } else {
-            parse_module_as(&src, lang)
+            Err(error) => {
+                say!("  ! {file}: {error}");
+                jfile.errors.push((1, None, error));
+                failed += 1;
+                json_files.push(jfile);
+                continue;
+            }
         };
         for e in &module.errors {
             say!("  ! {file}:{}: {}", e.line, e.message);

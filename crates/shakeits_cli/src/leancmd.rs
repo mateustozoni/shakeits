@@ -4,13 +4,13 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use serde_json::json;
-use shakeits_syntax::{Lang, parse_module_as};
 use shakeits_verify::{ProofChecker, ProofStatus, ProofSummary, plan};
 
 pub const USAGE: &str = "\
 USAGE:
     shakeits lean check [--require-lean] [--typed] [--json] <DIR> <FILE>...
     shakeits lean prove [--typed] [--json] <DIR> <FILE>...
+    shakeits lean check|prove --project <CONFIG> <DIR> [FILE]...
 
 Checks the Lean proofs in DIR (the Lake project `shakeits check --emit-lean` wrote)
 of each obligation of FILE...: the theorem statement must be exactly the one
@@ -23,7 +23,8 @@ Lake project. Saves only checked proofs. Exits 1 for failed attempts, missing
 Lean or no automatic proofs. Hand-written proofs are left to lean check.
     --require-lean   also exit 1 when `lake` is missing (proofs would go unchecked)
     --typed          use the compiler-resolved signatures used during export
-    --project FILE   use this strict tsconfig.json (implies --typed)
+    --project FILE   use this strict tsconfig.json (implies --typed).
+                     Without file arguments, use the same roots as check
     --json           print one JSON document
 ";
 
@@ -74,7 +75,10 @@ pub fn run(args: &[String]) -> ExitCode {
             _ => pos.push(a.clone()),
         }
     }
-    let Some((dir, files)) = pos.split_first().filter(|(_, f)| !f.is_empty()) else {
+    let Some((dir, files)) = pos
+        .split_first()
+        .filter(|(_, f)| project.is_some() || !f.is_empty())
+    else {
         eprint!("{USAGE}");
         return ExitCode::from(2);
     };
@@ -88,34 +92,30 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut summary = ProofSummary::default();
     let mut errors = Vec::new();
     let mut jout = Vec::new();
-    for file in files {
-        let src = match std::fs::read_to_string(file) {
-            Ok(s) => s,
+    for input in crate::inputs::load(files, typed, project.as_deref()) {
+        let input = match input {
+            Ok(input) => input,
             Err(e) => {
-                eprintln!("error: {file}: {e}");
+                eprintln!("error: {e}");
                 return ExitCode::from(2);
             }
         };
-        let lang = Lang::from_path(file);
-        let module = if typed || project.is_some() {
-            match crate::typed::analyze(Path::new(file), &src, lang, project.as_deref()) {
-                Ok(analysis) if analysis.issues.is_empty() => analysis.module,
-                Ok(analysis) => {
-                    errors.extend(
-                        analysis
-                            .issues
-                            .into_iter()
-                            .map(|d| format!("{file}:{}:{}: {}", d.line, d.column, d.message)),
-                    );
-                    continue;
-                }
-                Err(e) => {
-                    errors.push(format!("{file}: {e}"));
-                    continue;
-                }
+        let file = input.path;
+        let module = match input.analysis {
+            Ok(analysis) if analysis.issues.is_empty() => analysis.module,
+            Ok(analysis) => {
+                errors.extend(
+                    analysis
+                        .issues
+                        .into_iter()
+                        .map(|d| format!("{file}:{}:{}: {}", d.line, d.column, d.message)),
+                );
+                continue;
             }
-        } else {
-            parse_module_as(&src, lang)
+            Err(e) => {
+                errors.push(format!("{file}: {e}"));
+                continue;
+            }
         };
         if !json {
             println!("{file}");
