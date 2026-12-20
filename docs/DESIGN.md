@@ -458,7 +458,10 @@ lets recursion through, at the price of proving partial correctness only.
   method is never skipped silently.
   - *Class invariant.* `@invariant e` on the class (written over `this`) is
     appended to every instance method as a precondition and a postcondition,
-    and to the constructor as a postcondition. Because an unverified method
+    and to the constructor as a postcondition. The only variables in the
+    invariant are `this` and locally bound quantifier indices. Constructor
+    and method parameters are out of scope even if they share a name.
+    Because an unverified method
     could break it, a class with an invariant verifies every instance method,
     contract or not, requires an explicit constructor, and rejects property
     initialisers and getters/setters.

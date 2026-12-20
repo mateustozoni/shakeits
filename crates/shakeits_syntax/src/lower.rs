@@ -1924,6 +1924,66 @@ fn class_fields<'a>(
     Ok((fields, any_init))
 }
 
+/// An invariant is evaluated in several different methods, so its free
+/// variables cannot refer to any constructor or method parameter. A bound
+/// index is visible only inside its quantifier body, never in its bounds.
+fn check_invariant_scope<'a>(e: &'a Expr, bound: &mut Vec<&'a str>) -> R<()> {
+    use ExprKind::*;
+    match &e.kind {
+        Var(n) if n != "this" && !bound.contains(&n.as_str()) => {
+            return err(
+                e.line,
+                format!(
+                    "`{n}` is out of scope in a class @invariant. Use fields of `this` or a quantified index"
+                ),
+            );
+        }
+        Result => return err(e.line, "`result` is out of scope in a class @invariant"),
+        Num(_) | Bool(_) | Str(_) | Var(_) | Undef => {}
+        Length(a)
+        | Field(a, _)
+        | OptField(a, _)
+        | TypeIs(a, _)
+        | Ascribe(a, _)
+        | IsInteger(a)
+        | IsNaN(a)
+        | IsFinite(a)
+        | Unary(_, a) => check_invariant_scope(a, bound)?,
+        Binary(_, a, b) | Coalesce(a, b) | ArrayFill(a, b) | Index(a, b) => {
+            check_invariant_scope(a, bound)?;
+            check_invariant_scope(b, bound)?;
+        }
+        Cond(c, a, b) => {
+            check_invariant_scope(c, bound)?;
+            check_invariant_scope(a, bound)?;
+            check_invariant_scope(b, bound)?;
+        }
+        Object(fields) => {
+            for (_, v) in fields {
+                check_invariant_scope(v, bound)?;
+            }
+        }
+        Method(_, _, args) | ArrayLit(args, _) | Math(_, args) | Call(_, args) => {
+            if let Method(receiver, _, _) = &e.kind {
+                check_invariant_scope(receiver, bound)?;
+            }
+            for arg in args {
+                check_invariant_scope(arg, bound)?;
+            }
+        }
+        Quant {
+            var, lo, hi, body, ..
+        } => {
+            check_invariant_scope(lo, bound)?;
+            check_invariant_scope(hi, bound)?;
+            bound.push(var);
+            check_invariant_scope(body, bound)?;
+            bound.pop();
+        }
+    }
+    Ok(())
+}
+
 /// Lower the methods of a class (DESIGN A29). A class whose members carry no
 /// contract and that has no `@invariant` is left alone, like an unannotated
 /// function. Otherwise every problem is an error: a contracted method is never
@@ -2010,11 +2070,12 @@ pub(crate) fn lower_class<'a>(
             return (fns, errs);
         }
     };
-    let mut invariants = Vec::new();
     for (text, l) in &contract.invariants {
-        match lower_contract_expr(text, *l, false, ThisMode::Param) {
-            Ok(_) => invariants.push((text.clone(), *l)),
-            Err(e) => errs.push(e),
+        if let Err(e) = lower_contract_expr(text, *l, false, ThisMode::Param)
+            .and_then(|expr| check_invariant_scope(&expr, &mut Vec::new()))
+        {
+            errs.push(e);
+            return (fns, errs);
         }
     }
     if has_inv {
@@ -2078,10 +2139,10 @@ pub(crate) fn lower_class<'a>(
         eff.verify = true;
         match site {
             Site::Instance(_) => {
-                eff.requires.extend(invariants.iter().cloned());
-                eff.ensures.extend(invariants.iter().cloned());
+                eff.requires.extend(contract.invariants.iter().cloned());
+                eff.ensures.extend(contract.invariants.iter().cloned());
             }
-            Site::Ctor(_) => eff.ensures.extend(invariants.iter().cloned()),
+            Site::Ctor(_) => eff.ensures.extend(contract.invariants.iter().cloned()),
             _ => {}
         }
         let full = if m.kind == ast::MethodDefinitionKind::Constructor {

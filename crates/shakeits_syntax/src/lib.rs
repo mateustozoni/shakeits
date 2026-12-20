@@ -783,6 +783,47 @@ mod tests {
     }
 
     #[test]
+    fn class_invariants_cannot_capture_constructor_or_method_parameters() {
+        let class = "class Box {
+          x: number;
+          constructor(x: number) { this.x = x; }
+          @ensures result === x
+          get(x: number): number { return this.x; }
+        }";
+        for invariant in [
+            "this.x === x",
+            "this.x === Math.abs(x)",
+            "forall(0, x, i => i < this.x)",
+            "forall(0, 2, i => this.x === x + i)",
+            "forall(0, 2, x => x < 2) && this.x === x",
+        ] {
+            let m = parse_module(&format!("@invariant {invariant}\n{class}"));
+            assert!(m.functions.is_empty(), "{invariant}");
+            assert!(
+                m.errors
+                    .iter()
+                    .any(|e| e.line == 1 && e.message.contains("`x` is out of scope")),
+                "{:?}",
+                m.errors
+            );
+        }
+    }
+
+    #[test]
+    fn class_invariants_allow_nested_quantified_indices() {
+        let m = parse_module(
+            "@invariant forall(0, this.x, i => exists(0, i + 1, j => i === j))
+             class Box {
+               x: number;
+               constructor(x: number) { this.x = x; }
+               get(): number { return this.x; }
+             }",
+        );
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        assert_eq!(m.functions.len(), 2);
+    }
+
+    #[test]
     fn class_features_that_are_not_modelled_are_errors() {
         let calls = class_errors(
             "class C { n: number;\n @ensures result >= 0\n f(): number { return this.g(); }\n g(): number { return 1; } }\n",
