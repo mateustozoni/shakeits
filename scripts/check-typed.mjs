@@ -39,6 +39,13 @@ test('native contracts resolve imported types and infer function and arrow retur
   }
 });
 
+test('the documented points example proves every contract and index check', () => {
+  const r = run('.', ['check', '--strict', '--project', 'examples/typed/tsconfig.json', 'examples/typed/points.sts']);
+  assert.deepEqual(r.files[0].functions.map(f => f.name), ['firstX', 'swap', 'readX']);
+  assert.ok(r.summary.proved >= 8);
+  assert.equal(r.summary.skipped, 0);
+});
+
 test('an imported alias on a const arrow reaches Z3', t => {
   const dir = project(t, {
     'types.ts': 'export type Count = number;',
@@ -108,7 +115,64 @@ test('a contextual type cannot be replaced by an incompatible JSDoc array', t =>
   // as a real array would silently assume a nonnegative length.
   const report = run(dir, ['check', '--typed', '--strict', 'size.ts'], 1);
   assert.equal(report.summary.proved, 0);
-  assert.match(report.files[0].errors[0].message, /unsupported compiler type/);
+  const [obligation] = report.files[0].functions[0].obligations;
+  assert.equal(obligation.verdict, 'refuted');
+  assert.equal(report.summary.skipped, 0);
+});
+
+test('records, arrays of records and tagged unions are checked across a module boundary', t => {
+  const dir = project(t, {
+    'types.ts': [
+      'export interface Point { readonly x: number; readonly y: number; }',
+      'export type Pair = Record<"a" | "b", number>;',
+      'export type Sample = {kind: "ok", value: number} | {kind: "empty"};',
+      'export type Maybe = {amount?: number};',
+    ].join('\n'),
+    'use.sts': [
+      'import type {Point, Pair, Sample, Maybe} from "./types";',
+      '@requires points.length > 0',
+      '@ensures result === points[0].x',
+      'export function left(points: readonly Point[]) {return points[0].x;}',
+      '@ensures result.x === p.y && result.y === p.x',
+      'export const swap = (p: Point) => ({x: p.y, y: p.x});',
+      '@ensures result === pair.a + pair.b',
+      'export const total = (pair: Pair) => pair.a + pair.b;',
+      '@ensures s.kind !== "empty" || result === 0',
+      'export function value(s: Sample) {return s.kind === "ok" ? s.value : 0;}',
+      '@ensures result === (m.amount ?? 0)',
+      'export function amount(m: Maybe) {return m.amount ?? 0;}',
+      '@ensures result === (n ?? 0)',
+      'export function optional(n?: number) {return n ?? 0;}',
+    ].join('\n'),
+  });
+  const report = run(dir, ['check', '--typed', '--strict', 'use.sts']);
+  assert.equal(report.files[0].functions.length, 6);
+  assert.ok(report.summary.proved >= 7);
+  assert.equal(report.summary.skipped, 0);
+});
+
+test('unsupported types never get replaced with a matching name or a comment', t => {
+  const dir = project(t, {
+    'bad.ts': [
+      'type Array<T> = {length:number, first?:T, get(): T};',
+      '/** @ensures result >= 0 */',
+      'export function size(xs: Array<number>): number {return xs.length;}',
+    ].join('\n'),
+  });
+  const report = run(dir, ['check', '--typed', 'bad.ts'], 1);
+  assert.equal(report.summary.proved, 0);
+  assert.match(report.files[0].errors[0].message, /unsupported compiler type|shadow/i);
+});
+
+test('a lone surrogate literal imported as a type keeps its code unit in proofs', t => {
+  const dir = project(t, {
+    'types.ts': 'export type High = "\\uD800";',
+    'bad.ts': 'import type {High} from "./types";\n/** @ensures result === "\\uFFFD" */\n' +
+      'export function wrong(x: High): string {return x;}',
+  });
+  const report = run(dir, ['check', '--typed', 'bad.ts'], 1);
+  assert.equal(report.summary.failed, 1);
+  assert.equal(report.files[0].functions[0].obligations[0].verdict, 'refuted');
 });
 
 test('noUnused checks real sources without rejecting synthetic declarations', t => {

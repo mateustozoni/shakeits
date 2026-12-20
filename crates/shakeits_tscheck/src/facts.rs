@@ -2,6 +2,7 @@
 //! Only owned JSON values leave a checker thread.
 
 mod files;
+mod shapes;
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -347,11 +348,17 @@ fn function(
             return None;
         }
         let mut param = identifier(file, p.name(), offsets);
-        if p.dot_dot_dot_token().is_nil() && p.question_token().is_nil() {
+        param["ty"] = Value::Null;
+        if p.dot_dot_dot_token().is_nil() {
             let ty = checker.get_type_at_location(p.name());
-            param["ty"] = json!(wire_type(checker, ty));
-        } else {
-            param["ty"] = Value::Null;
+            if p.question_token().is_nil() {
+                param["ty"] = json!(wire_type(checker, ty));
+            }
+            if param["ty"].is_null()
+                && let Some(shape) = shapes::describe(checker, ty, p.question_token().is_some())
+            {
+                param["shape"] = shape;
+            }
         }
         params.push(param);
     }
@@ -360,6 +367,11 @@ fn function(
     let mut function = identifier(file, name, offsets);
     function["parameters"] = Value::Array(params);
     function["returnType"] = json!(wire_type(checker, result));
+    if function["returnType"].is_null()
+        && let Some(shape) = shapes::describe(checker, result, false)
+    {
+        function["returnShape"] = shape;
+    }
     Some(function)
 }
 
