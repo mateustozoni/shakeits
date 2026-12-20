@@ -10,22 +10,23 @@
 //! Rules:
 //! - `no-any`: an `any` type annotation.
 //! - `no-cast`: an `as` cast (except `as const`) or a `<T>x` assertion.
-//! - `no-non-null`: a non-null `!` assertion, except directly on an index
-//!   expression (`xs[i]!`), because ShakeITS proves the bounds.
+//! - `no-non-null`: a definite assignment `!` on a field or variable, or a
+//!   non-null `!` except directly on an index (`xs[i]!`) with checked bounds.
 //! - `no-ts-ignore`: `@ts-ignore`, `@ts-expect-error` or `@ts-nocheck` comments.
 //! - `no-eval`: `eval(...)`, `Function(...)` or `new Function(...)`.
-//! - `no-declare`: a `declare` function, variable or ambient module, whose
+//! - `no-declare`: a `declare` class, field, function, variable or module, whose
 //!   value or shape is trusted without an implementation.
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    CallExpression, Expression, Function, NewExpression, TSAnyKeyword, TSAsExpression,
-    TSExternalModuleDeclaration, TSGlobalDeclaration, TSNamespaceDeclaration, TSNonNullExpression,
-    TSType, TSTypeAssertion, TSTypeName, VariableDeclaration,
+    AccessorProperty, CallExpression, Class, Expression, Function, NewExpression,
+    PropertyDefinition, TSAnyKeyword, TSAsExpression, TSExternalModuleDeclaration,
+    TSGlobalDeclaration, TSNamespaceDeclaration, TSNonNullExpression, TSType, TSTypeAssertion,
+    TSTypeName, VariableDeclaration, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_span::{SourceType, Span};
+use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
 
 use crate::{Lang, LineIndex, contracts};
@@ -93,6 +94,14 @@ struct Strict {
 }
 
 impl Strict {
+    fn definite_assignment(&mut self, span: Span) {
+        self.report(
+            span,
+            "no-non-null",
+            "definite assignment `!` skips initialization checks. Initialize the field or variable explicitly",
+        );
+    }
+
     fn report(&mut self, span: Span, rule: &'static str, message: impl Into<String>) {
         self.findings.push(StrictFinding {
             line: self.lines.line(span.start),
@@ -179,6 +188,46 @@ impl<'a> Visit<'a> for Strict {
             );
         }
         walk::walk_new_expression(self, it);
+    }
+
+    fn visit_class(&mut self, it: &Class<'a>) {
+        // In `declare class C { x: T }`, only the class carries the modifier.
+        if it.declare {
+            self.report(
+                it.span,
+                "no-declare",
+                "`declare` class has no checked implementation",
+            );
+        }
+        walk::walk_class(self, it);
+    }
+
+    fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
+        if it.declare {
+            self.report(
+                it.key.span(),
+                "no-declare",
+                "`declare` field provides no runtime initialization",
+            );
+        }
+        if it.definite {
+            self.definite_assignment(it.key.span());
+        }
+        walk::walk_property_definition(self, it);
+    }
+
+    fn visit_accessor_property(&mut self, it: &AccessorProperty<'a>) {
+        if it.definite {
+            self.definite_assignment(it.key.span());
+        }
+        walk::walk_accessor_property(self, it);
+    }
+
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if it.definite {
+            self.definite_assignment(it.span);
+        }
+        walk::walk_variable_declarator(self, it);
     }
 
     fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
@@ -275,6 +324,59 @@ mod tests {
         assert_eq!(ts("const n = y!;\n"), [(1, "no-non-null")]);
         assert_eq!(ts("const n = xs.at(0)!;\n"), [(1, "no-non-null")]);
         assert!(ts("const n = xs[i]!;\n").is_empty());
+    }
+
+    #[test]
+    fn class_fields_cannot_promise_values_without_initializing_them() {
+        let src = "class Items {
+  items!: string[];
+  declare count: number;
+  /** @ensures result === true */
+  ready(): boolean { return this.items !== undefined; }
+  /** @ensures result.length >= 0 */
+  copy(): string[] { return this.items.slice(); }
+}";
+        assert_eq!(ts(src), [(2, "no-non-null"), (3, "no-declare")]);
+        assert_eq!(
+            ts("declare class Items { items: string[]; }"),
+            [(1, "no-declare")]
+        );
+    }
+
+    #[test]
+    fn definite_assignment_checks_the_binding_and_still_visits_its_type() {
+        let src = "class Items {
+  private total!: number;
+  accessor count!: number;
+  readonly names!: any[];
+}
+let first = 1,
+    next!: number;";
+        assert_eq!(
+            ts(src),
+            [
+                (2, "no-non-null"),
+                (3, "no-non-null"),
+                (4, "no-non-null"),
+                (4, "no-any"),
+                (7, "no-non-null"),
+            ]
+        );
+    }
+
+    #[test]
+    fn optional_and_initialized_fields_still_pass_strict_mode() {
+        let src = "class Items {
+  title?: string;
+  count = 0;
+  readonly names: string[];
+  constructor() { this.names = []; }
+  @requires this.names.length > 0
+  first(): string { return this.names[0]!; }
+}";
+        assert!(rules(src, Lang::ShakeTs).is_empty());
+        let src = src.replace("names: string[]", "names!: string[]");
+        assert_eq!(rules(&src, Lang::ShakeTs), [(4, "no-non-null")]);
     }
 
     #[test]

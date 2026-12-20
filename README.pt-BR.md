@@ -317,10 +317,10 @@ só nas funções com contrato:
 | --- | --- |
 | `no-any` | uma anotação de tipo `any` |
 | `no-cast` | um cast `as` (exceto `as const`) ou uma asserção `<T>x` |
-| `no-non-null` | um `!` de non-null, exceto diretamente num índice: `xs[i]!` |
+| `no-non-null` | `!` para dispensar a verificação de inicialização (`items!: string[]`, `let n!: number`) ou afirmar que uma expressão tem valor, exceto diretamente em um índice (`xs[i]!`) |
 | `no-ts-ignore` | comentários `@ts-ignore`, `@ts-expect-error` ou `@ts-nocheck` |
 | `no-eval` | `eval(...)`, `Function(...)` ou `new Function(...)` |
-| `no-declare` | uma função, variável ou módulo ambiente `declare` (o valor dele é confiado, não calculado) |
+| `no-declare` | classe, campo, função, variável ou módulo ambiente com `declare` |
 
 ```console
 $ shakeits check --strict examples/strict.ts

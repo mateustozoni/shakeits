@@ -115,9 +115,10 @@ lets recursion through, at the price of proving partial correctness only.
 - **A15. Strict mode checks the file, not the program.** `--strict` (or
   `[check] strict = true`) reports, in each checked file, every use of
   `any`, `as` casts and `<T>x` assertions (except `as const`), non-null `!`
-  (except directly on an index, `xs[i]!`), `@ts-ignore` / `@ts-expect-error`
-  / `@ts-nocheck`, `eval`, `Function(...)`, and `declare` functions,
-  variables and ambient modules. What it guarantees: inside that file, the
+  (except directly on an index, `xs[i]!`), definite assignment assertions
+  on fields and variables (`items!: string[]`, `let n!: number`), `@ts-ignore`
+  / `@ts-expect-error` / `@ts-nocheck`, `eval`, `Function(...)`, and `declare`
+  classes, fields, functions, variables and ambient modules. Inside that file, the
   types ShakeITS reads (A7) are not overridden by a hole, and values are not
   introduced without an implementation. What it does not guarantee:
   - **Imported modules are not checked.** A function calls an import whose
