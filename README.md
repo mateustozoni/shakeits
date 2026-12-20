@@ -81,6 +81,11 @@ export function get(xs, index) {
 
 All three become the same internal representation and the same proofs.
 
+In JSDoc, prefer one tag per line. A postcondition can also follow a
+parameter or return tag on the same line. Keep `@verify` and one-word
+predicates on their own lines when they follow a description, since a
+mention in prose can be ambiguous.
+
 You can also annotate a single top-level `const` arrow function with an
 expression or block body. See [native contracts](examples/arrows.sts) and
 [JavaScript with JSDoc](examples/arrows.js). Use a separate declaration
@@ -528,7 +533,7 @@ $ cargo install --git https://github.com/mateustozoni/shakeits shakeits_cli shak
 ```
 
 The script installs into `~/.shakeits/bin` and tells you if that needs to be
-on your `PATH`. Set `SHAKEITS_VERSION=v0.5.0` to pick a version.
+on your `PATH`. Set `SHAKEITS_VERSION=v0.6.0` to pick a version.
 
 Then:
 
@@ -537,7 +542,7 @@ $ shakeits doctor            # version, z3 and config; says what is missing
 $ shakeits init my-project   # shakeits.toml, hello.sts, AGENTS.md, CLAUDE.md
 $ cd my-project && shakeits check hello.sts
 $ shakeits update            # later: replace the binary with the latest release
-$ shakeits update --version v0.5.0
+$ shakeits update --version v0.6.0
 $ shakeits update --with-tsc # also install the optional shakeits-tsc helper (about 10 MB)
 ```
 
@@ -558,8 +563,8 @@ explicitly request `--typed` or `--project`. With a native installation, add
 it using `shakeits update --with-tsc`.
 
 ```sh
-shakeits check --typed examples/typed/measure.sts
-shakeits check --project examples/typed/tsconfig.json examples/typed/measure.sts
+npx --yes @gadoscript/shakeits check --typed examples/typed/measure.sts
+npx --yes @gadoscript/shakeits check --project examples/typed/tsconfig.json examples/typed/track.sts
 ```
 
 The compiler resolves `Readings` from another module and infers the return

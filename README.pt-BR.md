@@ -83,6 +83,11 @@ export function get(xs, index) {
 
 As três formas viram a mesma representação interna e as mesmas provas.
 
+No JSDoc, prefira uma tag por linha. Uma pós-condição também pode aparecer
+na mesma linha que uma tag de parâmetro ou retorno. Depois de uma descrição,
+escreva `@verify` e predicados de uma palavra em linhas próprias para evitar
+que o leitor de JSDoc os interprete como parte do texto.
+
 Também é possível anotar uma função de seta em uma `const` de nível superior,
 com expressão ou bloco. Declare cada função separadamente. Veja um exemplo
 [em .sts](examples/arrows.sts) e outro [em JavaScript com JSDoc](examples/arrows.js).
@@ -372,7 +377,7 @@ $ cargo install --git https://github.com/mateustozoni/shakeits shakeits_cli shak
 ```
 
 O script instala em `~/.shakeits/bin` e avisa se isso precisa estar no `PATH`.
-Defina `SHAKEITS_VERSION=v0.5.0` para escolher uma versão.
+Defina `SHAKEITS_VERSION=v0.6.0` para escolher uma versão.
 
 Depois:
 
@@ -381,7 +386,7 @@ $ shakeits doctor            # version, z3 and config; says what is missing
 $ shakeits init my-project   # shakeits.toml, hello.sts, AGENTS.md, CLAUDE.md
 $ cd my-project && shakeits check hello.sts
 $ shakeits update            # later: replace the binary with the latest release
-$ shakeits update --version v0.5.0
+$ shakeits update --version v0.6.0
 $ shakeits update --with-tsc # instala também o auxiliar opcional shakeits-tsc (cerca de 10 MB)
 ```
 
@@ -402,8 +407,8 @@ uso explícito de `--typed` ou `--project`. Na instalação nativa, instale o
 auxiliar com `shakeits update --with-tsc`.
 
 ```sh
-shakeits check --typed examples/typed/measure.sts
-shakeits check --project examples/typed/tsconfig.json examples/typed/measure.sts
+npx --yes @gadoscript/shakeits check --typed examples/typed/measure.sts
+npx --yes @gadoscript/shakeits check --project examples/typed/tsconfig.json examples/typed/track.sts
 ```
 
 O compilador resolve o tipo `Readings` importado e infere os tipos de retorno.

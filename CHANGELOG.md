@@ -4,6 +4,34 @@ ShakeITS is a research preview: expect breaking changes between minor versions.
 
 ## Unreleased
 
+## 0.6.0
+
+- `check --typed` and `check --project tsconfig.json` use a pinned TypeScript
+  compiler to check the implementation, imports and contracts before proof.
+  Supported types include imported records, arrays of records, tagged unions
+  and optional values. The compiler supplies function signatures, class
+  members and local annotations, including JSDoc. The CLI, Lean commands,
+  editor and MCP use the same typed front end.
+- The npm launcher downloads the matching compiler when explicitly requested
+  and checks it against the digest shipped in the package. Ordinary checks
+  still need only the core download.
+- Named top-level `const` arrows can have contracts. Unsupported contract
+  targets now produce diagnostics. A postcondition can follow a JSDoc
+  parameter or return tag on the same line. Inferred return types work even when a
+  parameter shadows the function name.
+- Recheck earlier proofs. Class invariants now use their own scope, constructor
+  fields are evaluated in order and conditional unions match fields by name.
+  Shadowed built-ins, generic aliases and quantifier variables can no longer
+  change the meaning of a proof. Strict mode also flags unchecked class fields
+  and definite assignment assertions.
+- `null` and `undefined` remain distinct in strict comparisons, nullish
+  coalescing, optional chains and Lean export. String literal types preserve
+  individual UTF-16 code units, including unpaired surrogates.
+- Lean and SMT exports keep case-only name differences separate on Windows.
+  Lean can find numbered proof files beyond the ninth occurrence.
+- CI checks the standalone examples with the pinned compiler and Z3.
+  The Lean workflow generates and rechecks 12 proofs with Mathlib.
+
 ## 0.5.0
 
 - Verification now fails when an opted-in function is skipped. CLI, JSON,
