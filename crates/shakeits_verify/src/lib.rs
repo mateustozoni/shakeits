@@ -610,6 +610,30 @@ fn conforms(v: &Val, ty: &Ty) -> bool {
     }
 }
 
+/// A record's declaration order has no bearing on property access. Match
+/// each name exactly once, including inside a discriminated union.
+fn ite_fields(
+    float: bool,
+    c: &str,
+    left: Vec<(String, Val)>,
+    mut right: Vec<(String, Val)>,
+    line: Line,
+) -> R<Vec<(String, Val)>> {
+    let mismatch = "both branches of `?:` must build the same object type";
+    if left.len() != right.len() {
+        return err(line, mismatch);
+    }
+    let mut out = Vec::with_capacity(left.len());
+    for (name, a) in left {
+        let Some(i) = right.iter().position(|(n, _)| *n == name) else {
+            return err(line, mismatch);
+        };
+        let (_, b) = right.swap_remove(i);
+        out.push((name, ite(float, c, a, b, line)?));
+    }
+    Ok(out)
+}
+
 /// `c ? a : b` as a term; objects are merged field by field.
 fn ite(float: bool, c: &str, a: Val, b: Val, line: Line) -> R<Val> {
     Ok(match (a, b) {
@@ -665,19 +689,16 @@ fn ite(float: bool, c: &str, a: Val, b: Val, line: Line) -> R<Val> {
             Val::Union {
                 tag_name: tag_name_b,
                 tag: tb,
-                variants: vb,
+                variants: mut vb,
             },
-        ) if tag_name == tag_name_b
-            && va.len() == vb.len()
-            && va.iter().zip(&vb).all(|(x, y)| x.0 == y.0) =>
-        {
-            let mut variants = Vec::new();
-            for ((lit, fa), (_, fb)) in va.into_iter().zip(vb) {
-                let mut fs = Vec::new();
-                for ((n, x), (_, y)) in fa.into_iter().zip(fb) {
-                    fs.push((n, ite(float, c, x, y, line)?));
-                }
-                variants.push((lit, fs));
+        ) if tag_name == tag_name_b && va.len() == vb.len() => {
+            let mut variants = Vec::with_capacity(va.len());
+            for (lit, fa) in va {
+                let Some(i) = vb.iter().position(|(other, _)| *other == lit) else {
+                    return err(line, "both branches of `?:` must have the same union tags");
+                };
+                let (_, fb) = vb.swap_remove(i);
+                variants.push((lit, ite_fields(float, c, fa, fb, line)?));
             }
             Val::Union {
                 tag_name,
@@ -691,19 +712,7 @@ fn ite(float: bool, c: &str, a: Val, b: Val, line: Line) -> R<Val> {
         }
         (Val::Bool(a), Val::Bool(b)) => Val::Bool(format!("(ite {c} {a} {b})")),
         (Val::Str(a), Val::Str(b)) => Val::Str(format!("(ite {c} {a} {b})")),
-        (Val::Obj(fa), Val::Obj(fb)) if fa.len() == fb.len() => {
-            let mut out = Vec::new();
-            for (n, a) in fa {
-                let Some((_, b)) = fb.iter().find(|(m, _)| *m == n) else {
-                    return err(
-                        line,
-                        "both branches of `?:` must build the same object type",
-                    );
-                };
-                out.push((n, ite(float, c, a, b.clone(), line)?));
-            }
-            Val::Obj(out)
-        }
+        (Val::Obj(fa), Val::Obj(fb)) => Val::Obj(ite_fields(float, c, fa, fb, line)?),
         _ => {
             return err(
                 line,
@@ -4015,6 +4024,82 @@ function choose(c: Choice): number { return c.tag === "\uD800" ? c.x : c.y; }"#,
             "/** @verify */\nfunction f(): number { return undefined; }",
         );
         assert!(plan(&m).remove(0).obligations.is_err());
+    }
+
+    #[test]
+    fn conditional_unions_match_discriminants_and_fields_by_name() {
+        let source = r#"type A = {kind:"file";path:string;name:string} | {kind:"none"};
+type B = {kind:"file";name:string;path:string} | {kind:"none"};
+@requires !first && b.kind === "file"
+@ensures result === b.name
+function selectedPath(first:boolean,a:A,b:B):string {
+  const chosen=first?a:b;
+  return chosen.kind === "file" ? chosen.path : "";
+}"#;
+        for (idx, src) in [
+            source.to_string(),
+            source.replace(
+                r#"{kind:"file";name:string;path:string} | {kind:"none"}"#,
+                r#"{kind:"none"} | {kind:"file";name:string;path:string}"#,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for correct in [false, true] {
+                let src = if correct {
+                    src.replace("result === b.name", "result === b.path")
+                } else {
+                    src.clone()
+                };
+                let m = shakeits_syntax::parse_module(&src);
+                assert!(m.errors.is_empty(), "{:?}", m.errors);
+                for float in [false, true] {
+                    let obs = plan_with(&m, Options { float })
+                        .remove(0)
+                        .obligations
+                        .unwrap();
+                    let post = obs.last().expect("must check the postcondition");
+                    if !float {
+                        let lean = to_lean(post, "selectedPath", "").unwrap();
+                        assert!(
+                            lean.contains(&format!("then p_a_0__path else p_b_{idx}__path")),
+                            "{lean}"
+                        );
+                    }
+                    match check(post, std::path::Path::new("z3"), 10) {
+                        Verdict::Proved if correct => {}
+                        Verdict::Refuted(_) if !correct => {}
+                        Verdict::Unknown(msg) if msg.contains("could not run") => {}
+                        v => panic!("{v:?}\n{src}\n{}", post.script),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_unions_reject_incompatible_payloads() {
+        for b in [
+            r#"{kind:"ok"; other:number} | {kind:"err"}"#,
+            r#"{kind:"ok"} | {kind:"err"}"#,
+            r#"{kind:"ok"; value:number; extra:number} | {kind:"err"}"#,
+            r#"{kind:"ok"; value:number} | {kind:"missing"}"#,
+        ] {
+            let src = format!(
+                r#"type A = {{kind:"ok";value:number}} | {{kind:"err"}};
+type B = {b};
+@verify
+function f(first:boolean, a:A, b:B):boolean {{
+  const chosen = first ? a : b;
+  return chosen.kind === "ok";
+}}"#
+            );
+            let m = shakeits_syntax::parse_module(&src);
+            assert!(m.errors.is_empty(), "{:?}", m.errors);
+            let e = plan(&m).remove(0).obligations.unwrap_err();
+            assert!(e.message.contains("both branches"), "{src}: {e:?}");
+        }
     }
 
     #[test]
