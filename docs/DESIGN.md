@@ -514,6 +514,14 @@ lets recursion through, at the price of proving partial correctness only.
   We still assume standard library objects have their ordinary behavior at
   runtime. Replacing globals or modifying prototypes is outside the model.
 
+- **A32. Block-local values expire at the end of their scope.** Lowering
+  inserts a scope exit for lexical declarations in a block, a switch arm
+  or a `for` initializer. A normal exit removes just those bindings and
+  their array ownership. A `break` or `continue` leaves the body before
+  the loop update, invariant checks or continuation, keeping only bindings
+  that were visible at the loop head. Mutations of outer values survive.
+  A name declared at module level must never inherit a block's value.
+
 ## Open questions
 
 - Lean 4, Z3, or both in layers? Current answer: Z3 first, and obligations it

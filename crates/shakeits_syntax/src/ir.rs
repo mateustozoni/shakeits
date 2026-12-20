@@ -197,6 +197,9 @@ pub enum Stmt {
         init: Expr,
         line: Line,
     },
+    /// Leave a lexical block. Outer assignments survive, block-local
+    /// bindings (including values from pop) and their ownership do not.
+    EndScope(Vec<String>),
     /// `xs[i] = v` on a locally created array (in-bounds only).
     Store {
         name: String,
