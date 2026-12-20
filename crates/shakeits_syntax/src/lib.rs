@@ -181,6 +181,7 @@ fn parse_source(
     let mut types = lower::TypeEnv {
         defs: Default::default(),
         names: names::Bindings::collect(&ret.program),
+        locals: signatures.map(|s| &s.locals),
     };
     for stmt in &ret.program.body {
         let decl = match stmt {

@@ -7,8 +7,10 @@ successful check of both inputs lets ShakeITS generate proof obligations.
 
 ## Try it
 
-Install the matching `shakeits-tsc` with `shakeits update --with-tsc`. With a
-source checkout, you can also build the helper below and set `SHAKEITS_TSC`
+The npm launcher fetches the matching helper on an explicit `--typed` or
+`--project` command. For an existing native installation, run
+`shakeits update --with-tsc`. With a source checkout, you can also
+build the helper below and set `SHAKEITS_TSC`
 to its absolute path. A stock `tsc` works for `--typecheck-contracts` alone.
 
 ```sh
@@ -32,6 +34,12 @@ method return types. Run both with the same project.
 shakeits check --project examples/typed/tsconfig.json examples/typed/points.sts
 shakeits check --project examples/typed/tsconfig.json examples/typed/bounds.sts
 ```
+
+In [`track.sts`](../examples/typed/track.sts), a local variable starts with
+an empty array. Only the annotation `Point[]` gives the element type. The
+compiler resolves the imported name and the proof engine checks each write
+and the returned coordinates. A second function declares an optional local
+before assigning it on one branch.
 
 Use the same options with `shakeits lean check` and `shakeits lean prove`
 when regenerating statements for exported proofs. In `shakeits.toml`, choose
@@ -169,6 +177,14 @@ absolute path.
   the verifier from the instance fields. The consumer checks each member's
   owner, spelling and span before using its type. An unsupported or absent
   signature on a verified method stops the check.
+* The file's `locals` array records identifier bindings in supported
+  function, arrow and method bodies in source order. Each entry uses the
+  parameter format with an `annotated` boolean. Explicit TypeScript types
+  and JavaScript `@type` declarations supply the declared type, including
+  for an empty array or a variable initialized with just one union variant.
+  For unannotated variables the verifier evaluates the initializer. It
+  never assumes that a type narrowed at one use holds at all other uses.
+  Use `let` and `const`. Destructuring and `var` are unsupported here.
 * A diagnostic carries `path`, `start`, `end`, `code` and `message`. Positions
   follow the same byte convention. When a source location is available,
   `line` and `column` are one-based, counting columns in UTF-16 code units

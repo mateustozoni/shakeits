@@ -396,8 +396,10 @@ como `SHAKEITS_TSC=tsc`. Algumas versões podem vir sem o auxiliar. Veja
 
 ### Verificar com os tipos do projeto TypeScript
 
-Com o `shakeits-tsc` da mesma versão instalado, rode o [exemplo de dois
-arquivos](examples/typed/measure.sts) na raiz do repositório.
+Rode o [exemplo de dois arquivos](examples/typed/measure.sts) na raiz do
+repositório. O pacote npm baixa o compilador da mesma versão no primeiro
+uso explícito de `--typed` ou `--project`. Na instalação nativa, instale o
+auxiliar com `shakeits update --with-tsc`.
 
 ```sh
 shakeits check --typed examples/typed/measure.sts
@@ -418,6 +420,8 @@ do ShakeITS. Veja [tipos aceitos, limites e arquivos não salvos](docs/typed-fro
 O exemplo [`points.sts`](examples/typed/points.sts) usa registros importados
 e uma união discriminada. Em [`bounds.sts`](examples/typed/bounds.sts), o
 compilador infere os tipos de retorno dos métodos de uma classe.
+Em [`track.sts`](examples/typed/track.sts), variáveis locais recebem tipos
+de outro módulo.
 
 `shakeits build` apaga as linhas de contrato substituindo-as por espaços em
 branco, em vez de removê-las, então os números de linha da saída `.ts` batem
@@ -624,10 +628,10 @@ Ao revisar uma prova, leve em conta as hipóteses a seguir.
 
 ## Roteiro
 
-1. Ampliar o [uso dos tipos do projeto](docs/typed-frontend.md) para além
-   das assinaturas de funções e classes. O compilador já resolve
-   imports, infere tipos de retorno e checa contratos no módulo original.
-   Veja os [próximos passos de integração e desempenho no editor](docs/tsc-rs.md).
+1. Avançar na [integração com o compilador](docs/typed-frontend.md). Ele
+   resolve imports, assinaturas de funções, membros de classes e variáveis
+   locais. Os [próximos passos](docs/tsc-rs.md) incluem verificar chamadas
+   entre arquivos e melhorar o desempenho no editor.
 2. ~~Modo estrito que rejeita `any`, casts e outros buracos nos tipos do TypeScript.~~
    Feito: veja [Modo estrito](#modo-estrito).
 3. ~~Strings, objetos, registros imutáveis e números IEEE 754.~~ Veja

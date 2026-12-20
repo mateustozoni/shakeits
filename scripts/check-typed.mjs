@@ -46,6 +46,47 @@ test('the documented points example proves every contract and index check', () =
   assert.equal(r.summary.skipped, 0);
 });
 
+test('imported types on empty arrays and optional locals reach verification', () => {
+  const r = run('.', ['check', '--project', 'examples/typed/tsconfig.json', 'examples/typed/track.sts']);
+  assert.deepEqual(r.files[0].functions.map(f => f.name), ['startTrack', 'positiveOrZero']);
+  assert.ok(r.summary.proved >= 4);
+  assert.equal(r.summary.skipped, 0);
+});
+
+test('a checked local can take an imported JSDoc type', t => {
+  const dir = project(t, {
+    'units.ts': 'export type Readings = number[];',
+    'pair.js': [
+      '/** @param {number} n',
+      ' * @ensures result.length === 2 && result[1] === n */',
+      'export function pair(n) {',
+      '  /** @type {import("./units").Readings} */',
+      '  const xs = [];',
+      '  xs.push(n); xs.push(n);',
+      '  return xs;',
+      '}',
+    ].join('\n'),
+  });
+  const r = run(dir, ['check', '--typed', 'pair.js']);
+  assert.equal(r.summary.skipped, 0);
+  assert.ok(r.summary.proved >= 2);
+});
+
+test('an unsupported annotated local stops the function instead of losing its type', t => {
+  const dir = project(t, {
+    'units.ts': 'export type Mixed = number | string;',
+    'mixed.ts': [
+      'import type {Mixed} from "./units";',
+      '/** @ensures result === x */',
+      'export function f(x: number) {const local: Mixed = x; return local;}',
+    ].join('\n'),
+  });
+  const r = run(dir, ['check', '--typed', 'mixed.ts'], 1);
+  assert.equal(r.summary.proved, 0);
+  assert.equal(r.summary.skipped, 1);
+  assert.match(r.files[0].functions[0].skipped.message, /unsupported compiler type.*local/);
+});
+
 test('class contracts use imported fields, checked parameters and inferred method results', () => {
   const r = run('.', ['check', '--strict', '--project', 'examples/typed/tsconfig.json', 'examples/typed/bounds.sts']);
   assert.deepEqual(r.files[0].functions.map(f => f.name),

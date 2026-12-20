@@ -1,0 +1,18 @@
+// Run: shakeits check --typed examples/typed/track.sts
+import type { Point, Reading } from "./units";
+
+@ensures result.length === 1 && result[0].x === x && result[0].y === y
+export function startTrack(x: Reading, y: Reading) {
+  const points: Point[] = [];
+  points.push({ x, y });
+  return points;
+}
+
+@ensures result === (x > 0 ? x : 0)
+export function positiveOrZero(x: Reading) {
+  let positive: Reading | undefined;
+  if (x > 0) {
+    positive = x;
+  }
+  return positive ?? 0;
+}
