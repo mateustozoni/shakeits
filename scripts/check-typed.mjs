@@ -164,6 +164,20 @@ test('unsupported types never get replaced with a matching name or a comment', t
   assert.match(report.files[0].errors[0].message, /unsupported compiler type|shadow/i);
 });
 
+test('compiler type checking cannot turn a locally defined Math.abs into a built-in', t => {
+  const dir = project(t, {
+    'local.ts': [
+      'const Math = { abs: (x: number) => x };',
+      '/** @ensures result >= 0 */',
+      'export function bad(x: number): number { return Math.abs(x); }',
+    ].join('\n'),
+  });
+  const report = run(dir, ['check', '--typed', '--strict', 'local.ts'], 1);
+  assert.equal(report.summary.proved, 0);
+  assert.equal(report.summary.skipped, 1);
+  assert.match(report.files[0].functions[0].skipped.message, /shadows.*Math/);
+});
+
 test('a lone surrogate literal imported as a type keeps its code unit in proofs', t => {
   const dir = project(t, {
     'types.ts': 'export type High = "\\uD800";',

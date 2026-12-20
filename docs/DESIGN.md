@@ -499,6 +499,15 @@ lets recursion through, at the price of proving partial correctness only.
   protocol](typed-frontend.md). The compiler executable and the file
   system holding its dependencies are trusted throughout both checks.
 
+- **A31. Built-ins require their original binding.** The syntax pass tracks
+  local and imported bindings, including hoisted variables, in source scopes.
+  A locally defined `Math.abs` or `String` cannot be given the built-in's
+  semantics. The same rule applies to contract helpers and type references
+  such as `Array<T>`. A quantifier cannot rebind a proof name such as
+  `result`. Checks on predicates refer to the scope of the original contract.
+  We still assume standard library objects have their ordinary behavior at
+  runtime. Replacing globals or modifying prototypes is outside the model.
+
 ## Open questions
 
 - Lean 4, Z3, or both in layers? Current answer: Z3 first, and obligations it
