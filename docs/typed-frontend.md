@@ -40,6 +40,25 @@ compiler resolves the imported name and the proof engine checks each write
 and the returned coordinates. A second function declares an optional local
 before assigning it on one branch.
 
+### Resolve a value at its point of use
+
+In [fees.sts](../examples/typed/fees.sts), an inner block adds a fee of
+7 to a subtotal. The final line adds the module's fee of 3. Run
+`shakeits check --typed examples/typed/fees.sts` and then change the
+expected 10 to 14. The counterexample is `premium = true`. Without the
+compiler, the verifier cannot resolve the module value and reports a
+skipped function.
+
+The compiler binds each ordinary variable read or write to its declaration.
+The verifier checks the source locations and lexical scope independently.
+It can use an earlier top-level module `const` in a function body when
+the initializer is a direct string, boolean or nonnegative safe integer
+literal. That rule excludes imports, aliases, type assertions, ambient
+declarations and global scripts. It does not substitute values into
+contract text. As with other module-level assumptions, call verified
+functions after module initialization. Calls during initialization,
+including cycles, can encounter an uninitialized binding.
+
 ## Check a project
 
 With no file arguments, the compiler selects the root implementations
@@ -252,6 +271,14 @@ absolute path.
   For unannotated variables the verifier evaluates the initializer. It
   never assumes that a type narrowed at one use holds at all other uses.
   Use `let` and `const`. Destructuring and `var` are unsupported here.
+* `references` records value uses in the original file. Each use carries
+  `name`, `start`, `end` and a `declaration` with those same fields for
+  a simple variable or parameter in this file. Other symbols have a null
+  declaration. A reference may include a `constant` taken from an eligible
+  module initializer, for example `{"number":3}`, `{"boolean":false}` or
+  `{"string":[65,55357,56832]}` with UTF-16 code units. A v1 helper without
+  this array cannot introduce a module constant. Positions from the
+  predicate overlay never supply values for proofs.
 * A diagnostic carries `path`, `start`, `end`, `code` and `message`. Positions
   follow the same byte convention. When a source location is available,
   `line` and `column` are one-based, counting columns in UTF-16 code units

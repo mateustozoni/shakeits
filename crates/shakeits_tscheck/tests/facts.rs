@@ -438,6 +438,219 @@ fn assert_identifier_span(src: &str, fact: &Value) {
     assert_eq!(&src[start..end], fact["name"].as_str().unwrap(), "{fact}");
 }
 
+fn references<'a>(file: &'a Value, names: &[&str]) -> &'a [Value] {
+    let uses = file["references"].as_array().unwrap();
+    assert_eq!(
+        uses.iter()
+            .map(|r| r["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        names,
+        "{uses:?}"
+    );
+    uses
+}
+
+#[test]
+fn references_bind_each_read_and_write_to_its_own_lexical_scope() {
+    let p = Project::new("binding-scope");
+    let src = "\u{feff}/* 🌍 */ const fee = 3;\r\n\
+        export function charge(premium: boolean) {\n\
+            let subtotal = 0;\n\
+            if (premium) { const fee = 7; subtotal += fee; } else { return 0; }\n\
+            return subtotal + fee;\n\
+        }";
+    let answer = p.query(&["--stdin", "billing.ts"], src, 0);
+    let file = &answer["files"][0];
+    let uses = references(file, &["premium", "subtotal", "fee", "subtotal", "fee"]);
+    for item in uses {
+        assert_identifier_span(src, item);
+        assert_identifier_span(src, &item["declaration"]);
+    }
+    assert_eq!(
+        uses[0]["declaration"]["start"],
+        file["functions"][0]["parameters"][0]["start"]
+    );
+    assert_eq!(uses[1]["declaration"]["start"], file["locals"][0]["start"]);
+    assert_eq!(uses[2]["declaration"]["start"], file["locals"][1]["start"]);
+    assert_eq!(uses[3]["declaration"], uses[1]["declaration"]);
+    assert_eq!(uses[4]["declaration"]["start"], src.find("fee").unwrap());
+    assert!(uses[..4].iter().all(|r| r.get("constant").is_none()));
+    assert_eq!(uses[4]["constant"], json!({"number":3}));
+}
+
+#[test]
+fn references_skip_labels_keys_and_types_and_keep_shorthand_values() {
+    let p = Project::new("binding-values");
+    let src = r#"
+        type P = { x: number };
+        export function count(p: P, k: keyof P) {
+            let x: typeof p.x = p.x;
+            outer: for (let i = 0; i < x; i++) {
+                x = p[k]; if (x === 1) break outer;
+            }
+            const nested = (x: number) => ({x});
+            return { x, y: p.x, z: nested(x) };
+        }
+    "#;
+    let answer = p.query(&["--stdin", "values.ts"], src, 0);
+    let uses = references(
+        &answer["files"][0],
+        &[
+            "p", "i", "x", "i", "x", "p", "k", "x", "x", "x", "p", "nested", "x",
+        ],
+    );
+    for item in uses {
+        assert_identifier_span(src, item);
+        assert_identifier_span(src, &item["declaration"]);
+        assert!(item.get("constant").is_none());
+    }
+    assert_eq!(uses[1]["declaration"], uses[3]["declaration"]);
+    assert_eq!(uses[2]["declaration"], uses[4]["declaration"]);
+    assert_eq!(
+        uses[8]["declaration"]["start"],
+        src.rfind("x: number").unwrap()
+    );
+    assert_eq!(uses[9]["declaration"], uses[2]["declaration"]);
+    assert_ne!(uses[9]["declaration"], uses[8]["declaration"]);
+}
+
+#[test]
+fn references_keep_escaped_token_spans_and_skip_jsdoc() {
+    let p = Project::new("binding-jsdoc");
+    let src = r#"
+        const t\u0061x = 2;
+        const cast = /** @type {number} */ (3);
+        /** @param {number[]} xs See {@link tax}. */
+        export function add(xs) {
+            xs[0] += tax;
+            return xs[0] + cast;
+        }
+    "#;
+    let answer = p.query(&["--stdin", "add.mjs"], src, 0);
+    let uses = references(&answer["files"][0], &["xs", "tax", "xs", "cast"]);
+    assert_eq!(uses[0]["declaration"], uses[2]["declaration"]);
+    let token = r"t\u0061x";
+    let start = src.find(token).unwrap();
+    assert_eq!(
+        uses[1]["declaration"],
+        json!({"name":"tax","start":start,"end":start+token.len()})
+    );
+    assert_eq!(uses[1]["constant"], json!({"number":2}));
+    assert!(uses[3].get("constant").is_none());
+}
+
+#[test]
+fn module_literals_cover_arrows_methods_and_utf16_without_type_inference() {
+    let p = Project::new("binding-literals");
+    let src = r#"
+        export const fee: number = 0x1_0;
+        const enabled = true, disabled = false, key = "🦀\uD800\n";
+        const max = 9_007_199_254_740_991;
+        export const fees = (n: number) => ({fee, enabled, disabled, key, max, n});
+        class Bill {
+            total: number;
+            constructor(n: number) { this.total = fee + n; }
+            charge(n: number) { return this.total + fee + n; }
+        }
+    "#;
+    let answer = p.query(&["--stdin", "literals.ts"], src, 0);
+    let uses = references(
+        &answer["files"][0],
+        &[
+            "fee", "enabled", "disabled", "key", "max", "n", "fee", "n", "fee", "n",
+        ],
+    );
+    for i in [0, 6, 8] {
+        assert_eq!(uses[i]["constant"], json!({"number":16}));
+        assert_eq!(uses[i]["declaration"]["start"], src.find("fee").unwrap());
+    }
+    assert_eq!(uses[1]["constant"], json!({"boolean":true}));
+    assert_eq!(uses[2]["constant"], json!({"boolean":false}));
+    assert_eq!(
+        uses[3]["constant"],
+        json!({"string":[0xd83e, 0xdd80, 0xd800, 10]})
+    );
+    assert_eq!(
+        uses[4]["constant"],
+        json!({"number":9_007_199_254_740_991_u64})
+    );
+    assert_ne!(uses[5]["declaration"], uses[7]["declaration"]);
+    assert_ne!(uses[7]["declaration"], uses[9]["declaration"]);
+}
+
+#[test]
+fn references_do_not_promote_imports_declarations_aliases_or_indirect_values() {
+    let p = Project::new("binding-unsupported");
+    p.write("values.ts", "export const price = 3;");
+    let src = r#"
+        import { price as amount } from "./values";
+        declare const declared: 3;
+        const alias = amount, cast = 3 as const, sum = 1 + 2;
+        let mutable = 3;
+        const neg = -1, zero = -0, huge = 9_007_199_254_740_992, frac = 0.5;
+        function fee() { return 2; }
+        export function read() {
+            const local = 3;
+            return [amount, declared, alias, cast, sum, mutable, neg, zero, huge, frac,
+                    local, later, fee(), Math.PI, undefined];
+        }
+        const later = 3;
+    "#;
+    let answer = p.query(&["--stdin", "read.ts"], src, 0);
+    let uses = references(
+        file(&answer, "read.ts"),
+        &[
+            "amount",
+            "amount",
+            "declared",
+            "alias",
+            "cast",
+            "sum",
+            "mutable",
+            "neg",
+            "zero",
+            "huge",
+            "frac",
+            "local",
+            "later",
+            "fee",
+            "Math",
+            "undefined",
+        ],
+    );
+    for (index, item) in uses.iter().enumerate() {
+        assert_identifier_span(src, item);
+        assert!(item.get("constant").is_none(), "{item}");
+        if (2..=12).contains(&index) {
+            assert_identifier_span(src, &item["declaration"]);
+        } else {
+            assert_eq!(item.get("declaration"), Some(&Value::Null), "{item}");
+        }
+    }
+    references(file(&answer, "values.ts"), &[]);
+}
+
+#[test]
+fn references_in_scripts_keep_cross_file_globals_unbound() {
+    let p = Project::new("binding-scripts");
+    p.write(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"strict":true,"skipLibCheck":true},"files":["a.ts","b.ts"]}"#,
+    );
+    p.write("a.ts", "const first = 3;");
+    p.write(
+        "b.ts",
+        "const other = 1; function read() { return first + other; }",
+    );
+    let answer = p.query(&["--project", "tsconfig.json"], "", 0);
+    let file = file(&answer, "b.ts");
+    assert_eq!(file["isModule"], false);
+    let uses = references(file, &["first", "other"]);
+    assert_eq!(uses[0]["declaration"], Value::Null);
+    assert_eq!(uses[1]["declaration"]["start"], 6);
+    assert!(uses.iter().all(|r| r.get("constant").is_none()));
+}
+
 #[test]
 fn class_facts_keep_utf8_spans_and_types_from_the_checked_module() {
     let p = Project::new("class-facts");

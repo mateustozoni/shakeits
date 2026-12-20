@@ -31,32 +31,48 @@ pub(crate) fn builtin_value(name: &str) -> bool {
 }
 
 #[derive(Default)]
-struct Scopes(HashMap<String, Vec<Span>>);
+struct Scopes(HashMap<String, Vec<(Span, Span)>>);
 
 impl Scopes {
     fn bind(&mut self, id: &BindingIdentifier<'_>, scope: Span) {
-        self.0.entry(id.name.to_string()).or_default().push(scope);
+        self.0
+            .entry(id.name.to_string())
+            .or_default()
+            .push((scope, id.span));
     }
 
     fn shadows(&self, name: &str, at: u32) -> bool {
+        self.nearest(name, at).is_some()
+    }
+
+    fn nearest(&self, name: &str, at: u32) -> Option<Span> {
         self.0
-            .get(name)
-            .is_some_and(|spans| spans.iter().any(|s| (s.start..s.end).contains(&at)))
+            .get(name)?
+            .iter()
+            .filter(|(scope, _)| (scope.start..scope.end).contains(&at))
+            .min_by_key(|(scope, _)| scope.end - scope.start)
+            .map(|(_, id)| *id)
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Bindings {
+    track_values: bool,
     values: Scopes,
     types: Scopes,
     parameters: Scopes,
 }
 
 impl Bindings {
-    pub fn collect(program: &Program<'_>) -> Self {
+    pub fn collect(program: &Program<'_>, track_values: bool) -> Self {
         let mut collector = Collector::default();
+        collector.names.track_values = track_values;
         collector.visit_program(program);
         collector.names
+    }
+
+    pub fn declaration(&self, id: &IdentifierReference<'_>) -> Option<Span> {
+        self.values.nearest(id.name.as_str(), id.span.start)
     }
 
     pub fn check_value(&self, name: &str, at: u32, line: Line) -> Result<(), LowerError> {
@@ -80,7 +96,7 @@ impl Bindings {
     }
 
     fn value(&mut self, id: &BindingIdentifier<'_>, scope: Span) {
-        if builtin_value(id.name.as_str()) {
+        if self.track_values || builtin_value(id.name.as_str()) {
             self.values.bind(id, scope);
         }
     }

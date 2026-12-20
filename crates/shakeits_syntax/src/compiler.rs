@@ -4,7 +4,9 @@
 //! error. Its positions must never be used for the function signatures.
 
 use crate::ir::{Module, Ty};
-use crate::signatures::{Class, Local, Method, Parameter, Signature, Signatures};
+use crate::signatures::{
+    Class, Local, Method, Parameter, Reference, References, Signature, Signatures,
+};
 use crate::typecheck::{Synthetic, synthesize_with_returns};
 use crate::{Lang, contracts, parse_typed};
 use serde::Deserialize;
@@ -38,6 +40,7 @@ struct SourceFile {
     classes: Vec<ClassFacts>,
     #[serde(default)]
     locals: Vec<LocalFacts>,
+    references: Option<Vec<Reference>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -299,7 +302,13 @@ impl Function {
 
 impl SourceFile {
     fn signatures(self) -> Result<(Signatures, HashMap<String, String>), String> {
-        let mut signatures = Signatures::default();
+        let mut signatures = Signatures {
+            references: self
+                .references
+                .map(|refs| References::checked(refs, self.byte_length, self.is_module))
+                .transpose()?,
+            ..Default::default()
+        };
         let mut returns = HashMap::new();
         for l in self.locals {
             let start = l.binding.start;
@@ -651,6 +660,99 @@ mod tests {
             assert!(check(json!([stale])).unwrap().is_some());
         }
         assert!(check(json!([])).unwrap().is_some());
+    }
+
+    #[test]
+    fn compiler_references_match_both_identifiers_and_the_initializer() {
+        use crate::ir::{Expr, ExprKind, Stmt};
+        let text = "const fee = 3;\n/** @verify */ export function get(){ return fee; }";
+        let f = text.find("get").unwrap();
+        let r = text.rfind("fee").unwrap();
+        let reference = json!({
+            "name":"fee", "start":r, "end":r+3,
+            "declaration":{"name":"fee","start":6,"end":9},
+            "constant":{"number":3}
+        });
+        let report = json!({
+            "path":"get.ts","byteLength":text.len(),"fnv1a64":source_id(text),"isModule":true,
+            "functions":[{"name":"get","start":f,"end":f+3,"parameters":[],"returnType":"number"}],
+            "references":[reference]
+        });
+        let parse = |record| -> Result<_, String> {
+            let file: SourceFile = serde_json::from_value(record).map_err(|e| e.to_string())?;
+            let (sigs, _) = file.signatures()?;
+            let mut module = parse_typed(text, Lang::TypeScript, &sigs);
+            assert!(module.errors.is_empty(), "{:?}", module.errors);
+            module.functions.remove(0).body.map_err(|e| e.message)
+        };
+        assert!(matches!(
+            parse(report.clone()).unwrap()[0],
+            Stmt::Return {
+                value: Some(Expr {
+                    kind: ExprKind::Num(3.0),
+                    ..
+                }),
+                ..
+            }
+        ));
+        for (path, change) in [
+            ("/references", json!([])),
+            ("/references", json!([reference, reference])),
+            ("/isModule", json!(false)),
+            ("/references/0/name", json!("bar")),
+            ("/references/0/start", json!(r - 1)),
+            ("/references/0/end", json!(r + 2)),
+            ("/references/0/end", json!(text.len() + 1)),
+            ("/references/0/declaration", json!(null)),
+            ("/references/0/declaration/name", json!("bar")),
+            ("/references/0/declaration/start", json!(7)),
+            ("/references/0/declaration/end", json!(8)),
+            ("/references/0/constant", json!(null)),
+            ("/references/0/constant", json!({"boolean":true})),
+            ("/references/0/constant", json!({"number":4})),
+            (
+                "/references/0/constant",
+                json!({"number":9_007_199_254_740_992_u64}),
+            ),
+            ("/references/0/constant", json!({"string":[65536]})),
+        ] {
+            let mut stale = report.clone();
+            *stale.pointer_mut(path).unwrap() = change;
+            assert!(parse(stale).is_err(), "{path}");
+        }
+        // A v1 helper without references leaves the name unresolved.
+        let mut legacy = report;
+        legacy.as_object_mut().unwrap().remove("references");
+        assert!(matches!(&parse(legacy).unwrap()[0], Stmt::Return {
+            value: Some(Expr { kind: ExprKind::Var(name), .. }), ..
+        } if name == "fee"));
+    }
+
+    #[test]
+    fn an_outer_literal_cannot_replace_a_parameter_of_the_same_name() {
+        let text =
+            "const fee = 3;\n/** @verify */ export function read(fee: number){ return fee; }";
+        let f = text.find("read").unwrap();
+        let p = text.find("fee:").unwrap();
+        let r = text.rfind("fee").unwrap();
+        let mut record = json!({
+            "path":"read.ts","byteLength":text.len(),"fnv1a64":source_id(text),
+            "functions":[{"name":"read","start":f,"end":f+4,"returnType":"number",
+                "parameters":[{"name":"fee","start":p,"end":p+3,"ty":"number"}]}],
+            "references":[{"name":"fee","start":r,"end":r+3,
+                "declaration":{"name":"fee","start":6,"end":9}, "constant":{"number":3}}]
+        });
+        let valid = |record| {
+            let file: SourceFile = serde_json::from_value(record).unwrap();
+            let (sigs, _) = file.signatures().unwrap();
+            let module = parse_typed(text, Lang::TypeScript, &sigs);
+            module.functions[0].body.is_ok()
+        };
+        assert!(!valid(record.clone()));
+        record["references"][0]["declaration"] = json!({"name":"fee","start":p,"end":p+3});
+        assert!(!valid(record.clone()));
+        record["references"][0]["constant"] = json!(null);
+        assert!(valid(record));
     }
 
     #[test]

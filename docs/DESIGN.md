@@ -525,6 +525,16 @@ lets recursion through, at the price of proving partial correctness only.
   that were visible at the loop head. Mutations of outer values survive.
   A name declared at module level must never inherit a block's value.
 
+- **A33. Check both ends of a value reference.** In typed bodies the
+  compiler resolves a variable use to a declaration. Match each spelling
+  and both token spans against the original syntax and the innermost
+  binding. A module value also needs a matching primitive literal in an
+  earlier top-level `const` statement. Never infer its value from a type,
+  an import, a cast or an independently parsed contract. Proofs assume the
+  module has finished initializing before the verified call. In particular,
+  execution through cyclic imports during initialization is outside the
+  model.
+
 ## Open questions
 
 - Lean 4, Z3, or both in layers? Current answer: Z3 first, and obligations it

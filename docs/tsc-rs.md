@@ -10,7 +10,7 @@ alone. Both modes lower contracts and supported bodies to the same proof IR.
 | --- | --- | --- |
 | `check` | No compiler process | Local TypeScript annotations and JSDoc |
 | `check --typecheck-contracts` | An isolated temporary copy with predicate checks | Local annotations and JSDoc |
-| `check --typed` | The original module with imports, then a predicate overlay | Checked signatures and explicit local types |
+| `check --typed` | The original module with imports, then a predicate overlay | Checked signatures, local types and value references |
 | `check --project tsconfig.json` | One strict project with aliases and all selected roots in memory | Same as `--typed` |
 
 A successful type check leaves proof obligations for Z3 or Lean. For
@@ -153,6 +153,13 @@ We use tsc-rs as a library inside the optional helper and pin its source
 revision. Its internal API gives access to actual checker identities and
 identifier spans. Parsing diagnostic text or matching the printed spelling
 of a type cannot distinguish a local alias from a built-in declaration.
+
+For [module literals](typed-frontend.md#resolve-a-value-at-its-point-of-use),
+tsc-rs identifies the declaration behind each reference. The verifier also
+matches the nearest lexical binding in the oxc tree and decodes the original
+initializer. This works even when the same identifier names two different
+values in one function. Project checks use the same input buffers for all
+requested modules. Contracts of imported functions remain outside the proof.
 
 The release workflow builds `shakeits-tsc` separately for Linux x64/arm64
 musl, macOS arm64/x64 and Windows x64. Each archive includes its licenses,

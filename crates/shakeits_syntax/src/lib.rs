@@ -178,10 +178,12 @@ fn parse_source(
         return Err(module.errors);
     }
 
+    let references = signatures.and_then(|s| s.references.as_ref());
     let mut types = lower::TypeEnv {
         defs: Default::default(),
-        names: names::Bindings::collect(&ret.program),
+        names: names::Bindings::collect(&ret.program, references.is_some()),
         locals: signatures.map(|s| &s.locals),
+        references: references.map(|r| (r, signatures::Literals::collect(&ret.program))),
     };
     for stmt in &ret.program.body {
         let decl = match stmt {
