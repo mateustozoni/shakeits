@@ -197,6 +197,7 @@ fn collect_calls(stmts: &[Stmt], out: &mut Vec<String>) {
                 collect_calls(step, out);
             }
             Stmt::Pop { .. }
+            | Stmt::EndScope(_)
             | Stmt::ReturnThis { .. }
             | Stmt::Return { value: None, .. }
             | Stmt::Continue { .. }
@@ -742,6 +743,15 @@ struct State {
     owned: HashSet<String>,
 }
 
+impl State {
+    // Abrupt exits bypass EndScope. Preserve mutations of outer variables,
+    // but do not let a body's locals reach the for-update or the next block.
+    fn leave_iteration(&mut self, visible: &HashSet<String>) {
+        self.env.retain(|name, _| visible.contains(name));
+        self.owned.retain(|name| visible.contains(name));
+    }
+}
+
 struct Gen<'m> {
     funcs: &'m HashMap<&'m str, &'m Function>,
     function: String,
@@ -769,6 +779,8 @@ struct Gen<'m> {
 /// What `break` and `continue` need to know about the enclosing loop.
 struct LoopFrame {
     invariants: Vec<Expr>,
+    /// Bindings visible to the update, invariants and code after a break.
+    visible: HashSet<String>,
     /// The `@decreases` measure and its value at the start of the iteration.
     decreases: Option<(Expr, Val)>,
     /// Names whose float representation must stay exact across iterations.
@@ -1319,6 +1331,13 @@ impl<'m> Gen<'m> {
                 )?;
                 self.check_ensures(f, &st, Some(obj), *line)
             }
+            Stmt::EndScope(names) => {
+                for name in names {
+                    st.env.remove(name);
+                    st.owned.remove(name);
+                }
+                self.exec(rest, st, f)
+            }
             Stmt::Let { name, init, line } => {
                 if st.env.contains_key(name) {
                     return err(
@@ -1527,6 +1546,7 @@ impl<'m> Gen<'m> {
                 };
                 self.loops.push(LoopFrame {
                     invariants: invariants.clone(),
+                    visible: head.env.keys().cloned().collect(),
                     decreases: measure,
                     exact_counters,
                     step: step.clone(),
@@ -1539,12 +1559,9 @@ impl<'m> Gen<'m> {
                 let frame = self.loops.pop().expect("loop frame pushed above");
                 // 4. After the loop: invariants and the negated condition, or
                 //    whatever state a `break` left behind.
-                let outer: Vec<String> = head.env.keys().cloned().collect();
                 head.path.push(format!("(not {c})"));
                 self.exec(rest, head, f)?;
-                for mut b in frame.breaks {
-                    // Variables declared inside the loop go out of scope.
-                    b.env.retain(|k, _| outer.contains(k));
+                for b in frame.breaks {
                     self.exec(rest, b, f)?;
                 }
                 Ok(())
@@ -1553,6 +1570,7 @@ impl<'m> Gen<'m> {
                 let Some(frame) = self.loops.last_mut() else {
                     return err(*line, "`break` outside a loop");
                 };
+                st.leave_iteration(&frame.visible);
                 frame.breaks.push(st);
                 Ok(())
             }
@@ -1560,6 +1578,7 @@ impl<'m> Gen<'m> {
                 let Some(frame) = self.loops.last() else {
                     return err(*line, "`continue` outside a loop");
                 };
+                st.leave_iteration(&frame.visible);
                 let mut seq = frame.step.clone();
                 seq.push(Stmt::InvariantCheck {
                     invariants: frame.invariants.clone(),

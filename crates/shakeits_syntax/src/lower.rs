@@ -920,15 +920,33 @@ impl<'t> Lower<'_, '_, 't> {
 
     fn block(&self, s: &Statement<'t>) -> R<Vec<Stmt>> {
         match s {
-            Statement::BlockStatement(b) => self.stmts(&b.body),
+            Statement::BlockStatement(b) => self.scoped_stmts(&b.body),
             other => self.stmts(std::slice::from_ref(other)),
         }
+    }
+
+    fn scoped_stmts(&self, stmts: &[Statement<'t>]) -> R<Vec<Stmt>> {
+        let mut body = self.stmts(stmts)?;
+        let mut locals = Vec::new();
+        for stmt in stmts {
+            if let Statement::VariableDeclaration(decl) = stmt {
+                block_bindings(decl, &mut locals);
+            }
+        }
+        if !locals.is_empty() && !matches!(body.last(), Some(Stmt::Return { .. })) {
+            // A switch case consumes its trailing break. Keep that marker
+            // last, and release the case's bindings before falling through
+            // to the code after the switch.
+            let end = body.len() - usize::from(matches!(body.last(), Some(Stmt::Break { .. })));
+            body.insert(end, Stmt::EndScope(locals));
+        }
+        Ok(body)
     }
 
     fn stmt(&self, s: &Statement<'t>, out: &mut Vec<Stmt>) -> R<()> {
         let line = self.line(s);
         match s {
-            Statement::BlockStatement(b) => out.extend(self.stmts(&b.body)?),
+            Statement::BlockStatement(b) => out.extend(self.scoped_stmts(&b.body)?),
             Statement::EmptyStatement(_) => {}
             Statement::VariableDeclaration(v) => self.var_decl(v, line, out)?,
             Statement::ReturnStatement(r) => {
@@ -959,10 +977,12 @@ impl<'t> Lower<'_, '_, 't> {
             }
             Statement::ForStatement(f) => {
                 let (invariants, decreases) = self.loop_clauses(f.span.start, line)?;
+                let mut bindings = Vec::new();
                 match &f.init {
                     None => {}
                     Some(ForStatementInit::VariableDeclaration(v)) => {
-                        self.var_decl(v, line, out)?
+                        self.var_decl(v, line, out)?;
+                        block_bindings(v, &mut bindings);
                     }
                     Some(init) => match init.as_expression() {
                         Some(e) => self.expr_stmt(e, line, out)?,
@@ -985,6 +1005,9 @@ impl<'t> Lower<'_, '_, 't> {
                     step,
                     line,
                 });
+                if !bindings.is_empty() {
+                    out.push(Stmt::EndScope(bindings));
+                }
             }
             Statement::DoWhileStatement(_)
             | Statement::ForOfStatement(_)
@@ -1121,7 +1144,8 @@ impl<'t> Lower<'_, '_, 't> {
     /// Every case must end in `break` or `return` (no fallthrough, except
     /// several `case` labels sharing one body), and `default` must be last.
     fn switch(&self, sw: &ast::SwitchStatement<'t>, line: Line, out: &mut Vec<Stmt>) -> R<()> {
-        let name = format!("sw${}", sw.span.start);
+        // Not a valid JS identifier, so a source variable cannot read it.
+        let name = format!("#switch${}", sw.span.start);
         out.push(Stmt::Let {
             name: name.clone(),
             init: self.expr(&sw.discriminant)?,
@@ -1147,7 +1171,7 @@ impl<'t> Lower<'_, '_, 't> {
             if c.consequent.is_empty() && k + 1 < n {
                 continue;
             }
-            let mut body = self.stmts(&c.consequent)?;
+            let mut body = self.scoped_stmts(&c.consequent)?;
             let ends_in_break = matches!(body.last(), Some(Stmt::Break { .. }));
             if ends_in_break {
                 body.pop();
@@ -1207,6 +1231,7 @@ impl<'t> Lower<'_, '_, 't> {
             }
         }
         out.extend(chain);
+        out.push(Stmt::EndScope(vec![name]));
         Ok(())
     }
 
@@ -1909,6 +1934,17 @@ fn has_free_break(stmts: &[Stmt]) -> bool {
         Stmt::If { then, els, .. } => has_free_break(then) || has_free_break(els),
         _ => false,
     })
+}
+
+fn block_bindings(decl: &ast::VariableDeclaration<'_>, out: &mut Vec<String>) {
+    if decl.kind == ast::VariableDeclarationKind::Var {
+        return; // function scoped
+    }
+    for item in &decl.declarations {
+        if let BindingPattern::BindingIdentifier(id) = &item.id {
+            out.push(id.name.to_string());
+        }
+    }
 }
 
 fn is_nullish(e: &Expression<'_>) -> bool {
