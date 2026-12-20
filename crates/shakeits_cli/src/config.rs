@@ -24,6 +24,10 @@ pub struct Config {
     pub float: Option<bool>,
     /// `[check] typecheck_contracts`: type-check contracts (needs `shakeits-tsc`).
     pub typecheck_contracts: Option<bool>,
+    /// Use checked compiler signatures and project-relative contract overlays.
+    pub typed: Option<bool>,
+    /// Strict tsconfig for typed checks, relative to this shakeits.toml.
+    pub project: Option<PathBuf>,
     /// `[context] command`: program that writes `@context` text (see `context --fill`).
     pub context_command: Option<String>,
     /// `[context] timeout`: seconds that command may take per function.
@@ -74,6 +78,15 @@ pub fn parse(text: &str) -> Result<Config, String> {
             ("check", "typecheck_contracts") => {
                 cfg.typecheck_contracts =
                     Some(parse_bool(value).ok_or_else(|| at("expected true or false"))?)
+            }
+            ("check", "typed") => {
+                cfg.typed = Some(parse_bool(value).ok_or_else(|| at("expected true or false"))?)
+            }
+            ("check", "project") => {
+                let p = string(value)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| at("expected a tsconfig path in quotes"))?;
+                cfg.project = Some(PathBuf::from(p));
             }
             ("context", "command") => {
                 cfg.context_command = Some(string(value).ok_or_else(|| at("expected a string"))?)
@@ -129,14 +142,7 @@ pub fn load() -> Result<(Option<PathBuf>, Config), String> {
     let Ok(cwd) = std::env::current_dir() else {
         return Ok((None, Config::default()));
     };
-    match find(&cwd) {
-        None => Ok((None, Config::default())),
-        Some(p) => {
-            let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-            let cfg = parse(&text).map_err(|e| format!("{}: {e}", p.display()))?;
-            Ok((Some(p), cfg))
-        }
-    }
+    load_from(&cwd)
 }
 
 /// Load the nearest config from `dir` upward (what an editor wants: the
@@ -146,7 +152,10 @@ pub fn load_from(dir: &Path) -> Result<(Option<PathBuf>, Config), String> {
         None => Ok((None, Config::default())),
         Some(p) => {
             let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-            let cfg = parse(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+            let mut cfg = parse(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+            if let (Some(project), Some(dir)) = (&mut cfg.project, p.parent()) {
+                *project = dir.join(&*project);
+            }
             Ok((Some(p), cfg))
         }
     }
@@ -196,6 +205,10 @@ require_context = false
 require_termination = false
 # Also fail on TypeScript holes: any, casts, non-null `!`, @ts-ignore, eval, declare.
 strict = false
+# Resolve imports and infer function signatures with the optional shakeits-tsc helper.
+typed = false
+# Optionally select a strict TypeScript project (also enables typed checks).
+# project = \"tsconfig.json\"
 
 [context]
 # Program `shakeits context --fill` runs to write @context text: it gets one
@@ -209,6 +222,12 @@ strict = false
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_requires_a_boolean() {
+        assert_eq!(parse("[check]\ntyped = true\n").unwrap().typed, Some(true));
+        assert!(parse("[check]\ntyped = 1\n").is_err());
+    }
 
     #[test]
     fn parses_starter_file() {

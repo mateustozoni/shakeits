@@ -1,0 +1,11 @@
+// Run: shakeits check --typed examples/typed/measure.sts
+import type { Reading, Readings } from "./units";
+
+@requires samples.length > 0
+@ensures result === samples[0]
+export function firstReading(samples: Readings) {
+  return samples[0];
+}
+
+@ensures result >= 0
+export const magnitude = (value: Reading) => value < 0 ? -value : value;

@@ -7,6 +7,10 @@
 //! share one Cargo dependency graph. `shakeits check --typecheck-contracts`
 //! runs it as a subprocess. Any `tsc`-compatible command line works there
 //! too (set `SHAKEITS_TSC`), this one is just fast and needs no Node.
+//!
+//! `--shakeits-facts` selects a separate JSON protocol (docs/typed-frontend.md).
+
+mod facts;
 
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -30,11 +34,20 @@ impl TscCompilationHooks for Hooks {
     }
 }
 
-fn run(args: Vec<String>) -> Result<(i32, Vec<u8>), String> {
+enum Invocation {
+    Text(Vec<String>),
+    Facts(facts::Request),
+}
+
+fn run(invocation: Invocation) -> Result<(i32, Vec<u8>), String> {
     let sys = new_os_system().map_err(|s| format!("system init failed ({})", s.code()))?;
     let buffer: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
     let writer: Writer = buffer.clone();
     let sys: Rc<dyn System> = Rc::new(sys.with_writer(writer));
+    let args = match invocation {
+        Invocation::Facts(request) => return facts::run(sys, request),
+        Invocation::Text(args) => args,
+    };
     let result = catch_unwind(AssertUnwindSafe(|| {
         command_line(&context::background(), sys.clone(), &args, &Hooks)
     }))
@@ -48,22 +61,36 @@ fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!("usage: shakeits-tsc FILE.ts [tsc options]");
+        eprintln!(
+            "       shakeits-tsc --shakeits-facts [--stdin] FILE.ts | --project tsconfig.json [--stdin FILE.ts]"
+        );
         return ExitCode::from(2);
     }
-    // Defaults for contract checking; later flags win.
-    let mut full: Vec<String> = [
-        "--noEmit", "--strict", "--target", "es2022", "--lib", "es2022", "--types", "", "--pretty",
-        "false",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    full.append(&mut args);
+    let invocation = if args[0] == "--shakeits-facts" {
+        match facts::prepare(&args[1..]) {
+            Ok(request) => Invocation::Facts(request),
+            Err(message) => {
+                eprintln!("shakeits-tsc: {message}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        // Defaults for contract checking; later flags win.
+        let mut full: Vec<String> = [
+            "--noEmit", "--strict", "--target", "es2022", "--lib", "es2022", "--types", "",
+            "--pretty", "false",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        full.append(&mut args);
+        Invocation::Text(full)
+    };
     // tsc-rs keeps its program in thread-local state and wants a big stack.
     let worker = std::thread::Builder::new()
         .name("tsc-rs".into())
         .stack_size(ts_goport::gostd::stack::max_stack_size())
-        .spawn(move || run(full));
+        .spawn(move || run(invocation));
     match worker.map(|w| w.join()) {
         Ok(Ok(Ok((code, text)))) => {
             use std::io::Write;

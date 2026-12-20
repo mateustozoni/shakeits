@@ -1,0 +1,155 @@
+// End-to-end tests with the actual optional compiler and Z3. Run from the
+// project root after building the CLI and crates/shakeits_tscheck.
+import { strict as assert } from 'node:assert';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { test } from 'node:test';
+
+const ext = process.platform === 'win32' ? '.exe' : '';
+const cli = resolve('target', 'debug', 'shakeits' + ext);
+const helper = resolve('crates/shakeits_tscheck/target/debug', 'shakeits-tsc' + ext);
+
+function run(cwd, args, code = 0, checker = helper) {
+  const out = spawnSync(cli, [...args, '--json'], {
+    cwd, encoding: 'utf8', timeout: 120000,
+    env: { ...process.env, SHAKEITS_TSC: checker },
+  });
+  if (out.error) throw out.error;
+  assert.equal(out.status, code, out.stdout + out.stderr);
+  const report = JSON.parse(out.stdout);
+  assert.equal(report.ok, code === 0, out.stdout);
+  return report;
+}
+
+function project(t, files) {
+  const dir = mkdtempSync(join(tmpdir(), 'shakeits typed 🧪 '));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [file, text] of Object.entries(files)) writeFileSync(join(dir, file), text);
+  return dir;
+}
+
+test('native contracts resolve imported types and infer function and arrow returns', () => {
+  for (const mode of [['--typed'], ['--project', 'examples/typed/tsconfig.json']]) {
+    const r = run('.', ['check', ...mode, 'examples/typed/measure.sts']);
+    assert.deepEqual(r.files[0].functions.map(f => f.name), ['firstReading', 'magnitude']);
+    assert.ok(r.summary.proved >= 3);
+    assert.equal(r.summary.skipped, 0);
+  }
+});
+
+test('an imported alias on a const arrow reaches Z3', t => {
+  const dir = project(t, {
+    'types.ts': 'export type Count = number;',
+    'bad.ts': 'import type {Count} from "./types";\n/** @ensures result === n + 1 */\nexport const echo = (n: Count) => n;',
+  });
+  const report = run(dir, ['check', '--typed', 'bad.ts'], 1);
+  assert.equal(report.summary.failed, 1);
+  const [f] = report.files[0].functions;
+  assert.equal(f.name, 'echo');
+  assert.equal(f.obligations[0].verdict, 'refuted');
+  assert.ok('n' in f.obligations[0].counterexample);
+  assert.deepEqual(readdirSync(dir).sort(), ['bad.ts', 'types.ts']);
+});
+
+test('report the contract typo in UTF-16 without running proofs against it', t => {
+  const clause = ' * @ensures "😀" === "😀" && result.lenght === s.length';
+  const dir = project(t, {
+    'types.ts': 'export type Label = string;',
+    'words.ts': '\uFEFFimport type {Label} from "./types";\r\n/**\r\n' + clause +
+      '\r\n */\r\nexport function identity(s: Label) { return s; }',
+  });
+  const report = run(dir, ['check', '--typed', 'words.ts'], 1);
+  const { errors, functions } = report.files[0];
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /TS2551/);
+  assert.deepEqual([errors[0].line, errors[0].column], [3, clause.indexOf('lenght') + 1]);
+  assert.deepEqual(functions, []);
+  assert.equal(report.summary.proved, 0);
+});
+
+test('typed JavaScript uses JSDoc imports and narrows ordered preconditions', t => {
+  const dir = project(t, {
+    'units.ts': 'export type Label = string;',
+    'measure.mjs': [
+      '/** @param {import("./units").Label} s',
+      ' * @ensures result === s.length */',
+      'export function size(s) {return s.length;}',
+    ].join('\n'),
+    'narrow.ts': [
+      '/** @requires s !== undefined',
+      ' * @requires s.length > 0',
+      ' * @ensures result === s.length */',
+      'export function length(s: string | undefined) { return s === undefined ? 0 : s.length; }',
+    ].join('\n'),
+  });
+  const report = run(dir, ['check', '--typed', 'measure.mjs', 'narrow.ts']);
+  assert.equal(report.files.length, 2);
+  assert.ok(report.files.every(f => f.functions.length === 1));
+});
+
+test('compiler diagnostics in a dependency stop the entire program', t => {
+  const dir = project(t, {
+    'broken.ts': 'export type N = number;\nexport const z: N = "wrong";',
+    'entry.ts': 'import type {N} from "./broken";\n/** @verify */\nexport function identity(x: N) {return x;}',
+  });
+  const report = run(dir, ['check', '--typed', 'entry.ts'], 1);
+  assert.match(report.files[0].errors[0].message, /broken\.ts:2:\d+: TS2322/);
+  assert.deepEqual(report.files[0].functions, []);
+});
+
+test('a contextual type cannot be replaced by an incompatible JSDoc array', t => {
+  const dir = project(t, {
+    'size.ts': '/** @param {number[]} xs\n * @ensures result >= 0 */\n' +
+      'export const size: (value: {length: number}) => number = xs => xs.length;',
+  });
+  // A record with length -1 satisfies the contextual type. Treating xs
+  // as a real array would silently assume a nonnegative length.
+  const report = run(dir, ['check', '--typed', '--strict', 'size.ts'], 1);
+  assert.equal(report.summary.proved, 0);
+  assert.match(report.files[0].errors[0].message, /unsupported compiler type/);
+});
+
+test('noUnused checks real sources without rejecting synthetic declarations', t => {
+  const dir = project(t, {
+    'tsconfig.json': JSON.stringify({compilerOptions: {
+      strict: true, types: [], lib: ['ES2022'], target: 'ES2022', allowJs: true, checkJs: true,
+      noUnusedLocals: true, noUnusedParameters: true,
+    }}),
+    'yes.ts': '/** @requires x >= 0\n * @ensures x >= 0 */\nexport function yes(x: number) { return x; }',
+    'size.js': '/** @param {string} s\n * @ensures result === s.length */\nexport function size(s) {return s.length;}',
+    'box.ts': '/** @invariant this.x >= 0 */\nexport class Box { x: number; constructor() { this.x = 0; } }',
+  });
+  const check = ['check', '--project', 'tsconfig.json'];
+  const good = run(dir, [...check, 'yes.ts', 'size.js', 'box.ts']);
+  assert.equal(good.summary.proved, 3);
+  writeFileSync(join(dir, 'extra.ts'), 'export function broken(x: number) { return 0; }');
+  const bad = run(dir, [...check, 'yes.ts'], 1);
+  assert.match(bad.files[0].errors[0].message, /extra\.ts:1:\d+: TS6133/);
+  assert.deepEqual(bad.files[0].functions, []);
+});
+
+test('a missing compiler cannot silently select the ordinary parser', t => {
+  const dir = project(t, { 'f.ts': '/** @verify */ function f(): number {return 0;}' });
+  const report = run(dir, ['check', '--typed', 'f.ts'], 1, join(dir, 'missing'));
+  assert.match(report.files[0].errors[0].message, /shakeits-tsc/);
+  assert.deepEqual(report.files[0].functions, []);
+});
+
+test('project aliases work in config mode and Lean reads the same signatures', t => {
+  const dir = project(t, {
+    'shakeits.toml': '[check]\nproject = "tsconfig.json"\n',
+    'tsconfig.json': JSON.stringify({compilerOptions: {
+      strict: true, types: [], lib: ['ES2022'], target: 'ES2022',
+      paths: {'@units': ['./units.ts']},
+    }, include: ['*.ts']}),
+    'units.ts': 'export type Count = number;',
+    'entry.sts': 'import type { Count } from "@units";\n@ensures result === n + 1\nexport function inc(n: Count) {return n + 1;}',
+  });
+  const report = run(dir, ['check', '--lean-all', '--emit-lean', 'proofs', 'entry.sts']);
+  assert.equal(report.summary.proved, 1);
+  const lean = run(dir, ['lean', 'check', 'proofs', 'entry.sts']);
+  assert.equal(lean.summary.sorry, 1);
+  assert.equal(lean.summary.proved, 0);
+});

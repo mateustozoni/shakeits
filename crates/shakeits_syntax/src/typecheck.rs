@@ -3,9 +3,14 @@
 //! this and loop variables already have their real types. Nothing is emitted
 //! or executed. Only errors inside a clause are diagnostics for the user.
 
-use crate::Lang;
 use crate::sites::{ContractSite, InvariantSite, Position, contract_sites};
+use crate::{Lang, LineIndex};
+use std::collections::HashMap;
 use std::ops::Range;
+
+const PROBE_PREFIX: &str = "(0).";
+const PROBE: &str = "__shakeits_typecheck_probe";
+const MISSING_PROBE: &str = "no type-check probe diagnostic (check the checker and @ts-nocheck)";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContractDiagnostic {
@@ -97,7 +102,65 @@ impl Synthetic {
     /// A positive control. A successful no-op command, a file suppressed by
     /// @ts-nocheck or a checker skipping semantic analysis cannot certify a file.
     pub fn checker_input(&self) -> String {
-        format!("{}(0).__shakeits_typecheck_probe;\n", self.source)
+        format!("{}{PROBE_PREFIX}{PROBE};\n", self.source)
+    }
+
+    /// Map compiler errors for this file's in-memory [Self::checker_input].
+    /// The caller checks paths and handles errors in dependencies. Each entry
+    /// carries a zero-based UTF-8 byte offset, TypeScript code and message.
+    /// The typed pass checks the unmodified program first. Only the probe
+    /// and unused synthetic declarations are expected outside a clause.
+    pub fn checked_overlay(
+        &self,
+        diagnostics: &[(usize, u32, String)],
+    ) -> Result<Vec<ContractDiagnostic>, String> {
+        let index = LineIndex::new(&self.source);
+        let mut mapped = Vec::new();
+        let mut probe = false;
+        for (start, code, message) in diagnostics {
+            if *start == self.source.len() + PROBE_PREFIX.len()
+                && *code == 2339
+                && message.contains(PROBE)
+            {
+                if probe {
+                    return Err("duplicate type-check probe diagnostic".into());
+                }
+                probe = true;
+                continue;
+            }
+            if *start >= self.source.len() || !self.source.is_char_boundary(*start) {
+                return Err(format!(
+                    "invalid contract checker offset {start} for TS{code}: {message}"
+                ));
+            }
+            let line =
+                index.line(u32::try_from(*start).map_err(|_| "contract checker offset overflow")?);
+            let first = index.starts[line as usize - 1] as usize;
+            let column = self.source[first..*start].encode_utf16().count() as u32 + 1;
+            let diagnostic = Diagnostic {
+                path: "",
+                line,
+                column,
+                code: *code,
+                message,
+            };
+            if let Some(d) = self.map(&diagnostic) {
+                mapped.push(d);
+            } else if *code == 6133 && self.generated.iter().any(|r| r.contains(&line)) {
+                // A predicate need not mention `result`. Its wrapper and the
+                // helper declarations have no callers in the user program.
+                // Keep all TS6133 errors in real source and in predicates.
+                continue;
+            } else {
+                return Err(format!(
+                    "unexpected diagnostic outside a contract at byte {start}: TS{code}: {message}"
+                ));
+            }
+        }
+        if !probe {
+            return Err(MISSING_PROBE.into());
+        }
+        Ok(mapped)
     }
 
     /// Validate the complete plain-text checker response, including the
@@ -109,6 +172,7 @@ impl Synthetic {
     ) -> Result<Vec<ContractDiagnostic>, String> {
         let mut probe = false;
         let mut diagnostics = Vec::new();
+        let mut generated_error = None;
         for row in output.lines() {
             let Some(d) = parse_line(row.trim_start()) else {
                 if row.trim().is_empty()
@@ -122,22 +186,42 @@ impl Synthetic {
             if d.path.rsplit(['/', '\\']).next() != Some(filename) {
                 return Err(row.to_owned());
             }
-            if d.line == self.line
-                && d.code == 2339
-                && d.message.contains("__shakeits_typecheck_probe")
-            {
+            if d.line == self.line && d.code == 2339 && d.message.contains(PROBE) {
                 probe = true;
             } else if let Some(mapped) = self.map(&d) {
                 diagnostics.push(mapped);
             } else if self.generated.iter().any(|r| r.contains(&d.line)) || d.line >= self.line {
-                return Err(format!("error in generated contract checks: {row}"));
+                // Report an unresolved original import first even if a
+                // generated return annotation also failed to type-check.
+                generated_error.get_or_insert(row);
+            } else if matches!(
+                d.code,
+                1192 | 2305
+                    | 2306
+                    | 2307
+                    | 2459
+                    | 2614
+                    | 2688
+                    | 2724
+                    | 2792
+                    | 2834
+                    | 2835
+                    | 6053
+                    | 7016
+            ) {
+                // An unresolved import can make a clause involving that
+                // type silently pass through TypeScript's error type.
+                return Err(format!(
+                    "isolated --typecheck-contracts cannot resolve this import. Use --typed or --project tsconfig.json. {row}"
+                ));
             }
             // Other errors are in the original program. Leave them to tsc.
         }
+        if let Some(row) = generated_error {
+            return Err(format!("error in generated contract checks: {row}"));
+        }
         if !probe {
-            return Err(
-                "no type-check probe diagnostic (check the checker and @ts-nocheck)".into(),
-            );
+            return Err(MISSING_PROBE.into());
         }
         Ok(diagnostics)
     }
@@ -213,6 +297,28 @@ enum Site<'a> {
 }
 
 pub fn synthesize(source: &str, lang: Lang) -> Synthetic {
+    synthesize_with_returns(source, lang, &HashMap::new())
+}
+
+// Only a restricted set of compiler-derived names can be inserted as
+// TypeScript or JSDoc source. Keep the normal ReturnType fallback otherwise.
+fn simple_return(ty: &str) -> bool {
+    matches!(ty, "number" | "boolean" | "string" | "void")
+        || matches!(
+            ty.strip_prefix("readonly ").unwrap_or(ty),
+            "number[]" | "boolean[]" | "string[]"
+        )
+}
+
+/// Use primitive and array return types from the compiler's original-file
+/// query when the source omits a return annotation. A direct type avoids
+/// resolving the function name inside a scope where it may be shadowed.
+/// Keys are function names or qualified class member names.
+pub fn synthesize_with_returns(
+    source: &str,
+    lang: Lang,
+    returns: &HashMap<String, String>,
+) -> Synthetic {
     let sites = contract_sites(source, lang);
     let src = &sites.ts_source;
     let original: Vec<_> = source.lines().collect();
@@ -256,7 +362,11 @@ pub fn synthesize(source: &str, lang: Lang) -> Synthetic {
                         f.type_params, f.params
                     ));
                 }
-                let ret = f.ret.as_deref().unwrap_or(&f.inferred_return);
+                let inferred = returns
+                    .get(&f.name)
+                    .map(String::as_str)
+                    .filter(|ty| !f.name.ends_with(".constructor") && simple_return(ty));
+                let ret = f.ret.as_deref().or(inferred).unwrap_or(&f.inferred_return);
                 // Narrow later clauses with earlier preconditions, without
                 // altering flow analysis in the implementation itself.
                 out.push("void (() => {\n");
@@ -424,6 +534,130 @@ mod tests {
             assert!(
                 s.checked_diagnostics("contracts.ts", &output).is_err(),
                 "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn isolated_check_rejects_import_failures_even_with_a_valid_probe() {
+        let src = "import type { Box } from './types';\n/** @ensures result.n > 0 */\nconst f = (x: Box) => x;";
+        let s = synthesize(src, Lang::TypeScript);
+        for code in [2307, 2792, 7016] {
+            let out = format!(
+                "contracts.ts(1,26): error TS{code}: Cannot find module './types'.\ncontracts.ts({},5): error TS2339: Property '{PROBE}' does not exist.",
+                s.line
+            );
+            let error = s.checked_diagnostics("contracts.ts", &out).unwrap_err();
+            assert!(
+                error.contains("--typed") && error.contains("./types"),
+                "{error}"
+            );
+        }
+
+        let js = "/** @ensures result > 0 */\nfunction result(x) { return x; }\n/** @param {import('./types').Box} x\n * @ensures result.n > 0 */\nfunction f(x) { return x; }";
+        let s = synthesize(js, Lang::JavaScript);
+        let import_line = s.source[..s.source.find("import(").unwrap()]
+            .lines()
+            .count();
+        let out = format!(
+            "contracts.js({},1): error TS2502: Self reference.\ncontracts.js({import_line},20): error TS2307: Cannot find module './types'.\ncontracts.js({},5): error TS2339: Property '{PROBE}' does not exist.",
+            s.generated[0].start, s.line
+        );
+        let error = s.checked_diagnostics("contracts.js", &out).unwrap_err();
+        assert!(
+            error.contains("--typed") && error.contains("./types"),
+            "{error}"
+        );
+    }
+
+    fn marker(s: &Synthetic) -> (usize, u32, String) {
+        (
+            s.checker_input().rfind(PROBE).unwrap(),
+            2339,
+            format!("Property '{PROBE}' does not exist."),
+        )
+    }
+
+    #[test]
+    fn overlay_maps_multiple_byte_offsets_to_original_utf16_columns() {
+        let src = "// café 😀\r\n/** @requires x.lenght > 0\r\n * @ensures result &&\r\n *    '😀' !== x && x.unk !== 0 */\r\nfunction f(x: string) { return true; }";
+        let s = synthesize(src, Lang::TypeScript);
+        let diagnostics = [
+            (s.source.rfind("lenght").unwrap(), 2551, "typo".into()),
+            marker(&s),
+            (s.source.rfind("unk").unwrap(), 2339, "missing".into()),
+        ];
+        let mapped = s.checked_overlay(&diagnostics).unwrap();
+        assert_eq!(mapped.len(), 2);
+        assert_eq!((mapped[0].line, mapped[0].column), (2, 17));
+        assert_eq!(mapped[0].clause_kind, "requires");
+        assert_eq!((mapped[1].line, mapped[1].column), (4, 23));
+        assert_eq!(mapped[1].clause_kind, "ensures");
+        assert_eq!(mapped[1].message, "missing");
+    }
+
+    #[test]
+    fn overlay_requires_exactly_one_probe_and_valid_positions() {
+        let s = synthesize(
+            "@requires x !== '😀'\nfunction f(x: string) {}",
+            Lang::ShakeTs,
+        );
+        let probe = marker(&s);
+        assert!(
+            s.checked_overlay(std::slice::from_ref(&probe))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(s.checked_overlay(&[]).is_err());
+        for invalid in [
+            0,
+            s.source.find('😀').unwrap() + 1,
+            s.source.len(),
+            usize::MAX,
+        ] {
+            assert!(
+                s.checked_overlay(&[probe.clone(), (invalid, 2339, "bad".into())])
+                    .is_err()
+            );
+        }
+        for invalid in [
+            vec![probe.clone(), probe.clone()],
+            vec![(probe.0 + 1, probe.1, probe.2.clone())],
+            vec![(probe.0, 2551, probe.2.clone())],
+            vec![(probe.0, probe.1, "different".into())],
+            vec![
+                probe.clone(),
+                (s.source.find("declare").unwrap(), 2304, "broken".into()),
+            ],
+        ] {
+            assert!(s.checked_overlay(&invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn typed_returns_avoid_shadowed_names_and_keep_annotations() {
+        let src = "/** @ensures result > 0 */\nfunction result(n: number) { return n; }\n/** @ensures result.length >= 0 */\nfunction shadow(shadow: string[]) { return shadow; }\n/** @ensures result */\nfunction exact(): boolean { return true; }";
+        let returns = HashMap::from([
+            ("result".into(), "number".into()),
+            ("shadow".into(), "readonly string[]".into()),
+            ("exact".into(), "string".into()),
+        ]);
+        let s = synthesize_with_returns(src, Lang::TypeScript, &returns);
+        assert!(s.source.contains("(result: number)"));
+        assert!(s.source.contains("(result: readonly string[])"));
+        assert!(s.source.contains("(result: boolean)"));
+        assert!(!s.source.contains("ReturnType"));
+
+        let js =
+            "/** @param {number} x\n * @ensures result > 0 */\nfunction result(x) { return x; }";
+        let s = synthesize_with_returns(js, Lang::JavaScript, &returns);
+        assert!(s.source.contains("@param {number} result"));
+        for ty in ["any", "unknown", "*/evil", "number) => true"] {
+            let invalid = HashMap::from([("result".into(), ty.to_owned())]);
+            let s = synthesize_with_returns(js, Lang::JavaScript, &invalid);
+            assert!(
+                s.source
+                    .contains("@param {ReturnType<typeof result>} result")
             );
         }
     }

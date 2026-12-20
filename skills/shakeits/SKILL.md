@@ -43,6 +43,14 @@ With the MCP server (`shakeits-mcp`) the same steps are the tools
 `shakeits_check`, `shakeits_context_status`, `shakeits_context_prompt` and
 `shakeits_stamp`.
 
+Use a named function or one top-level `const` arrow per declaration.
+For imported types or inferred return types, use `shakeits check --typed FILE`
+with the matching `shakeits-tsc` helper. Use `--project tsconfig.json` when
+the strict project supplies aliases or custom resolution. It includes
+predicate checking. Fix any compiler errors before interpreting proof
+results. The MCP check and Lean tools take `typed` or `project` and use
+`path` as the location of an unsaved `source` buffer.
+
 ## Guardrails
 
 Never get a pass by:
@@ -232,9 +240,10 @@ function is meant for whole numbers.
 
 - Types other than `number`, `boolean`, `string`, arrays of those or of
   immutable objects, `void`, immutable objects, `T | undefined`, literal
-  unions and discriminated unions: classes, generics, other unions
+  unions and discriminated unions. Class instances as parameters, generics, other unions
   (`number | string`, object unions without a literal tag field) and arrays of
-  arrays or of optionals make the function skipped.
+  arrays or of optionals are unsupported. Simple classes can have contracts
+  on constructors and methods. Use `this.field` for their instance state.
 - Destructuring, spread, optional calls `f?.()`, `xs?.[i]`, loose `==` (only
   `== null` / `!= null` work), `switch` cases that fall through.
 - Shadowing a variable (a `let` with the name of a parameter or earlier local).
@@ -242,7 +251,8 @@ function is meant for whole numbers.
   divisor.
 - Mutating a parameter array or aliasing a mutable local (`const b = a`); returning a parameter array. Copy with `xs.slice()` first.
 - Methods other than the ones above and calls to functions not in the same file.
-- Assigning object fields; `split`, `replace`, `trim` and other string methods.
+- Assigning object fields outside a constructor. Avoid regular expressions,
+  a limit argument to `split` and replacement strings with `$` patterns.
 
 ## What to copy
 

@@ -38,9 +38,8 @@ pub(crate) enum TypeDef<'a> {
 pub(crate) type TypeEnv<'a> = HashMap<String, TypeDef<'a>>;
 
 /// Where a function body sits: at the top level, or in a class (DESIGN A29).
-pub(crate) enum Site {
-    Function,
-    Arrow,
+pub(crate) enum Site<'a> {
+    Function(Option<&'a crate::signatures::Signatures>),
     /// A static method: no `this`.
     Static,
     /// An instance method: `this` is an object parameter with the class's fields.
@@ -68,7 +67,7 @@ pub(crate) fn lower_function<'a>(
     lines: &LineIndex,
     loops: &LoopCtx<'_>,
     types: &TypeEnv<'a>,
-    site: &Site,
+    site: &Site<'_>,
     method_name: Option<&str>,
 ) -> R<Function> {
     let line = lines.line(f.span.start);
@@ -89,17 +88,26 @@ pub(crate) fn lower_function<'a>(
         );
     }
 
+    let resolved = match (site, &f.id) {
+        (Site::Function(Some(signatures)), Some(id)) => {
+            let Some(sig) = signatures.get(&id.span.start) else {
+                return err(line, format!("missing checked signature for `{name}`"));
+            };
+            if sig.name != name
+                || sig.span != (id.span.start..id.span.end)
+                || sig.parameters.len() != f.params.items.len()
+            {
+                return err(line, format!("checked signature does not match `{name}`"));
+            }
+            Some(sig)
+        }
+        _ => None,
+    };
     let mut params = Vec::new();
     if let Site::Instance(fields) = site {
         params.push(("this".to_string(), Ty::Object(fields.clone())));
     }
-    for p in &f.params.items {
-        if matches!(site, Site::Arrow) && p.initializer.is_some() {
-            return err(
-                line,
-                format!("`{name}`: default values for parameters are not supported"),
-            );
-        }
+    for (index, p) in f.params.items.iter().enumerate() {
         if matches!(site, Site::Ctor(_)) && (p.accessibility.is_some() || p.readonly) {
             return err(
                 line,
@@ -108,8 +116,8 @@ pub(crate) fn lower_function<'a>(
                 ),
             );
         }
-        let pname = match &p.pattern {
-            BindingPattern::BindingIdentifier(b) => b.name.to_string(),
+        let (pname, span) = match &p.pattern {
+            BindingPattern::BindingIdentifier(b) => (b.name.to_string(), b.span.start..b.span.end),
             _ => {
                 return err(
                     line,
@@ -117,15 +125,45 @@ pub(crate) fn lower_function<'a>(
                 );
             }
         };
+        if p.initializer.is_some() {
+            return err(
+                line,
+                format!("`{name}`: default values for parameters are not supported"),
+            );
+        }
+        let checked = if let Some(sig) = resolved {
+            let param = &sig.parameters[index];
+            if param.name != pname || param.span != span {
+                return err(
+                    line,
+                    format!("checked parameter does not match `{name}.{pname}`"),
+                );
+            }
+            param.ty.as_ref()
+        } else {
+            None
+        };
         let jsdoc = contract
             .param_types
             .iter()
             .find(|(n, _)| *n == pname)
             .map(|(_, t)| t.as_str());
-        let ty = match (&p.type_annotation, jsdoc) {
-            (Some(t), _) => lower_type(&t.type_annotation, lines.line(t.span.start), types, 0)?,
-            (None, Some(t)) => jsdoc_ty(t, line)?,
-            (None, None) => {
+        let ty = match (checked, &p.type_annotation, jsdoc) {
+            (Some(ty), _, _) => ty.clone(),
+            (None, Some(t), _) => {
+                lower_type(&t.type_annotation, lines.line(t.span.start), types, 0)?
+            }
+            // In a checked signature a missing fact is an unsupported type.
+            // A TypeScript arrow can have a contextual type which disagrees
+            // with its JSDoc. Never replace that type with a comment.
+            (None, None, Some(t)) if resolved.is_none() => jsdoc_ty(t, line)?,
+            (None, None, _) if resolved.is_some() => {
+                return err(
+                    line,
+                    format!("`{name}`: unsupported compiler type for parameter `{pname}`"),
+                );
+            }
+            (None, None, _) => {
                 return err(
                     line,
                     format!(
@@ -151,11 +189,15 @@ pub(crate) fn lower_function<'a>(
         Site::Ctor(fields) => Some(Ty::Object(fields.clone())),
         _ => None,
     };
-    let ret = match (&f.return_type, &contract.return_type) {
-        _ if ctor_ret.is_some() => ctor_ret.expect("checked"),
-        (Some(t), _) => lower_type(&t.type_annotation, lines.line(t.span.start), types, 0)?,
-        (None, Some(t)) => jsdoc_ty(t, line)?,
-        (None, None) => {
+    let resolved_ret = ctor_ret.or_else(|| resolved.and_then(|s| s.result.clone()));
+    let ret = match (resolved_ret, &f.return_type, &contract.return_type) {
+        (Some(t), _, _) => t,
+        (None, Some(t), _) => lower_type(&t.type_annotation, lines.line(t.span.start), types, 0)?,
+        (None, None, Some(t)) if resolved.is_none() => jsdoc_ty(t, line)?,
+        (None, None, _) if resolved.is_some() => {
+            return err(line, format!("`{name}`: unsupported compiler return type"));
+        }
+        (None, None, _) => {
             return err(
                 line,
                 format!("`{name}`: needs an explicit return type (`@returns {{...}}` in JS)"),

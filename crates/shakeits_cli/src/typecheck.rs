@@ -5,32 +5,11 @@
 //! see docs/tsc-rs.md), found next to this binary or on PATH. Set
 //! `SHAKEITS_TSC` to use another `tsc`-compatible command (`tsc`, `tsgo`, ...).
 
-use std::path::PathBuf;
+pub use shakeits_syntax::compiler::checker;
 use std::process::Command;
 
 use shakeits_syntax::Lang;
 use shakeits_syntax::typecheck::{ContractDiagnostic, synthesize};
-
-pub fn checker() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("SHAKEITS_TSC") {
-        return Some(PathBuf::from(p));
-    }
-    let name = format!("shakeits-tsc{}", std::env::consts::EXE_SUFFIX);
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(PathBuf::from))
-    {
-        let p = dir.join(&name);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|d| d.join(&name))
-            .find(|p| p.is_file())
-    })
-}
 
 pub fn check_contracts(source: &str, lang: Lang) -> Result<Vec<ContractDiagnostic>, String> {
     let synthetic = synthesize(source, lang);

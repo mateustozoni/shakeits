@@ -110,6 +110,9 @@ pub struct Settings {
     pub float: bool,
     pub require_context: bool,
     pub typecheck: bool,
+    pub typed: bool,
+    pub project: Option<PathBuf>,
+    pub path: Option<PathBuf>,
 }
 
 impl Settings {
@@ -135,6 +138,9 @@ impl Settings {
             float: cfg.float.unwrap_or(false),
             require_context: cfg.require_context.unwrap_or(false),
             typecheck: cfg.typecheck_contracts.unwrap_or(false),
+            typed: cfg.typed.unwrap_or(false) || cfg.project.is_some(),
+            project: cfg.project,
+            path: path.map(Path::to_path_buf),
         };
         (settings, notes)
     }
@@ -222,7 +228,36 @@ fn context_diag(doc: &FunctionDoc, verified: bool, require: bool) -> Option<Diag
 /// polled between obligations so a stale run stops early.
 pub fn analyze(src: &str, lang: Lang, s: &Settings, cancelled: &dyn Fn() -> bool) -> Analysis {
     let mut a = Analysis::default();
-    let module = parse_module_as(src, lang);
+    let module = if s.typed {
+        if cancelled() {
+            return a;
+        }
+        let Some(path) = s.path.as_deref() else {
+            a.diags.push(diag(
+                1,
+                Severity::Error,
+                "typed",
+                "Save this document to resolve its imports".into(),
+            ));
+            return a;
+        };
+        match crate::typed::analyze(path, src, lang, s.project.as_deref()) {
+            Ok(typed) => {
+                for issue in typed.issues {
+                    let mut d = diag(issue.line, Severity::Error, "typed", issue.message);
+                    d.column = Some(issue.column);
+                    a.diags.push(d);
+                }
+                typed.module
+            }
+            Err(e) => {
+                a.diags.push(diag(1, Severity::Error, "typed", e));
+                return a;
+            }
+        }
+    } else {
+        parse_module_as(src, lang)
+    };
     for e in &module.errors {
         a.diags.push(diag(
             e.line,
@@ -231,7 +266,7 @@ pub fn analyze(src: &str, lang: Lang, s: &Settings, cancelled: &dyn Fn() -> bool
             e.message.clone(),
         ));
     }
-    if s.typecheck && !cancelled() {
+    if s.typecheck && !s.typed && !cancelled() {
         match crate::typecheck::check_contracts(src, lang) {
             Ok(diags) => {
                 for d in diags {
@@ -963,6 +998,9 @@ mod tests {
             float: false,
             require_context: false,
             typecheck: false,
+            typed: false,
+            project: None,
+            path: None,
         }
     }
 
