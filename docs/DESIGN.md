@@ -535,6 +535,14 @@ lets recursion through, at the price of proving partial correctness only.
   execution through cyclic imports during initialization is outside the
   model.
 
+- **A34. Both parsers must agree on typed bodies.** The compiler and the
+  proof parser independently project the implementation into a [shared
+  sequence of operations](../crates/shakeits_body/src/lib.rs). Compare
+  every node, including the start position, values, operator and child
+  counts. A disagreement prevents proof. The projection omits types,
+  which the compiler checks separately. Agreement is necessary for a
+  typed proof but cannot detect a modelling error shared by both paths.
+
 ## Open questions
 
 - Lean 4, Z3, or both in layers? Current answer: Z3 first, and obligations it

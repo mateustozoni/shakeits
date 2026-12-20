@@ -565,6 +565,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "shakeits_body"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "shakeits_cli"
 version = "0.7.0"
 dependencies = [
@@ -594,6 +601,7 @@ dependencies = [
  "oxc_syntax",
  "serde",
  "serde_json",
+ "shakeits_body",
 ]
 
 [[package]]

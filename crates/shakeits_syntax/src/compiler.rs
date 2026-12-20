@@ -1,5 +1,5 @@
 //! Type-check one buffer and its contracts in their original module context.
-//! Only the pristine program supplies resolved types to the proof engine.
+//! Only the pristine program supplies resolved types and runtime syntax.
 //! The second overlay contains synthetic predicates and a deliberate type
 //! error. Its positions must never be used for the function signatures.
 
@@ -76,6 +76,7 @@ struct Function {
     parameters: Vec<Param>,
     return_type: Option<String>,
     return_shape: Option<Shape>,
+    body: Option<shakeits_body::Body>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -201,13 +202,7 @@ fn invoke(cmd: &mut Command, payload: &[u8]) -> Result<Report, String> {
         .map_err(|e| format!("{NEED_HELPER}: {e}"))?;
     let report: Report = serde_json::from_slice(&out.stdout)
         .map_err(|e| format!("{NEED_HELPER}. Invalid response: {e}"))?;
-    if report.version != 1
-        || report.diagnostics.is_empty() != out.status.success()
-        || (!out.status.success() && !report.files.is_empty())
-    {
-        return Err(format!("{NEED_HELPER}. Invalid compiler status"));
-    }
-    Ok(report)
+    report.validate(out.status.success())
 }
 
 fn ty(name: &str) -> Result<Ty, String> {
@@ -245,6 +240,36 @@ impl SourceFile {
 }
 
 impl Report {
+    fn validate(self, success: bool) -> Result<Self, String> {
+        if self.version != 2 {
+            return Err(format!(
+                "{NEED_HELPER}. Expected compiler protocol 2, got {}",
+                self.version
+            ));
+        }
+        if self.diagnostics.is_empty() != success || (!success && !self.files.is_empty()) {
+            return Err(format!("{NEED_HELPER}. Invalid compiler status"));
+        }
+        for file in &self.files {
+            let methods = file
+                .classes
+                .iter()
+                .flat_map(|c| c.methods.iter().map(|m| &m.signature));
+            if file.references.is_none()
+                || file
+                    .functions
+                    .iter()
+                    .chain(methods)
+                    .any(|f| f.body.is_none())
+            {
+                return Err(format!(
+                    "{NEED_HELPER}. Missing compiler references or body syntax"
+                ));
+            }
+        }
+        Ok(self)
+    }
+
     fn checked_file(self, path: &Path, text: &str) -> Result<SourceFile, String> {
         let mut matches = self.files.into_iter().filter(|f| same_path(&f.path, path));
         let file = matches
@@ -296,6 +321,7 @@ impl Function {
                 .map(Param::checked)
                 .collect::<Result<_, _>>()?,
             result,
+            body: self.body,
         })
     }
 }
@@ -510,7 +536,7 @@ mod tests {
             "path":path, "functions":[], "fnv1a64":source_id(text), "byteLength":text.len(),
         });
         let report = |files| Report {
-            version: 1,
+            version: 2,
             files,
             diagnostics: vec![],
         };
@@ -662,6 +688,99 @@ mod tests {
         assert!(check(json!([])).unwrap().is_some());
     }
 
+    fn value_report() -> (&'static str, serde_json::Value) {
+        let text =
+            "/** @verify */\r\nexport function value(): number { /* 🦀 */\r\n  return 3 - 2;\r\n}";
+        let f = text.find("value").unwrap();
+        let lhs = text.find('3').unwrap();
+        (
+            text,
+            json!({
+                "version":2, "diagnostics":[],
+                "files":[{"path":"num.ts","byteLength":text.len(),"fnv1a64":source_id(text),
+                    "references":[],
+                    "functions":[{
+                        "name":"value","start":f,"end":f+5,"parameters":[],"returnType":"number",
+                        "body":{"Parsed":[
+                            {"at":text.find('{').unwrap(),"op":{"Block":1}},
+                            {"at":text.find("return").unwrap(),"op":{"Return":true}},
+                            {"at":lhs,"op":{"Binary":"-"}},
+                            {"at":lhs,"op":{"Number":3_f64.to_bits()}},
+                            {"at":text.find('2').unwrap(),"op":{"Number":2_f64.to_bits()}}
+                        ]}
+                    }]
+                }]
+            }),
+        )
+    }
+
+    #[test]
+    fn incomplete_or_old_compiler_responses_cannot_bypass_the_syntax_check() {
+        let (_, report) = value_report();
+        for (pointer, bad) in [
+            ("/version", json!(1)),
+            ("/files/0/references", json!(null)),
+            ("/files/0/functions/0/body", json!(null)),
+        ] {
+            let mut value = report.clone();
+            *value.pointer_mut(pointer).unwrap() = bad;
+            let response: Report = serde_json::from_value(value).unwrap();
+            assert!(response.validate(true).is_err(), "{pointer}");
+        }
+        let mut value = report;
+        value["files"][0]["classes"] = json!([{
+            "name":"Counter","start":0,"end":7,"fields":[],"methods":[{
+                "name":"read","start":10,"end":14,"parameters":[],"static":true
+            }]
+        }]);
+        let response: Report = serde_json::from_value(value).unwrap();
+        assert!(response.validate(true).is_err());
+    }
+
+    #[test]
+    fn a_different_runtime_tree_cannot_reach_the_verifier() {
+        let (text, report) = value_report();
+        let parse = |json| {
+            let report: Report = serde_json::from_value(json).unwrap();
+            let file = report
+                .validate(true)
+                .unwrap()
+                .checked_file(Path::new("num.ts"), text)
+                .unwrap();
+            let (signatures, _) = file.signatures().unwrap();
+            parse_typed(text, Lang::TypeScript, &signatures)
+        };
+        let valid = parse(report.clone());
+        assert!(valid.errors.is_empty(), "{:?}", valid.errors);
+        assert!(valid.functions[0].verify);
+        let expected = &report["files"][0]["functions"][0]["body"]["Parsed"];
+        let mut extra = expected.as_array().unwrap().clone();
+        extra.push(json!({"at":0,"op":"Empty"}));
+        for (path, replacement) in [
+            ("", json!("Unsupported")),
+            ("/Parsed", json!([])),
+            ("/Parsed", json!(extra)),
+            ("/Parsed", json!(&expected.as_array().unwrap()[..4])),
+            ("/Parsed/0/op/Block", json!(2)),
+            ("/Parsed/1/op/Return", json!(false)),
+            ("/Parsed/2/op/Binary", json!("+")),
+            ("/Parsed/3/op/Number", json!(4_f64.to_bits())),
+            ("/Parsed/4/at", json!(0)),
+        ] {
+            let mut stale = report.clone();
+            *stale["files"][0]["functions"][0]["body"]
+                .pointer_mut(path)
+                .unwrap() = replacement;
+            let bad = parse(stale);
+            assert!(bad.functions.is_empty(), "{path}");
+            assert_eq!(bad.errors.len(), 1, "{path}");
+            assert!(bad.errors[0].message.contains("body of `value`"), "{path}");
+            if path.starts_with("/Parsed/") && !path.starts_with("/Parsed/0/") {
+                assert_eq!(bad.errors[0].line, 3);
+            }
+        }
+    }
+
     #[test]
     fn compiler_references_match_both_identifiers_and_the_initializer() {
         use crate::ir::{Expr, ExprKind, Stmt};
@@ -720,7 +839,8 @@ mod tests {
             *stale.pointer_mut(path).unwrap() = change;
             assert!(parse(stale).is_err(), "{path}");
         }
-        // A v1 helper without references leaves the name unresolved.
+        // With a manually built signature and no references, the syntax
+        // library leaves the name unresolved. The CLI requires protocol 2.
         let mut legacy = report;
         legacy.as_object_mut().unwrap().remove("references");
         assert!(matches!(&parse(legacy).unwrap()[0], Stmt::Return {

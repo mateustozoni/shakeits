@@ -209,14 +209,19 @@ checks and `noCheck`. Unchecked project sources and TypeScript error
 suppression directives also prevent a successful query. Facts mode accepts
 no extra compiler flags and forces `noEmit`.
 
-## JSON protocol v1
+## JSON protocol v2
+
+Use a matching compiler helper. Version 2 adds runtime syntax for each
+implementation and requires the reference list. An older helper produces
+an explicit version error before verification begins. The ordinary
+`--typecheck-contracts` mode still accepts a compatible standalone checker.
 
 For the sample above, the response looks like this with an illustrative
 absolute path.
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "files": [{
     "path": "/example/f.ts",
     "byteLength": 36,
@@ -224,7 +229,18 @@ absolute path.
     "functions": [{
       "name": "f", "start": 9, "end": 10,
       "parameters": [{"name": "x", "start": 11, "end": 12, "ty": "number"}],
-      "returnType": "number"
+      "returnType": "number",
+      "body": {"Parsed": [
+        {"at": 22, "op": {"Block": 1}},
+        {"at": 24, "op": {"Return": true}},
+        {"at": 31, "op": {"Name": ["x", 32]}}
+      ]}
+    }],
+    "classes": [],
+    "locals": [],
+    "references": [{
+      "name": "x", "start": 31, "end": 32,
+      "declaration": {"name": "x", "start": 11, "end": 12}
     }]
   }],
   "diagnostics": []
@@ -276,9 +292,22 @@ absolute path.
   a simple variable or parameter in this file. Other symbols have a null
   declaration. A reference may include a `constant` taken from an eligible
   module initializer, for example `{"number":3}`, `{"boolean":false}` or
-  `{"string":[65,55357,56832]}` with UTF-16 code units. A v1 helper without
-  this array cannot introduce a module constant. Positions from the
+  `{"string":[65,55357,56832]}` with UTF-16 code units. Positions from the
   predicate overlay never supply values for proofs.
+* A function, arrow, method or constructor has a `body`. Its `Parsed`
+  sequence lists each runtime operation before its children in source
+  order. Each `at` marks the first token in UTF-8 bytes. Counts and flags
+  distinguish branches, omitted values and argument lists. Numeric
+  literals use the 64 bits of the JavaScript double as an unsigned integer.
+  Decode them losslessly. Strings and template chunks use UTF-16 code units.
+  See the [operation definitions](../crates/shakeits_body/src/lib.rs).
+  The value `"Unsupported"` indicates an unrepresentable body or a tree
+  deeper than 128 operations. It can never authorize a proof.
+* The proof parser independently projects the original body into this
+  format. The two sequences must agree exactly before a supported body
+  reaches the verifier. This check covers interpreted syntax, including
+  parentheses around optional chains. It cannot establish that the proof
+  model is a complete account of JavaScript execution.
 * A diagnostic carries `path`, `start`, `end`, `code` and `message`. Positions
   follow the same byte convention. When a source location is available,
   `line` and `column` are one-based, counting columns in UTF-16 code units

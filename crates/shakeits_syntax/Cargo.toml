@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+shakeits_body = { path = "../shakeits_body" }
 serde.workspace = true
 serde_json.workspace = true
 oxc_allocator.workspace = true

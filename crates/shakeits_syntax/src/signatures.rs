@@ -1,6 +1,6 @@
 //! Types supplied by a compiler outside the oxc dependency graph. Match by
 //! byte spans AND spelling, including each parameter, before using any type.
-//! The compiler never supplies statements or contracts.
+//! Runtime syntax is compared with the proof parser's input before proof.
 
 use crate::ir::Ty;
 use std::collections::HashMap;
@@ -29,6 +29,9 @@ pub struct Signature {
     pub span: Range<u32>,
     pub parameters: Vec<Parameter>,
     pub result: Option<Ty>,
+    /// Required by compiler protocol 2. Tests and direct users of the
+    /// syntax library may supply a signature without a compiler program.
+    pub body: Option<shakeits_body::Body>,
 }
 
 #[derive(Debug)]
@@ -52,6 +55,6 @@ pub struct Signatures {
     pub functions: HashMap<u32, Signature>,
     pub classes: HashMap<u32, Class>,
     pub locals: HashMap<u32, Local>,
-    /// Older v1 checkers cannot resolve references or supply constants.
+    /// Absent only when building signatures without a compiler program.
     pub references: Option<References>,
 }

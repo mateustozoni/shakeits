@@ -273,6 +273,14 @@ pub(crate) fn lower_function<'a>(
         }),
         Body::Ambient => err(line, "function has no body"),
     };
+    // Keep the existing diagnostic for unsupported syntax. For every
+    // accepted body, independently check the two runtime trees, including
+    // operands, binding sites and control flow, before exposing its IR.
+    if body.is_ok()
+        && let Some(checked) = resolved.and_then(|sig| sig.body.as_ref())
+    {
+        compare_body(checked, &crate::body::project(&f.body), &name, lines, line)?;
+    }
 
     Ok(Function {
         name,
@@ -285,6 +293,38 @@ pub(crate) fn lower_function<'a>(
         line,
         verify: contract.verify,
     })
+}
+
+fn compare_body(
+    checked: &shakeits_body::Body,
+    parsed: &shakeits_body::Body,
+    name: &str,
+    lines: &LineIndex,
+    line: Line,
+) -> R<()> {
+    use shakeits_body::Body::Parsed;
+    let (Parsed(expected), Parsed(actual)) = (checked, parsed) else {
+        return err(
+            line,
+            format!("cannot confirm runtime syntax for the body of `{name}`"),
+        );
+    };
+    if expected == actual && !actual.is_empty() {
+        return Ok(());
+    }
+    let first = expected
+        .iter()
+        .zip(actual)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let line = actual.get(first).map_or(line, |step| lines.line(step.at));
+    err(
+        line,
+        format!(
+            "compiler and proof parser disagree on the body of `{name}` at syntax node {}",
+            first + 1
+        ),
+    )
 }
 
 const UNSUPPORTED_TYPE: &str = "supported types are `number`, `boolean`, `string`, arrays `T[]` / `Array<T>` (readonly or not) of those or of immutable objects, `void`, immutable objects (type literals, or `type`/`interface` declared in this file) of those, `T | undefined` / `T | null`, string and integer literal unions, and discriminated unions of objects";
