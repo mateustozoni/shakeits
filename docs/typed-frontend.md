@@ -1,9 +1,9 @@
 # Verify with the TypeScript compiler
 
-The optional `--typed` mode uses two in-memory compiler runs. The first
-checks your implementation and its imports and supplies types for the proof.
-The second checks the contract expressions in the same module. Only a
-successful check of both inputs lets ShakeITS generate proof obligations.
+The optional `--typed` mode checks your implementation and imports before
+it checks contract expressions in memory. The verifier gets its types from
+the original program. The compiler must accept both stages before the
+verifier generates any proof obligations.
 
 ## Try it
 
@@ -31,8 +31,7 @@ of imported field types, a constructor, an instance invariant and inferred
 method return types. Run both with the same project.
 
 ```sh
-shakeits check --project examples/typed/tsconfig.json examples/typed/points.sts
-shakeits check --project examples/typed/tsconfig.json examples/typed/bounds.sts
+shakeits check --project examples/typed/tsconfig.json examples/typed/points.sts examples/typed/bounds.sts
 ```
 
 In [`track.sts`](../examples/typed/track.sts), a local variable starts with
@@ -40,6 +39,43 @@ an empty array. Only the annotation `Point[]` gives the element type. The
 compiler resolves the imported name and the proof engine checks each write
 and the returned coordinates. A second function declares an optional local
 before assigning it on one branch.
+
+## Check a project
+
+With no file arguments, the compiler selects the root implementations
+from the configuration's `files`, `include` and `exclude` settings. This
+includes checked JavaScript when enabled. Roots are processed in path order.
+An imported dependency outside the root set contributes types and can
+report errors. Its own contracts are outside the selected proof targets.
+
+```sh
+shakeits check --project examples/typed/tsconfig.json
+```
+
+This checks [translate.ts](../examples/typed/translate.ts) and its type
+definitions in [units.ts](../examples/typed/units.ts). Two postconditions
+prove that a horizontal translation changes only the x coordinate.
+
+Pass explicit paths to limit the targets or include native `.sts` files.
+They retain the order you supply. TypeScript sees `range.sts` as
+`range.sts.ts` in memory, so [cap.sts](../examples/typed/cap.sts) can
+import a type from [range.sts](../examples/typed/range.sts) using
+`import type { Range } from "./range.sts"`. Supply both native files.
+
+```sh
+shakeits check --project examples/typed/tsconfig.json examples/typed/range.sts examples/typed/cap.sts
+```
+
+The two files produce three proved obligations. Replacing the final
+return in `cap` with `return low;` violates the upper bound. No generated
+TypeScript is written to disk. Every supplied path must match a project
+root, even if it could also be reached through an import.
+
+One program supplies the types of all selected files. The next pass checks
+the predicates of all modules together, with one diagnostic probe per
+instrumented file. Each global script with contracts needs a separate
+predicate pass to keep helper declarations local to that check. Any source
+or predicate diagnostic blocks proofs for the selected group.
 
 Use the same options with `shakeits lean check` and `shakeits lean prove`
 when regenerating statements for exported proofs. In `shakeits.toml`, choose
@@ -60,8 +96,8 @@ Only one buffer per request is replaced. Dependencies come from disk.
 ## Boundaries
 
 * TypeScript checks the whole selected program. ShakeITS verifies functions
-  that opt in within the requested file. Imported types work, but imported
-  function bodies and their contracts do not become proof assumptions.
+  that opt in within the selected files. Importing a function never makes
+  its contract a proof assumption in another module.
 * The proof engine uses compiler signatures for named top-level functions,
   single `const` arrows and the fields, constructors and methods of simple
   named classes. An unsupported type cannot be replaced by a similar-looking
@@ -90,7 +126,7 @@ git submodule update --init --depth 1 third_party/tsc-rs
 cargo build --locked --manifest-path crates/shakeits_tscheck/Cargo.toml
 cargo test --locked --manifest-path crates/shakeits_tscheck/Cargo.toml
 cargo build --locked -p shakeits_cli -p shakeits_mcp
-node --test scripts/check-typed.mjs scripts/check-typed-editors.mjs
+node --test scripts/check-typed*.mjs
 cd crates/shakeits_tscheck/target/debug
 printf 'function f(x: number) { return x; }\n' | ./shakeits-tsc --shakeits-facts --stdin f.ts
 ```
@@ -103,6 +139,7 @@ printf 'function f(x: number) { return x; }\n' | ./shakeits-tsc --shakeits-facts
 | `--shakeits-facts --stdin FILE.ts` | Same settings with the exact UTF-8 text on stdin replacing one path in memory. The path can be new. Its directory anchors relative imports. |
 | `--shakeits-facts --project tsconfig.json` | A single strict project with its own libraries, root files and module resolution, including `paths`. |
 | `--shakeits-facts --project tsconfig.json --stdin FILE.ts` | Same project with one unsaved UTF-8 buffer. The root files selected by the configuration must include its path. |
+| `--shakeits-facts --project tsconfig.json --buffers` | The same project with a nonempty JSON array of UTF-8 source buffers on stdin. Each entry has string properties `path` and `source`. Every path must be a distinct root. |
 
 Explicit files accept `.ts`, `.mts`, `.cts`, `.js`, `.mjs` and `.cjs`.
 Standalone JavaScript inputs enable `allowJs` and `checkJs`. Projects retain
@@ -113,8 +150,8 @@ Ordinary invocation without `--shakeits-facts` keeps tsc's text diagnostics
 and exit codes.
 
 Project mode reads the named configuration explicitly. A virtual path
-such as `src/example.sts.ts` can match an `include` glob in an existing
-directory. The helper never appends the buffer to the root list. An
+such as `src/example.sts.ts` can match an `include` glob even when the
+directory exists only in memory. The helper respects the root list. An
 excluded file reached through an import is still ineligible as the requested
 target. A project error in any file, including an unused local or parameter
 when those checks are enabled, prevents returning facts for the whole query.
@@ -151,6 +188,9 @@ absolute path.
 * `start` and `end` delimit an identifier token using zero-based UTF-8 byte
   offsets, inclusive start and exclusive end. A leading UTF-8 BOM and CRLF
   both count toward these offsets. The compiler supplies the decoded name.
+* Project file records also include `root` and `isModule` booleans.
+  The compiler determines root membership and module scope. Files reached
+  only through imports have `root: false`.
 * Select the file by absolute path. Local imports can precede it. Before
   matching a function and its parameters by names and positions, check the
   length and the 16 lowercase hex digits of 64-bit FNV-1a over the exact

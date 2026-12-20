@@ -5,7 +5,7 @@
 
 use crate::ir::{Module, Ty};
 use crate::signatures::{Class, Local, Method, Parameter, Signature, Signatures};
-use crate::typecheck::synthesize_with_returns;
+use crate::typecheck::{Synthetic, synthesize_with_returns};
 use crate::{Lang, contracts, parse_typed};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -13,7 +13,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+mod project;
 mod shapes;
+pub use project::{CheckedSource, analyze_buffers, analyze_project};
 use shapes::{Shape, checked_type};
 
 #[derive(Debug, Deserialize)]
@@ -27,6 +29,8 @@ struct Report {
 #[serde(rename_all = "camelCase")]
 struct SourceFile {
     path: PathBuf,
+    root: Option<bool>,
+    is_module: Option<bool>,
     byte_length: usize,
     fnv1a64: String,
     functions: Vec<Function>,
@@ -125,15 +129,32 @@ pub fn checker() -> Option<PathBuf> {
 
 const NEED_HELPER: &str = "--typed needs a matching shakeits-tsc helper with --shakeits-facts support (shakeits update --with-tsc)";
 
+// Match tsc's path normalization even on Unix, where std::path::absolute
+// retains parent components. An editor buffer need not exist on disk.
+fn compiler_path(path: &Path) -> Result<PathBuf, String> {
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let mut result = PathBuf::new();
+    for part in path.components() {
+        if part == std::path::Component::ParentDir {
+            result.pop();
+        } else {
+            result.push(part);
+        }
+    }
+    Ok(result)
+}
+
 fn query(helper: &Path, file: &Path, text: &str, project: Option<&Path>) -> Result<Report, String> {
     let mut cmd = Command::new(helper);
     cmd.arg("--shakeits-facts");
     if let Some(config) = project {
         cmd.arg("--project").arg(config);
     }
+    invoke(cmd.arg("--stdin").arg(file), text.as_bytes())
+}
+
+fn invoke(cmd: &mut Command, payload: &[u8]) -> Result<Report, String> {
     let mut child = cmd
-        .arg("--stdin")
-        .arg(file)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -142,7 +163,7 @@ fn query(helper: &Path, file: &Path, text: &str, project: Option<&Path>) -> Resu
     let mut input = child.stdin.take().expect("piped stdin");
     // Drain the helper output even if it rejects a large input before reading it.
     let (out, sent) = std::thread::scope(|scope| {
-        let send = scope.spawn(move || input.write_all(text.as_bytes()));
+        let send = scope.spawn(move || input.write_all(payload));
         (child.wait_with_output(), send.join())
     });
     let out = out.map_err(|e| e.to_string())?;
@@ -188,18 +209,25 @@ fn source_id(text: &str) -> String {
     format!("{hash:016x}")
 }
 
+impl SourceFile {
+    fn check_text(&self, text: &str) -> Result<(), String> {
+        if self.byte_length != text.len() || self.fnv1a64 != source_id(text) {
+            return Err("stale compiler facts for this file".into());
+        }
+        Ok(())
+    }
+}
+
 impl Report {
     fn checked_file(self, path: &Path, text: &str) -> Result<SourceFile, String> {
         let mut matches = self.files.into_iter().filter(|f| f.path == path);
         let file = matches
             .next()
             .ok_or("missing compiler facts for this file")?;
-        if matches.next().is_some()
-            || file.byte_length != text.len()
-            || file.fnv1a64 != source_id(text)
-        {
-            return Err("duplicate or stale compiler facts for this file".into());
+        if matches.next().is_some() {
+            return Err("duplicate compiler facts for this file".into());
         }
+        file.check_text(text)?;
         Ok(file)
     }
 }
@@ -342,6 +370,24 @@ impl Diagnostic {
     }
 }
 
+fn contract_issues(
+    synthetic: &Synthetic,
+    mapped: &[(usize, u32, String)],
+) -> Result<Vec<Issue>, String> {
+    Ok(synthetic
+        .checked_overlay(mapped)?
+        .into_iter()
+        .map(|d| Issue {
+            line: d.line,
+            column: d.column,
+            message: format!(
+                "@{} of {}: TS{}: {} (in `{}`)",
+                d.clause_kind, d.function, d.code, d.message, d.clause
+            ),
+        })
+        .collect())
+}
+
 /// Check the exact supplied buffer. It may be an unsaved editor document.
 pub fn analyze(
     path: &Path,
@@ -350,7 +396,7 @@ pub fn analyze(
     project: Option<&Path>,
 ) -> Result<Analysis, String> {
     let helper = checker().ok_or(NEED_HELPER)?;
-    let mut file = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let mut file = compiler_path(path)?;
     let stripped;
     let original = if lang == Lang::ShakeTs {
         stripped = contracts::strip_native(source);
@@ -390,16 +436,7 @@ pub fn analyze(
         for d in diagnostics {
             mapped.push((d.offset(&file, &overlay)?, d.code, d.message));
         }
-        for d in synthetic.checked_overlay(&mapped)? {
-            issues.push(Issue {
-                line: d.line,
-                column: d.column,
-                message: format!(
-                    "@{} of {}: TS{}: {} (in `{}`)",
-                    d.clause_kind, d.function, d.code, d.message, d.clause
-                ),
-            });
-        }
+        issues = contract_issues(&synthetic, &mapped)?;
     }
     // Do not plan proofs against ill-typed predicates, which would produce
     // misleading counterexamples or duplicate diagnostics for the same typo.

@@ -1,0 +1,10 @@
+// Run: shakeits check --project examples/typed/tsconfig.json examples/typed/range.sts examples/typed/cap.sts
+import type { Range } from "./range.sts";
+
+@requires bounds.lo <= bounds.hi
+@ensures bounds.lo <= result && result <= bounds.hi
+@ensures x < bounds.lo || x > bounds.hi || result === x
+export function cap(x: number, bounds: Range) {
+  const low = x < bounds.lo ? bounds.lo : x;
+  return low > bounds.hi ? bounds.hi : low;
+}

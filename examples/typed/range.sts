@@ -1,0 +1,10 @@
+// Include this file when checking cap.sts. The compiler reads range.sts.ts in memory.
+import type { Reading } from "./units";
+
+export type Range = { lo: Reading; hi: Reading };
+
+@requires a <= b
+@ensures result.lo === a && result.hi === b
+export function range(a: Reading, b: Reading): Range {
+  return { lo: a, hi: b };
+}
