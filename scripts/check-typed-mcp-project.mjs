@@ -3,7 +3,7 @@ import { strict as assert } from 'node:assert';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { test } from 'node:test';
 
 const ext = process.platform === 'win32' ? '.exe' : '';
@@ -121,6 +121,19 @@ test('compiler and contract diagnostics identify the unsaved dependency and bloc
     }
   }
   assert.deepEqual(readdirSync(cwd).sort(), ['config', 'src']);
+});
+
+test('a project with only the main buffer reports the location of errors on disk', t => {
+  const cwd = project(t);
+  writeFileSync(join(cwd, dependency + '.ts'), types + '\nexport const broken: Count = "bad";');
+  const [result] = call(cwd, [['shakeits_check', { project: args.project, path: target, source }]]);
+  const r = report(result);
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.functions, []);
+  const [error] = r.errors;
+  assert.deepEqual([basename(error.path), error.line, error.column], ['count.sts.ts', 2, 14]);
+  assert.match(error.message, /^TS2322/);
+  assert.match(result.content[0].text, /count\.sts\.ts:2:14: TS2322/);
 });
 
 test('buffers require a project, an explicit target path and distinct compiler paths', t => {

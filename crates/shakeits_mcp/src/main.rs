@@ -314,16 +314,14 @@ fn analyses(
     project: Option<&Path>,
     mut buffers: Vec<(String, String, Lang)>,
 ) -> Result<Vec<(String, compiler::Analysis)>, String> {
-    if let Some(config) = project
-        && !buffers.is_empty()
-    {
+    if let Some(config) = project {
         buffers.insert(0, (input.label.clone(), input.src.clone(), input.lang));
         return Ok(compiler::analyze_buffers(config, buffers)?
             .into_iter()
             .map(|f| (f.path, f.analysis))
             .collect());
     }
-    let analysis = compiler::analyze(Path::new(&input.label), &input.src, input.lang, project)?;
+    let analysis = compiler::analyze(Path::new(&input.label), &input.src, input.lang, None)?;
     Ok(vec![(input.label.clone(), analysis)])
 }
 
@@ -392,7 +390,7 @@ fn typed_failure(
             text.push_str(&format!("\n  ! {path}:{}: {}", e.line, e.message));
             errors.push(json!({"line": e.line, "message": e.message}));
         }
-        if args.get("buffers").is_some() {
+        if args.get("project").is_some() {
             for error in &mut errors[start..] {
                 error["path"] = json!(path);
             }

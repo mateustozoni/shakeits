@@ -34,6 +34,7 @@ struct Input {
     path: PathBuf,
     source: String,
     stripped: Option<String>,
+    native_errors: Vec<Issue>,
     lang: Lang,
 }
 
@@ -49,12 +50,15 @@ impl Input {
             Some("sts" | "ts" | "mts" | "cts" | "js" | "cjs" | "mjs") => (),
             _ => return Err(format!("{name}: unsupported project source extension")),
         }
+        let mut native_errors = Vec::new();
         let stripped = if lang == Lang::ShakeTs {
             path.set_extension("sts.ts");
             let stripped = contracts::strip_native(&source);
-            if let Some(e) = stripped.errors.first() {
-                return Err(format!("{name}:{e}"));
-            }
+            native_errors.extend(stripped.errors.into_iter().map(|e| Issue {
+                line: e.line,
+                column: 1,
+                message: e.message,
+            }));
             Some(stripped.source)
         } else {
             None
@@ -64,6 +68,7 @@ impl Input {
             path,
             source,
             stripped,
+            native_errors,
             lang,
         })
     }
@@ -123,11 +128,13 @@ impl Prepared {
 /// Preserve editor coordinates and report the physical name of an .sts input.
 fn errors(config: &Path, inputs: &[Input], diagnostics: Vec<Diagnostic>) -> Vec<CheckedSource> {
     let mut files = Vec::<CheckedSource>::new();
+    let supplied: HashMap<_, _> = inputs.iter().map(|f| (path_key(&f.path), f)).collect();
     let mut indices = HashMap::new();
     for d in diagnostics {
         let path = d.path.as_deref().unwrap_or(config);
-        let local = inputs.iter().find(|f| f.path == path);
-        let index = *indices.entry(path.to_owned()).or_insert_with(|| {
+        let key = path_key(path);
+        let local = supplied.get(&key);
+        let index = *indices.entry(key).or_insert_with(|| {
             files.push(CheckedSource {
                 path: local.map_or_else(|| path.display().to_string(), |f| f.name.clone()),
                 source: local.map_or_else(String::new, |f| f.source.clone()),
@@ -180,11 +187,11 @@ fn check_group(
     let report = query_project(helper, config, &buffers)?;
     let locations: HashMap<_, _> = group
         .iter()
-        .map(|&i| (files[i].input.path.as_path(), i))
+        .map(|&i| (path_key(&files[i].input.path), i))
         .collect();
     let mut mapped = HashMap::<usize, Vec<_>>::new();
     for d in report.diagnostics {
-        let Some(&i) = d.path.as_deref().and_then(|p| locations.get(p)) else {
+        let Some(&i) = d.path.as_deref().and_then(|p| locations.get(&path_key(p))) else {
             let label = d.path.as_deref().unwrap_or(config).display();
             return Err(format!(
                 "{label}: unexpected project diagnostic TS{}: {}",
@@ -233,13 +240,29 @@ pub fn analyze_buffers(
 }
 
 fn analyze_inputs(config: &Path, mut inputs: Vec<Input>) -> Result<Vec<CheckedSource>, String> {
-    let helper = checker().ok_or(NEED_HELPER)?;
     let mut paths = HashSet::new();
     for f in &inputs {
-        if !paths.insert(&f.path) {
+        if !paths.insert(path_key(&f.path)) {
             return Err(format!("{}: duplicate project input", f.name));
         }
     }
+    // Keep each native diagnostic at its source line, including for a single
+    // explicit .sts target. An invalid overlay cannot be sent to the compiler.
+    if inputs.iter().any(|f| !f.native_errors.is_empty()) {
+        return Ok(inputs
+            .into_iter()
+            .filter(|f| !f.native_errors.is_empty())
+            .map(|f| CheckedSource {
+                path: f.name,
+                source: f.source,
+                analysis: Analysis {
+                    module: Module::default(),
+                    issues: f.native_errors,
+                },
+            })
+            .collect());
+    }
+    let helper = checker().ok_or(NEED_HELPER)?;
     let report = query_project(
         &helper,
         config,
@@ -256,7 +279,7 @@ fn analyze_inputs(config: &Path, mut inputs: Vec<Input>) -> Result<Vec<CheckedSo
                     .into(),
             );
         }
-        if by_path.insert(f.path.clone(), f).is_some() {
+        if by_path.insert(path_key(&f.path), f).is_some() {
             return Err("duplicate project file in compiler response".into());
         }
     }
@@ -282,7 +305,7 @@ fn analyze_inputs(config: &Path, mut inputs: Vec<Input>) -> Result<Vec<CheckedSo
     let mut scripts = Vec::new();
     for input in inputs {
         let facts = by_path
-            .remove(&input.path)
+            .remove(&path_key(&input.path))
             .ok_or_else(|| format!("{}: missing compiler facts", input.name))?;
         let file = Prepared::new(input, facts)?;
         if !file.synthetic.is_empty() {

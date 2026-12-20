@@ -4,12 +4,12 @@ import { strict as assert } from 'node:assert';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { test } from 'node:test';
 
 const ext = process.platform === 'win32' ? '.exe' : '';
 const cli = resolve('target', 'debug', 'shakeits' + ext);
-const helper = resolve('crates/shakeits_tscheck/target/debug', 'shakeits-tsc' + ext);
+const helper = process.env.SHAKEITS_TSC || resolve('crates/shakeits_tscheck/target/debug', 'shakeits-tsc' + ext);
 
 function run(cwd, args, code = 0, checker = helper) {
   const out = spawnSync(cli, [...args, '--json'], {
@@ -369,7 +369,10 @@ test('noUnused checks real sources without rejecting synthetic declarations', t 
   assert.equal(good.summary.proved, 3);
   writeFileSync(join(dir, 'extra.ts'), 'export function broken(x: number) { return 0; }');
   const bad = run(dir, [...check, 'yes.ts'], 1);
-  assert.match(bad.files[0].errors[0].message, /extra\.ts:1:\d+: TS6133/);
+  assert.equal(basename(bad.files[0].path), 'extra.ts');
+  const [error] = bad.files[0].errors;
+  assert.deepEqual([error.line, error.column], [1, 24]);
+  assert.match(error.message, /TS6133/);
   assert.deepEqual(bad.files[0].functions, []);
 });
 
