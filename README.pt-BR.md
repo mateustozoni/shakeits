@@ -248,6 +248,14 @@ de literais de texto ou inteiros e uniões de objetos com uma propriedade
 discriminante. Use `if`, `switch`, `typeof` ou `@requires` para restringir os
 casos possíveis antes de acessar um campo. Veja [exemplos de uniões](examples/unions.sts).
 
+A igualdade estrita distingue `null` de `undefined`. Um campo ou parâmetro
+opcional omitido vale `undefined`, enquanto `T | null` exige um valor
+explícito. Em JavaScript, `typeof null === "object"`. Use `x != null` para
+excluir os dois casos ou `x ?? d` para escolher um valor padrão.
+Em `p?.a.b`, se `p` for `null` ou `undefined`, o resultado é `undefined`.
+Se `p` estiver presente, o verificador exige que `a` esteja presente também.
+Use `p?.a?.b` para proteger os dois acessos.
+
 Arrays podem conter números, valores booleanos, strings ou objetos imutáveis.
 Para editar um array recebido da função chamadora, faça uma cópia com
 `xs.slice()`. O verificador permite atribuição dentro dos limites, `push` e
@@ -594,8 +602,9 @@ Ao revisar uma prova, leve em conta as hipóteses a seguir.
   Essas condições podem rejeitar programas corretos. A medida de término
   precisa ser um inteiro finito e diminuir após o arredondamento.
 - O subconjunto de tipos exclui herança, genéricos, uniões como `number | string`,
-  arrays aninhados e comparação de objetos ou arrays por identidade. O modelo
-  trata `null` e `undefined` como ausência e não distingue os dois.
+  arrays aninhados e comparação de objetos ou arrays por identidade. Um tipo
+  declarado não pode incluir `null` e `undefined` juntos, inclusive por meio de
+  um campo ou parâmetro opcional como `x?: T | null`.
 - `split` aceita separadores de texto. Expressões regulares, limite de partes,
   conversão de caixa fora de ASCII e `repeat` com contagem simbólica
   estão fora do subconjunto.

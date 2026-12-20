@@ -346,14 +346,19 @@ lets recursion through, at the price of proving partial correctness only.
   refers back to itself through another contract is rejected.
 - **A26. Optional values, literal unions and discriminated unions are
   flattened values, and narrowing is just the path condition.** `T | undefined`
-  (and `T | null`, `x?: T`) is a presence flag (SMT Bool) plus the payload of
-  `T`, flattened like objects (A18); while absent the payload is unconstrained.
-  `null` and `undefined` are one absent value (a type with both is rejected,
-  and `typeof x === "object"` on an optional is rejected). Where a definite
-  value is needed (arithmetic, a field, an argument of a plain type) the
-  verifier emits an obligation that the flag holds; `===`/`!==` against
-  `undefined`/`null`, `typeof`, `??` and `?.` read the flag instead. There is
-  no separate narrowing machinery: `if (x !== undefined)`, `@requires`,
+  (including `x?: T`) and `T | null` each carry a presence flag (SMT Bool),
+  the kind of absence and the payload of `T`, flattened like objects (A18).
+  When the flag is false the payload is ignored. Only `undefined` represents
+  an omitted argument or field. Strict equality distinguishes the two values,
+  and `typeof null` is `"object"`. Loose equality with either literal, `??`
+  and `?.` test for both. Each `?.` skips the rest of its chain on absence,
+  yielding `undefined`. An ordinary `.` within that chain still requires
+  a present receiver whenever it executes. A nullable field read through
+  `?.` can therefore produce two nested flags, one for the skipped access
+  and one for the field itself. A declared type admitting both kinds of
+  absence is rejected, including through aliases or `?` declarations.
+  Where a definite value is needed, the verifier emits obligations that
+  all applicable flags hold. `if (x !== undefined)`, `@requires`,
   `&&` and `?:` all put the condition on the path, and the obligation is
   discharged under it, so any proof Z3 can do works. A literal union is a
   String, Int or Float64 (A20) with `t = l1 or t = l2 ...`, assumed for

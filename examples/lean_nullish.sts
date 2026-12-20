@@ -1,0 +1,17 @@
+// The first two theorems identify the tag of the absent value.
+// The third used to be false when null and undefined shared one tag.
+@ensures result === (value === null)
+export function isNull(value: string | null): boolean {
+  return typeof value === "object";
+}
+
+@ensures result === (value === undefined)
+export function isMissing(value?: string): boolean {
+  return typeof value === "undefined";
+}
+
+@requires value === null
+@ensures result === false
+export function nullIsNotMissing(value: string | null): boolean {
+  return typeof value === "undefined";
+}

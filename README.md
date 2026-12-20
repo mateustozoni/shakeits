@@ -262,15 +262,14 @@ Three of the most common TypeScript type shapes beyond records, all in `.sts`,
 `.ts` and `.js` (in JSDoc: `@param {number | undefined} x`,
 `{"a" | "b"}`, `{{kind: "a", n: number} | {kind: "b"}}`).
 
-- **`T | undefined`, `T | null`, `x?: T` (parameters and fields).** Using a
-  possibly-undefined value where a `number`, `string`, ... is needed is a proof
-  obligation, `` `x` is not undefined ``: TypeScript's strictNullChecks, but
-  proved, so every way of narrowing works, including `@requires`:
-  `x === undefined`, `x !== undefined`, `x == null` / `x != null`,
-  `typeof x === "number"`, `x ?? d`, `p?.x` (and `p?.a.b`, which short-circuits
-  as in JS), and a contract such as `@requires x !== undefined`. `null` and
-  `undefined` are one "absent" value; a type with both is rejected. Call a
-  function with fewer arguments when the missing parameters are optional.
+- **`T | undefined`, `T | null`, `x?: T` (parameters and fields).** Before
+  using `x` as a plain `T`, prove `x !== undefined` for an optional value or
+  `x !== null` for a nullable one. A branch or an `@requires` can establish
+  this. Only optional parameters and fields may be omitted. Strict equality
+  distinguishes the two values, and `typeof null === "object"`. The check
+  `x != null` rules out both, and `x ?? d` uses the default for either.
+  If `p` is nullish, `p?.a.b` evaluates to `undefined`. If `p` is present,
+  `a` must also be present for `.b` to be safe. Use `p?.a?.b` to guard both.
 - **Discriminated unions** of object types with a literal tag field:
   `type Shape = { kind: "circle"; r: number } | { kind: "rect"; w: number; h: number }`.
   `s.kind` is always readable; reading `s.r` is an obligation that the tag is
@@ -840,9 +839,10 @@ Check these assumptions when reviewing a proof.
   objects, `void`, immutable objects, `T | undefined` / `T | null` (and
   optional fields), string/integer literal unions and discriminated unions of
   objects, and the methods of simple classes (above). No inheritance, generics, other unions (`number | string`), arrays of
-  arrays or of optional/union elements, or object/array equality. `null` and
-  `undefined` are not told apart, optional chaining works on fields only
-  (no `f?.()` or `xs?.[i]`), and `switch` cases cannot fall through.
+  arrays or of optional/union elements, or object/array equality. A declared
+  type cannot include both `null` and `undefined` (including `x?: T | null`).
+  Optional chaining works on fields only (no `f?.()` or `xs?.[i]`), and
+  `switch` cases cannot fall through.
 - Strings: no `split` with a limit or regular-expression separator, regular expressions, `localeCompare`, non-ASCII case
   conversion, `$` replacement patterns, a symbolic `repeat` count, a
   non-literal `padStart` pad, or non-integer number-to-string conversion.

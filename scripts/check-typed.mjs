@@ -76,6 +76,27 @@ test('a method with an imported parameter and an inferred result can be refuted'
   assert.ok('n' in fn.obligations[0].counterexample);
 });
 
+test('imported nullable types remain distinct from omitted values in both number models', t => {
+  const dir = project(t, {
+    'types.ts': 'export type Name = string | null; export type Row = {name: Name};',
+    'wrong.sts': [
+      'import type {Name, Row} from "./types";',
+      '@requires s === null',
+      '@ensures result === true',
+      'export const isMissing = (s: Name) => typeof s === "undefined";',
+      '@requires row !== undefined && row.name === null',
+      '@ensures result === true',
+      'export function absentField(row?: Row) {return row?.name === undefined;}',
+    ].join('\n'),
+  });
+  for (const mode of [[], ['--float']]) {
+    const r = run(dir, ['check', '--typed', '--strict', ...mode, 'wrong.sts'], 1);
+    assert.equal(r.summary.failed, 2);
+    assert.equal(r.summary.skipped, 0);
+    assert.ok(r.files[0].functions.every(f => f.obligations.some(ob => ob.verdict === 'refuted')));
+  }
+});
+
 test('JavaScript classes resolve imported JSDoc fields and parameters', t => {
   const dir = project(t, {
     'units.ts': 'export type Count = number;',
