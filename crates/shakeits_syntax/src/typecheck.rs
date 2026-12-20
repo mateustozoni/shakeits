@@ -310,6 +310,27 @@ fn simple_return(ty: &str) -> bool {
         )
 }
 
+// Resolve a top-level function where it is declared. Inside the predicate
+// `typeof result` would refer to our own parameter, and `typeof f` in
+// `function f(f: Point)` would refer to the argument. Keep generic
+// instantiation at the contract site, where its type parameters are in scope.
+fn inferred_return(f: &ContractSite, alias: &str, js: bool, declarations: &mut String) -> String {
+    let target = match f.name.split_once('.') {
+        Some((_, "constructor")) => return "this".into(),
+        Some((_, method)) => format!("this.{method}"),
+        None => {
+            let name = &f.name;
+            if js {
+                declarations.push_str(&format!("/** @type {{typeof {name}}} */\nvar {alias};\n"));
+            } else {
+                declarations.push_str(&format!("declare const {alias}: typeof {name};\n"));
+            }
+            alias.to_owned()
+        }
+    };
+    format!("globalThis.ReturnType<typeof {target}{}>", f.type_args)
+}
+
 /// Use primitive and array return types from the compiler's original-file
 /// query when the source omits a return annotation. A direct type avoids
 /// resolving the function name inside a scope where it may be shadowed.
@@ -323,6 +344,7 @@ pub fn synthesize_with_returns(
     let src = &sites.ts_source;
     let original: Vec<_> = source.lines().collect();
     let js = lang == Lang::JavaScript;
+    let mut aliases = String::new();
     let mut out = Synthetic {
         line: 1,
         ..Default::default()
@@ -362,11 +384,6 @@ pub fn synthesize_with_returns(
                         f.type_params, f.params
                     ));
                 }
-                let inferred = returns
-                    .get(&f.name)
-                    .map(String::as_str)
-                    .filter(|ty| !f.name.ends_with(".constructor") && simple_return(ty));
-                let ret = f.ret.as_deref().or(inferred).unwrap_or(&f.inferred_return);
                 // Narrow later clauses with earlier preconditions, without
                 // altering flow analysis in the implementation itself.
                 out.push("void (() => {\n");
@@ -374,9 +391,30 @@ pub fn synthesize_with_returns(
                     out.predicate(&original, js, &f.name, "requires", clause, None);
                     out.push(";\n");
                 }
-                for clause in &f.ensures {
-                    out.predicate(&original, js, &f.name, "ensures", clause, Some(ret));
-                    out.push(";\n");
+                if !f.ensures.is_empty() {
+                    let ty = f.ret.as_ref().or_else(|| returns.get(&f.name));
+                    let direct =
+                        ty.filter(|ty| !f.name.ends_with(".constructor") && simple_return(ty));
+                    let ret = direct.cloned().unwrap_or_else(|| {
+                        let mut alias = format!("__shakeits_fn_{index}");
+                        while sites.reserved_aliases.contains(&alias) {
+                            alias.push('_');
+                        }
+                        // A binding can be wider than the arrow's explicit
+                        // return, and an overload has its own annotation.
+                        // Resolve it before introducing the result parameter.
+                        if let Some(ty) = &f.ret
+                            && (f.arrow || matches!(pos, Position::Ambient))
+                        {
+                            out.push(&format!("type {alias} = {ty};\n"));
+                            return alias;
+                        }
+                        inferred_return(f, &alias, js, &mut aliases)
+                    });
+                    for clause in &f.ensures {
+                        out.predicate(&original, js, &f.name, "ensures", clause, Some(&ret));
+                        out.push(";\n");
+                    }
                 }
                 out.push("})");
                 out.push(separator);
@@ -409,6 +447,7 @@ pub fn synthesize_with_returns(
     out.push(&src[cursor..]);
     out.push("\n");
     let first = out.line;
+    out.push(&aliases);
     out.push(if js { JAVASCRIPT } else { TYPESCRIPT });
     out.generated.push(first..out.line);
     out
@@ -655,9 +694,10 @@ mod tests {
         for ty in ["any", "unknown", "*/evil", "number) => true"] {
             let invalid = HashMap::from([("result".into(), ty.to_owned())]);
             let s = synthesize_with_returns(js, Lang::JavaScript, &invalid);
+            assert!(s.source.contains("@type {typeof result}"));
             assert!(
                 s.source
-                    .contains("@param {ReturnType<typeof result>} result")
+                    .contains("@param {globalThis.ReturnType<typeof __shakeits_fn_0>} result")
             );
         }
     }
@@ -681,7 +721,19 @@ export default function zero(result: string): number {
 }
 "#;
         let s = synthesize(src, Lang::TypeScript);
-        assert!(s.source.contains("ReturnType<typeof id<T>>"));
+        assert!(
+            s.source
+                .contains("declare const __shakeits_fn_0: typeof id;")
+        );
+        assert!(
+            s.source
+                .contains("globalThis.ReturnType<typeof __shakeits_fn_0<T>>")
+        );
+        assert!(
+            s.source
+                .contains("globalThis.ReturnType<typeof this.field>")
+        );
+        assert!(!s.source.contains("typeof this.method"));
         assert!(s.source.contains("(result: number): boolean"));
         assert_eq!(
             s.regions
@@ -753,9 +805,12 @@ export class Counter {
     fn javascript_keeps_jsdoc_and_emits_no_ts_syntax() {
         let src = "/** @param {number} x\n * @returns {number}\n * @ensures result > x */\nfunction next(x) { return x + 1; }";
         let s = synthesize(src, Lang::JavaScript);
+        assert!(s.source.contains(
+            "@param {globalThis.ReturnType<typeof __shakeits_fn_0>} result @returns {boolean}"
+        ));
         assert!(
             s.source
-                .contains("@param {ReturnType<typeof next>} result @returns {boolean}")
+                .contains("/** @type {typeof next} */\nvar __shakeits_fn_0;")
         );
         assert!(!s.source.contains("declare function"));
         assert!(
