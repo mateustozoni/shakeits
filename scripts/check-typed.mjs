@@ -30,6 +30,17 @@ function project(t, files) {
   return dir;
 }
 
+test('a same-line JavaScript postcondition after @param is actually checked', t => {
+  const dir = project(t, {
+    'identity.js': '/** @param {number} x @ensures result === x + 1 */\nexport function f(x) { return x; }',
+  });
+  const r = run(dir, ['check', '--typed', 'identity.js'], 1);
+  assert.equal(r.files[0].functions[0].name, 'f');
+  assert.deepEqual(r.files[0].errors, []);
+  assert.equal(r.summary.failed, 1);
+  assert.equal(r.summary.skipped, 0);
+});
+
 test('native contracts resolve imported types and infer function and arrow returns', () => {
   for (const mode of [['--typed'], ['--project', 'examples/typed/tsconfig.json']]) {
     const r = run('.', ['check', ...mode, 'examples/typed/measure.sts']);

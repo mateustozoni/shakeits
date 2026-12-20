@@ -15,7 +15,9 @@
 //! `shakeits build` prints the same blanked file for `tsc`, `node` or a bundler.
 //!
 //! In `.ts` and `.js` files the same tags go inside a `/** ... */` comment,
-//! so those files stay plain TypeScript / JavaScript.
+//! so those files stay plain TypeScript / JavaScript. Consecutive tags may
+//! share a line. Put a tag on its own line when it could read as prose,
+//! especially a bare `@verify` or single-word predicate after a description.
 //!
 //! Supported tags (v0):
 //! - `@requires <expr>`: precondition, may span several lines
@@ -30,6 +32,7 @@ use oxc_ast::ast::{Program, Statement};
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 
+mod jsdoc;
 mod native;
 pub use native::strip_native;
 
@@ -200,73 +203,111 @@ pub(crate) fn exclude_loop_docs(program: &Program<'_>, source: &str, docs: &mut 
 
 /// Parse the tags of a doc comment whose first line is `first_line`.
 pub fn parse_tags(comment: &str, first_line: u32) -> ContractText {
+    parse_comment(comment, first_line, true)
+}
+
+fn parse_comment(comment: &str, first_line: u32, jsdoc: bool) -> ContractText {
+    fn clean(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        trimmed.strip_prefix('*').unwrap_or(trimmed).trim()
+    }
+
     let body = comment.trim_start_matches("/**").trim_end_matches("*/");
     let mut out = ContractText::default();
     // Which tag the current (possibly multi-line) text belongs to.
     let mut current: Option<Open> = None;
+    let mut fence = None;
+    let mut example = false;
     let mut previous = first_line;
-    for (i, raw) in body.lines().enumerate() {
+    let mut rows = body.lines().enumerate();
+    while let Some((i, raw)) = rows.next() {
         let line_no = first_line + i as u32;
-        let trimmed = raw.trim();
-        let line = trimmed.strip_prefix('*').unwrap_or(trimmed).trim();
-        if CONTEXT_END.contains(&line) {
-            current = None;
+        let line = clean(raw);
+        if let Some(mark) = fence {
+            if line == mark {
+                fence = None;
+            }
             continue;
         }
-        if let Some(rest) = line.strip_prefix('@') {
-            previous = line_no;
-            let (tag, expr) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-            current = match tag {
-                "requires" | "pre" => {
-                    out.requires.push((expr.trim().to_string(), line_no));
-                    Some(Open::Requires)
-                }
-                "ensures" | "post" => {
-                    out.ensures.push((expr.trim().to_string(), line_no));
-                    Some(Open::Ensures)
-                }
-                "invariant" => {
-                    out.invariants.push((expr.trim().to_string(), line_no));
-                    Some(Open::Invariant)
-                }
-                "decreases" => {
-                    out.decreases.push((expr.trim().to_string(), line_no));
-                    Some(Open::Decreases)
-                }
-                "context" => {
-                    out.context = Some(ContextText::start(expr, line_no));
-                    Some(Open::Context)
-                }
-                "verify" => {
-                    out.verify = true;
-                    None
-                }
-                "param" | "arg" | "argument" => {
-                    if let Some((ty, name)) = jsdoc_type(expr) {
-                        let name = name.split_whitespace().next().unwrap_or("").to_string();
-                        out.param_types.push((name, ty));
-                    }
-                    None
-                }
-                "returns" | "return" => {
-                    out.return_type = jsdoc_type(expr).map(|(ty, _)| ty);
-                    None
-                }
-                _ => None,
-            };
-        } else if current == Some(Open::Context) {
-            if let Some(c) = out.context.as_mut() {
-                c.push_line(line);
+        // Only a paired block can suppress later line-leading tags. A
+        // single inline code span or unmatched fence must not hide a proof.
+        if jsdoc
+            && current.is_none()
+            && let Some(mark) = ["```", "~~~"].into_iter().find(|m| line.starts_with(m))
+            && !line[mark.len()..].contains(mark)
+            && rows.clone().any(|(_, raw)| clean(raw) == mark)
+        {
+            fence = Some(mark);
+            continue;
+        }
+        // Keep expression and context continuation lines intact. Ordinary
+        // comments above loops still require tags at the start of a line.
+        let parts = if jsdoc && ((current.is_none() && !example) || line.starts_with('@')) {
+            jsdoc::fragments(line)
+        } else {
+            vec![line]
+        };
+        for line in parts {
+            if CONTEXT_END.contains(&line) {
+                current = None;
+                continue;
             }
-        } else if !line.is_empty() {
-            let target = current
-                .and_then(|o| out.clause_list(o))
-                .and_then(|l| l.last_mut());
-            if let Some((text, _)) = target {
-                // Joining lines with spaces changes both `//` and template literals.
-                text.extend(std::iter::repeat_n('\n', (line_no - previous) as usize));
+            if let Some(rest) = line.strip_prefix('@') {
                 previous = line_no;
-                text.push_str(line);
+                let (tag, expr) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                example = tag == "example";
+                current = match tag {
+                    "requires" | "pre" => {
+                        out.requires.push((expr.trim().to_string(), line_no));
+                        Some(Open::Requires)
+                    }
+                    "ensures" | "post" => {
+                        out.ensures.push((expr.trim().to_string(), line_no));
+                        Some(Open::Ensures)
+                    }
+                    "invariant" => {
+                        out.invariants.push((expr.trim().to_string(), line_no));
+                        Some(Open::Invariant)
+                    }
+                    "decreases" => {
+                        out.decreases.push((expr.trim().to_string(), line_no));
+                        Some(Open::Decreases)
+                    }
+                    "context" => {
+                        out.context = Some(ContextText::start(expr, line_no));
+                        Some(Open::Context)
+                    }
+                    "verify" => {
+                        out.verify = true;
+                        None
+                    }
+                    "param" | "arg" | "argument" => {
+                        if let Some((ty, name)) = jsdoc_type(expr) {
+                            let name = name.split_whitespace().next().unwrap_or("").to_string();
+                            out.param_types.push((name, ty));
+                        }
+                        None
+                    }
+                    "returns" | "return" => {
+                        out.return_type = jsdoc_type(expr).map(|(ty, _)| ty);
+                        None
+                    }
+                    _ => None,
+                };
+            } else if current == Some(Open::Context) {
+                if let Some(c) = out.context.as_mut() {
+                    c.push_line(line);
+                }
+            } else if !line.is_empty() {
+                let target = current
+                    .and_then(|o| out.clause_list(o))
+                    .and_then(|l| l.last_mut());
+                if let Some((text, _)) = target {
+                    // Joining lines with spaces changes both `//` and template literals.
+                    text.extend(std::iter::repeat_n('\n', (line_no - previous) as usize));
+                    previous = line_no;
+                    text.push_str(line);
+                }
             }
         }
     }
@@ -321,7 +362,7 @@ pub fn loop_clauses_before(
                 line,
             )
         };
-        let tags = parse_tags(&text, first);
+        let tags = parse_comment(&text, first, raw.starts_with("/**"));
         out.extend(tags.invariants);
         decreases.extend(tags.decreases);
     }
