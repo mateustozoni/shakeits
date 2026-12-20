@@ -159,6 +159,10 @@ musl, macOS arm64/x64 and Windows x64. Each archive includes its licenses,
 third-party notices and a matching SHA-256 sidecar. A missing build does
 not block publication of the core verifier. Install it with `shakeits update
 --with-tsc` or set `SHAKEITS_WITH_TSC=1` for the platform installers.
+The npm launcher fetches the matching compiler for an explicit `--typed`
+or `--project` request. To use the standalone `--typecheck-contracts` mode
+with npm, run `shakeits doctor` with `SHAKEITS_WITH_TSC=1` once or point
+`SHAKEITS_TSC` at a compatible checker.
 
 ## Next steps
 
