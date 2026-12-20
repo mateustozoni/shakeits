@@ -13,6 +13,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+mod shapes;
+use shapes::{Shape, checked_type};
+
 #[derive(Debug, Deserialize)]
 struct Report {
     version: u32,
@@ -37,6 +40,7 @@ struct Function {
     end: u32,
     parameters: Vec<Param>,
     return_type: Option<String>,
+    return_shape: Option<Shape>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,6 +49,7 @@ struct Param {
     start: u32,
     end: u32,
     ty: Option<String>,
+    shape: Option<Shape>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,7 +181,7 @@ impl SourceFile {
         let mut signatures = Signatures::new();
         let mut returns = HashMap::new();
         for f in self.functions {
-            let result = f.return_type.as_deref().map(ty).transpose()?;
+            let result = checked_type(f.return_type.as_deref(), f.return_shape)?;
             if let Some(ret) = f.return_type {
                 returns.insert(f.name.clone(), ret);
             }
@@ -185,7 +190,7 @@ impl SourceFile {
                 parameters.push(Parameter {
                     name: p.name,
                     span: p.start..p.end,
-                    ty: p.ty.as_deref().map(ty).transpose()?,
+                    ty: checked_type(p.ty.as_deref(), p.shape)?,
                 });
             }
             let sig = Signature {

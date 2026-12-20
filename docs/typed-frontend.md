@@ -22,6 +22,14 @@ resolves it to `readonly number[]` and infers a numeric return type. Change
 `samples[0]` in the function body to `samples[1]`. The type still checks,
 but Z3 finds that the precondition permits an array of length one.
 
+The [points example](../examples/typed/points.sts) uses imported records,
+an array of records, a return type inferred from an object literal and a
+tagged union. Run it with the same project.
+
+```sh
+shakeits check --project examples/typed/tsconfig.json examples/typed/points.sts
+```
+
 Use the same options with `shakeits lean check` and `shakeits lean prove`
 when regenerating statements for exported proofs. In `shakeits.toml`, choose
 `typed = true` for standalone files or select a project as follows.
@@ -44,8 +52,8 @@ Only one buffer per request is replaced. Dependencies come from disk.
   that opt in within the requested file. Imported types work, but imported
   function bodies and their contracts do not become proof assumptions.
 * The proof engine uses compiler signatures for named top-level functions
-  and single `const` arrows. It also understands explicit local annotations
-  for the existing proof subset. Class methods still need explicit types.
+  and single `const` arrows. An unsupported parameter or result cannot be
+  replaced by a similar-looking type name or comment. Class methods still need explicit types.
   Destructuring, rest and default parameter values are unsupported.
 * Keep the project's own TypeScript checks. The helper has a pinned compiler
   version, checks a single strict project and uses the virtual name
@@ -136,14 +144,13 @@ absolute path.
   length and the 16 lowercase hex digits of 64-bit FNV-1a over the exact
   input bytes. This detects accidental stale data. For `.sts` use the
   preprocessed bytes. Do not reuse a response across edits to dependencies.
-* `ty` and `returnType` come from checker type identities. The vocabulary
-  covers `number`, `string`, `boolean`, `void`, and mutable or readonly arrays
-  of the three primitives, for example `string[]` or `readonly number[]`.
-  A JSON `null` means the type is unsupported. Never assign a default type.
-  This includes `any`, `unknown`, literal types, tuples, object types and
-  unions outside the vocabulary. Optional and rest parameters report
-  `null`. Defaulted parameters can have a concrete inferred type. A consumer
-  must check the semantics of the initializer separately.
+* `ty` and `returnType` come from checker type identities. Simple values
+  use `number`, `string`, `boolean`, `void` and mutable or readonly primitive
+  arrays such as `string[]` or `readonly number[]`. For a complex type,
+  the simple field is null and `shape` or `returnShape` contains the
+  structure below. A missing structure and null simple type mean the type
+  is unsupported. Never fill in a default. Defaulted parameters can have
+  a checked type even though the verifier rejects the initializer.
 * Records cover named top-level function implementations and single
   top-level `const` arrow bindings with identifier parameters. For
   `export const f = (x: Count) => x`, the name span covers `f` and the
@@ -169,3 +176,31 @@ absolute path.
 Reject malformed responses, unsupported versions and missing matches. A
 successful signature query alone establishes neither contract validity nor
 support for a function body in the verifier.
+
+### Structural types
+
+The helper reads properties from the checker. A `Point` parameter, for example,
+can carry the following structure. Nested primitives keep the simple spelling.
+
+```json
+{"object":[
+  {"name":"x","ty":"number","optional":false},
+  {"name":"y","ty":"number","optional":false}
+]}
+```
+
+| Shape | Meaning |
+| --- | --- |
+| `{"array":T,"readonly":true}` | An array of records with element shape T. Both array forms are immutable as parameters. |
+| `{"integer":2}` | A representable integer literal in the verifier's range. |
+| `{"string":[55296]}` | A literal expressed as UTF-16 code units, preserving unpaired surrogates. |
+| `{"union":[T,"undefined"]}` | An optional value. A nullable value uses `"null"` instead. |
+| `{"union":[A,B]}` | A homogeneous literal union or records with distinct constant tags. |
+
+Eligible records include plain interfaces, object literals and finite
+string-keyed `Record` types. The helper rejects incomplete or recursive
+shapes, methods, accessors, unbounded index signatures, classes, tuples and
+unsupported generic types. Traversal is bounded to 16 levels, 256 nodes
+and 64 fields or variants per group. The verifier rechecks each shape
+against its own array and union rules. Array elements cannot themselves
+contain arrays or optional or union fields.

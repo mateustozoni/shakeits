@@ -407,6 +407,8 @@ Na seção `[check]` de `shakeits.toml`, use `typed = true` ou
 essas configurações. No MCP, passe `typed` ou `project` como argumento às
 ferramentas de verificação e de Lean. Esse modo experimental exige o auxiliar
 do ShakeITS. Veja [tipos aceitos, limites e arquivos não salvos](docs/typed-frontend.md).
+O exemplo [`points.sts`](examples/typed/points.sts) usa registros importados
+e uma união discriminada.
 
 `shakeits build` apaga as linhas de contrato substituindo-as por espaços em
 branco, em vez de removê-las, então os números de linha da saída `.ts` batem

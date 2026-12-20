@@ -148,22 +148,21 @@ pub(crate) fn lower_function<'a>(
             .iter()
             .find(|(n, _)| *n == pname)
             .map(|(_, t)| t.as_str());
+        // Never reinterpret an unsupported checker type by looking at
+        // its name, an alias in the source file or a JSDoc comment.
         let ty = match (checked, &p.type_annotation, jsdoc) {
             (Some(ty), _, _) => ty.clone(),
-            (None, Some(t), _) => {
-                lower_type(&t.type_annotation, lines.line(t.span.start), types, 0)?
-            }
-            // In a checked signature a missing fact is an unsupported type.
-            // A TypeScript arrow can have a contextual type which disagrees
-            // with its JSDoc. Never replace that type with a comment.
-            (None, None, Some(t)) if resolved.is_none() => jsdoc_ty(t, line)?,
-            (None, None, _) if resolved.is_some() => {
+            (None, _, _) if resolved.is_some() => {
                 return err(
                     line,
                     format!("`{name}`: unsupported compiler type for parameter `{pname}`"),
                 );
             }
-            (None, None, _) => {
+            (None, Some(t), _) => {
+                lower_type(&t.type_annotation, lines.line(t.span.start), types, 0)?
+            }
+            (None, None, Some(t)) => jsdoc_ty(t, line)?,
+            (None, None, None) => {
                 return err(
                     line,
                     format!(
@@ -192,12 +191,12 @@ pub(crate) fn lower_function<'a>(
     let resolved_ret = ctor_ret.or_else(|| resolved.and_then(|s| s.result.clone()));
     let ret = match (resolved_ret, &f.return_type, &contract.return_type) {
         (Some(t), _, _) => t,
-        (None, Some(t), _) => lower_type(&t.type_annotation, lines.line(t.span.start), types, 0)?,
-        (None, None, Some(t)) if resolved.is_none() => jsdoc_ty(t, line)?,
-        (None, None, _) if resolved.is_some() => {
+        (None, _, _) if resolved.is_some() => {
             return err(line, format!("`{name}`: unsupported compiler return type"));
         }
-        (None, None, _) => {
+        (None, Some(t), _) => lower_type(&t.type_annotation, lines.line(t.span.start), types, 0)?,
+        (None, None, Some(t)) => jsdoc_ty(t, line)?,
+        (None, None, None) => {
             return err(
                 line,
                 format!("`{name}`: needs an explicit return type (`@returns {{...}}` in JS)"),
@@ -276,7 +275,7 @@ const UNSUPPORTED_TYPE: &str = "supported types are `number`, `boolean`, `string
 
 /// Build the type of a union from its lowered members. `absent` records a
 /// `null` or `undefined` member (`Some(true)` for `null`).
-fn make_union(members: Vec<Ty>, nulls: u8, line: Line) -> R<Ty> {
+pub(crate) fn make_union(members: Vec<Ty>, nulls: u8, line: Line) -> R<Ty> {
     // `null | undefined` together are two different absent values.
     if nulls == 3 {
         return err(
@@ -419,7 +418,7 @@ fn needs_ascription(t: &Ty) -> bool {
 }
 
 /// `T[]`, where `T` is a scalar or an object without arrays.
-fn array_of(elem: Ty, line: Line) -> R<Ty> {
+pub(crate) fn array_of(elem: Ty, line: Line) -> R<Ty> {
     fn has_array(t: &Ty) -> bool {
         match t {
             Ty::Array(_) => true,

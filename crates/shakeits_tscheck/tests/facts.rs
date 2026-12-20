@@ -205,6 +205,226 @@ fn unsupported_types_are_null_even_if_the_names_look_supported() {
     assert_eq!(functions[1]["returnType"], "string[]");
 }
 
+fn functions(answer: &Value) -> Vec<&Value> {
+    answer["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|f| f["functions"].as_array().unwrap())
+        .collect()
+}
+
+#[test]
+fn imported_shapes_preserve_field_order_optional_bits_and_array_qualifiers() {
+    let p = Project::new("record-shapes");
+    p.write(
+        "types.ts",
+        r#"
+        export type Point = { readonly x: number; y: number };
+        export interface Packet { at: Point; labels: readonly string[]; note?: string; }
+    "#,
+    );
+    let source = r#"import type {Point, Packet} from "./types";
+        export function unpack(p: Packet) { return p.at; }
+        export const echo = (xs: readonly Point[]) => xs;
+        export function positions(xs: Point[]) { return xs; }
+        export function origin(x: number) { return {x, y: 0}; }
+    "#;
+    let answer = p.query(&["--stdin", "index.ts"], source, 0);
+    let fs = functions(&answer);
+    let point = json!({"object": [
+        {"name":"x", "ty":"number", "optional":false},
+        {"name":"y", "ty":"number", "optional":false}
+    ]});
+    let packet = json!({"object": [
+        {"name":"at", "ty": point, "optional":false},
+        {"name":"labels", "ty":"readonly string[]", "optional":false},
+        {"name":"note", "ty":"string", "optional":true}
+    ]});
+    assert_eq!(fs[0]["parameters"][0]["shape"], packet, "{answer}");
+    assert_eq!(fs[0]["returnShape"], point);
+    assert_eq!(fs[3]["returnShape"], point);
+    for (f, readonly) in [(fs[1], true), (fs[2], false)] {
+        let array = json!({"array": point, "readonly":readonly});
+        assert_eq!(f["parameters"][0]["shape"], array);
+        assert_eq!(f["returnShape"], array);
+    }
+    for f in &fs[..3] {
+        assert_eq!(f["parameters"][0]["ty"], Value::Null);
+        assert_eq!(f["returnType"], Value::Null);
+    }
+
+    let js = r#"/** @param {import("./types").Packet} p */
+        export function unpack(p) { return p.at; }"#;
+    let answer = p.query(&["--stdin", "mod.mjs"], js, 0);
+    let f = functions(&answer)[0];
+    assert_eq!(f["parameters"][0]["shape"], packet);
+    assert_eq!(f["returnShape"], point);
+}
+
+#[test]
+fn literal_discriminants_and_js_string_units_are_exact() {
+    let p = Project::new("literal-shapes");
+    p.write(
+        "types.ts",
+        r#"
+        export type Result = {kind: "ok"; value: number} | {kind: "bad"; code: -1 | 2};
+    "#,
+    );
+    let source = r#"import type {Result} from "./types";
+        function identity(r: Result) { return r; }
+        function units(x: "\ud800😀\ufdd0", n: -9, xs: "a" | "b") { return x; }
+    "#;
+    let answer = p.query(&["--stdin", "literal.ts"], source, 0);
+    let fs = functions(&answer);
+    let shape = &fs[0]["parameters"][0]["shape"];
+    assert_eq!(&fs[0]["returnShape"], shape);
+    let variants = shape["union"].as_array().expect("checked union");
+    assert_eq!(variants.len(), 2);
+    let tags: Vec<_> = variants
+        .iter()
+        .map(|v| v["object"][0]["ty"]["string"].clone())
+        .collect();
+    assert!(tags.contains(&json!([111, 107])));
+    assert!(tags.contains(&json!([98, 97, 100])));
+    let code = variants
+        .iter()
+        .find(|v| v["object"][1]["name"] == "code")
+        .unwrap();
+    let values = code["object"][1]["ty"]["union"].as_array().unwrap();
+    assert!(values.contains(&json!({"integer":-1})) && values.contains(&json!({"integer":2})));
+    let args = &fs[1]["parameters"];
+    assert_eq!(
+        args[0]["shape"],
+        json!({"string":[55296,55357,56832,64976]})
+    );
+    assert_eq!(args[1]["shape"], json!({"integer":-9}));
+    assert_eq!(args[2]["shape"]["union"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn optional_properties_keep_one_kind_of_absence_in_both_compiler_modes() {
+    let p = Project::new("optional-shapes");
+    let src = r#"
+        function f(x: {n?: number; ok?: boolean; label: string | null}, b?: boolean) {return b;}
+        function g(x: {n?: number | null}, y: number | null | undefined, z?: number | null) {}
+    "#;
+    for exact in [true, false] {
+        p.write(
+            "tsconfig.json",
+            &json!({
+                "compilerOptions": {"strict":true,"exactOptionalPropertyTypes":exact},
+                "files": ["optional.ts"]
+            })
+            .to_string(),
+        );
+        let answer = p.query(
+            &["--project", "tsconfig.json", "--stdin", "optional.ts"],
+            src,
+            0,
+        );
+        let fs = functions(&answer);
+        let args = &fs[0]["parameters"];
+        assert_eq!(
+            args[0]["shape"],
+            json!({"object":[
+                {"name":"n", "ty":"number", "optional":true},
+                {"name":"ok", "ty":"boolean", "optional":true},
+                {"name":"label", "ty":{"union":["string","null"]}, "optional":false}
+            ]}),
+            "{answer}"
+        );
+        assert_eq!(args[1]["ty"], Value::Null);
+        assert_eq!(args[1]["shape"], json!({"union":["boolean","undefined"]}));
+        assert_eq!(fs[0]["returnShape"], args[1]["shape"]);
+        for param in fs[1]["parameters"].as_array().unwrap() {
+            assert!(
+                param["ty"].is_null() && param.get("shape").is_none(),
+                "{param}"
+            );
+        }
+    }
+}
+
+#[test]
+fn incomplete_unsafe_or_recursive_records_never_become_partial_facts() {
+    let p = Project::new("unsafe-shapes");
+    let source = r#"
+        class C { value = 0 }
+        interface Getter { get value(): number; }
+        type Recursive = {next?: Recursive};
+        interface Box<T> { readonly value: T; }
+        type Wrapper<T> = { x: T };
+        enum E { A, B }
+        function bad<T>(a: Recursive, b: C, c: Getter, d: Box<number>, e: Wrapper<string>,
+          f: {x: number; y:any}, g: {x: unknown}, h: {x: number; fn():void}, i: [number, string],
+          j: { [key:string]:number }, k: Date, l: { x: T }, m: E, n: E.A, o: string | number,
+          p: {x:"a"} | {x:"a"; y:number}, q: {x:1} | {x:"a"}, r: {x?:number}[], s: number[][],
+          t: {x:number[]}[], u: {x:number} & {y:string}, v: true, w: 1.5, z: 9000000000000000,
+          aa: Record<string,number>, bb: readonly [1,2], cc: { (x:number):number; n:number },
+          dd: {new(): C; n:number}, ee: { ["x"]: number }, ff: { "x": number }, gg: {}) {return a;}
+    "#;
+    let answer = p.query(&["--stdin", "bad.ts"], source, 0);
+    let f = functions(&answer)[0];
+    for param in f["parameters"].as_array().unwrap() {
+        assert!(
+            param["ty"].is_null() && param.get("shape").is_none(),
+            "{param}"
+        );
+    }
+    assert!(f["returnType"].is_null() && f.get("returnShape").is_none());
+}
+
+#[test]
+fn finite_standard_record_keys_have_checked_field_types() {
+    let p = Project::new("finite-record");
+    let src = r#"
+        type Pair = Record<"right" | "left", number>;
+        function f(x: Pair, y: Record<"name", string>, a: Record<1, string>,
+            b: Record<"not valid", number>, c: Record<"x", any>) { return x; }
+    "#;
+    let answer = p.query(&["--stdin", "record.ts"], src, 0);
+    let f = functions(&answer)[0];
+    let args = &f["parameters"];
+    let fields = args[0]["shape"]["object"]
+        .as_array()
+        .expect("finite Record");
+    assert_eq!(fields.len(), 2);
+    for name in ["left", "right"] {
+        assert!(fields.contains(&json!({"name":name, "ty":"number", "optional":false})));
+    }
+    assert_eq!(f["returnShape"], args[0]["shape"]);
+    assert_eq!(
+        args[1]["shape"],
+        json!({"object":[{"name":"name","ty":"string","optional":false}]})
+    );
+    for i in 2..=4 {
+        assert!(args[i].get("shape").is_none());
+    }
+}
+
+#[test]
+fn shape_walk_bounds_depth_width_and_repeated_expansion_per_type() {
+    let p = Project::new("limits");
+    let mut src = String::from("type A0 = {x:number}; type D0 = {x:number};\n");
+    for n in 1..=17 {
+        let prev = n - 1;
+        src += &format!("type A{n} = {{x:A{prev}; y:A{prev}}}; type D{n} = {{next:D{prev}}};\n");
+    }
+    src += "type Wide = {";
+    for n in 0..65 {
+        src += &format!("field{n}:string;");
+    }
+    src += "}; function f(a: D17, b: A9, c: Wide, good: A2) {return good;}";
+    let answer = p.query(&["--stdin", "limit.ts"], &src, 0);
+    let f = functions(&answer)[0];
+    for i in 0..3 {
+        assert!(f["parameters"][i].get("shape").is_none());
+    }
+    assert!(f["parameters"][3]["shape"]["object"].is_array());
+    assert_eq!(f["parameters"][3]["shape"], f["returnShape"]);
+}
+
 #[test]
 fn diagnostics_are_bytes_and_overlay_does_not_mutate_an_existing_file() {
     let p = Project::new("diagnostics");

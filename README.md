@@ -572,6 +572,8 @@ In `shakeits.toml`, set `typed = true` or `project = "tsconfig.json"` under
 MCP check and Lean tools accept `typed` or `project` as input. This experimental
 mode needs ShakeITS's own compiler helper. See [supported types, project
 limits and unsaved files](docs/typed-frontend.md).
+For a worked example with imported records and a tagged union, see
+[`points.sts`](examples/typed/points.sts).
 
 `shakeits build` blanks the contract lines out instead of deleting them, so line
 numbers in the `.ts` output match the `.sts` source and no source map is needed.

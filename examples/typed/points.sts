@@ -1,0 +1,17 @@
+// Run: shakeits check --project examples/typed/tsconfig.json examples/typed/points.sts
+import type { Point, Sample } from "./units";
+
+@requires points.length > 0
+@ensures result === points[0].x
+export function firstX(points: readonly Point[]) {
+  return points[0].x;
+}
+
+@ensures result.x === p.y && result.y === p.x
+export const swap = (p: Point) => ({ x: p.y, y: p.x });
+
+@ensures sample.kind !== "empty" || result === 0
+@ensures sample.kind !== "ok" || result === sample.point.x
+export function readX(sample: Sample) {
+  return sample.kind === "ok" ? sample.point.x : 0;
+}
