@@ -463,11 +463,16 @@ pub fn analyze(
     }
     // Do not plan proofs against ill-typed predicates, which would produce
     // misleading counterexamples or duplicate diagnostics for the same typo.
-    let module = if issues.is_empty() {
+    let mut module = if issues.is_empty() {
         parse_typed(source, lang, &signatures)
     } else {
         Module::default()
     };
+    // A single project buffer follows the same rule as a project batch:
+    // one lowering error also blocks its successfully lowered siblings.
+    if project.is_some() && !module.errors.is_empty() {
+        module.functions.clear();
+    }
     Ok(Analysis { module, issues })
 }
 

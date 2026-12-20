@@ -650,20 +650,29 @@ fn analyze_snapshot(docs: &[Arc<Doc>], cancelled: &dyn Fn() -> bool) -> Vec<Anal
         Ok(files) => files,
         Err(e) => return fail(e),
     };
-    // Original errors may yield only the affected files. A predicate error
-    // also blocks the whole snapshot. Never fill a gap by checking one file
-    // independently against the saved versions of its dependencies.
+    // Original errors may yield only the affected files. Predicate and
+    // lowering errors also block the snapshot. Never fill a gap by checking
+    // one file independently against the saved versions of its dependencies.
     let mut checked = HashMap::new();
     let mut external = Vec::new();
     let mut blocked_by = None;
     for file in files {
         if docs.iter().any(|d| d.project_path() == file.path) {
-            if let Some(issue) = file.analysis.issues.first() {
+            let location = file
+                .analysis
+                .issues
+                .first()
+                .map(|issue| format!("{}:{}", issue.line, issue.column))
+                .or_else(|| {
+                    file.analysis
+                        .module
+                        .errors
+                        .first()
+                        .map(|e| e.line.to_string())
+                });
+            if let Some(location) = location {
                 blocked_by.get_or_insert_with(|| {
-                    format!(
-                        "Project verification blocked by {}:{}:{}",
-                        file.path, issue.line, issue.column
-                    )
+                    format!("Project verification blocked by {}:{location}", file.path)
                 });
             }
             checked.insert(file.path, file.analysis);
@@ -697,10 +706,12 @@ fn analyze_snapshot(docs: &[Arc<Doc>], cancelled: &dyn Fn() -> bool) -> Vec<Anal
                     module: Module::default(),
                     issues: Vec::new(),
                 });
+        let peer_error =
+            input.issues.is_empty() && input.module.errors.is_empty() && external.is_empty();
         if blocked {
-            input.module = Module::default();
+            // Keep the original lowering errors for the document that owns them.
+            input.module.functions.clear();
         }
-        let peer_error = input.issues.is_empty() && external.is_empty();
         let mut analysis = analyze_checked(&d.text, d.lang, &d.settings, input, cancelled);
         analysis.diags.extend_from_slice(&external);
         if peer_error && let Some(note) = &blocked_by {
