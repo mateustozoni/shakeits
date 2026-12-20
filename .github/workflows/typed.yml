@@ -9,7 +9,7 @@ on:
       - crates/shakeits_syntax/src/**
       - crates/shakeits_cli/src/**
       - crates/shakeits_mcp/src/**
-      - examples/typed/**
+      - examples/**
       - scripts/check-typed*.mjs
       - third_party/tsc-rs
 

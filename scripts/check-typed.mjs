@@ -303,3 +303,37 @@ test('project aliases work in config mode and Lean reads the same signatures', t
   assert.equal(lean.summary.sorry, 1);
   assert.equal(lean.summary.proved, 0);
 });
+
+test('verify the standalone examples with the pinned compiler and Z3', () => {
+  const files = [
+    'abs_clamp.sts', 'arrays.js', 'arrays.sts', 'arrows.js', 'arrows.sts',
+    'classes.js', 'classes.sts', 'classes.ts', 'context.sts', 'floats.sts',
+    'lean.sts', 'lean_strings.sts', 'lean_nullish.sts', 'loops.js', 'loops.sts',
+    'math.sts', 'objects.js', 'objects.sts', 'recursion.sts', 'safe_index.js',
+    'safe_index.sts', 'strings.sts', 'strings2.sts', 'unions.js', 'unions.sts',
+  ].map(s => 'examples/' + s);
+  // Keep each compiler invocation below the per-command test timeout even
+  // on a cold or shared runner. Every file must contribute a checked goal.
+  let proved = 0;
+  for (let i = 0; i < files.length; i += 5) {
+    const group = files.slice(i, i + 5);
+    const r = run('.', ['check', '--typed', ...group]);
+    assert.equal(r.summary.skipped + r.summary.unknown, 0);
+    assert.equal(r.files.length, group.length);
+    for (const file of r.files) {
+      assert.ok(file.functions.some(f => f.obligations.length > 0), file.path);
+    }
+    proved += r.summary.proved;
+  }
+  assert.ok(proved >= 439, 'unexpected loss of example obligations: ' + proved);
+  const mixed = run('.', ['check', '--typed', 'examples/safe_index_jsdoc.ts'], 1);
+  const [good, bad] = mixed.files[0].functions;
+  assert.equal(good.status, 'ok');
+  assert.equal(bad.name, 'atMissingIntegerCheck');
+  const failures = bad.obligations.filter(o => o.verdict === 'refuted');
+  assert.equal(failures.length, 2);
+  for (const { counterexample } of failures) {
+    const index = Number(counterexample.index);
+    assert.ok(Number.isFinite(index) && !Number.isInteger(index));
+  }
+});

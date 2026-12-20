@@ -10,7 +10,8 @@ export function lastN(s: string, n: number): string {
 @requires s.length > 0
 @ensures result === s[s.length - 1]
 export function lastChar(s: string): string {
-  return s.at(-1);
+  // The return type of at includes undefined. The contract rules it out.
+  return s.at(-1) ?? "";
 }
 
 // substring swaps its arguments and clamps them.

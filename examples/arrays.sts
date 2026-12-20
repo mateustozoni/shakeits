@@ -82,7 +82,8 @@ export function stack(): number {
   s.push(9);
   s.pop();
   const top = s.pop();
-  return top;
+  // TypeScript permits an empty pop. The proof still checks both pops.
+  return top ?? 0;
 }
 
 // Verified calls can pass and return arrays.
