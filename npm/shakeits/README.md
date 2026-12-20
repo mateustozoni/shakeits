@@ -30,9 +30,31 @@ Commands:
   `claude mcp add shakeits -- npx -y -p @gadoscript/shakeits shakeits-mcp`, or with a global
   install, `claude mcp add shakeits -- shakeits-mcp`.
 
-For offline use, unpack a trusted release archive yourself and set
-`SHAKEITS_BINARY_DIR` to the folder. This explicitly bypasses the download
-and its checksum check.
+## Optional TypeScript compiler
+
+Use `--typed` to resolve imported types and inferred signatures, or
+`--project` to select a strict TypeScript project.
+
+```console
+$ shakeits check --typed src/example.ts
+$ shakeits check --project tsconfig.json src/example.ts
+```
+
+These flags on `check`, `lean check` or `lean prove` download `shakeits-tsc`
+on first use when available for your platform. The launcher verifies the
+matching release archive against the checksum in this npm package and
+caches it separately with its licenses and notices.
+
+To prefetch the compiler for the same installation, set `SHAKEITS_WITH_TSC=1`
+when running `shakeits doctor` or starting `shakeits-mcp`. Later calls reuse
+the cached compiler. A project setting, an MCP request or
+`--typecheck-contracts` alone never triggers a compiler download.
+
+Set `SHAKEITS_TSC` to your own matching `shakeits-tsc` executable to override
+the compiler and skip its download. For a fully offline installation, set
+`SHAKEITS_BINARY_DIR` to the folder containing the unpacked trusted core
+binaries. Put the compiler beside them or point `SHAKEITS_TSC` at it.
+`SHAKEITS_BINARY_DIR` bypasses all launcher downloads and checksum checks.
 
 The package version matches the ShakeITS release it downloads. To update, run
 `npm i -g @gadoscript/shakeits@latest` (`shakeits update` also works for a binary installed

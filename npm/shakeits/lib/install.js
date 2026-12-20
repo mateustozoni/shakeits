@@ -13,8 +13,10 @@ const platforms = {
   'win32-x64': 'x86_64-pc-windows-msvc',
 };
 
-function filename(target) {
-  return 'shakeits-' + target + (target.includes('windows') ? '.zip' : '.tar.gz');
+const helper = 'shakeits-tsc';
+
+function filename(target, name = 'shakeits') {
+  return name + '-' + target + (target.includes('windows') ? '.zip' : '.tar.gz');
 }
 
 // The release workflow includes SHA256SUMS in the published npm package.
@@ -27,10 +29,14 @@ function digestFor(sums, asset) {
   return matches[0][1];
 }
 
-function complete(dir, target) {
+function complete(dir, target, name = 'shakeits') {
+  if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return false;
   const ext = target.includes('windows') ? '.exe' : '';
-  return ['shakeits', 'shakeits-mcp', 'z3'].every(name =>
-    fs.lstatSync(path.join(dir, name + ext), { throwIfNoEntry: false })?.isFile()
+  const files = name === helper
+    ? [helper + ext, 'LICENSE', 'LICENSE-tsc-rs.txt', 'NOTICE-tsc-rs.txt']
+    : ['shakeits' + ext, 'shakeits-mcp' + ext, 'z3' + ext];
+  return files.every(file =>
+    fs.lstatSync(path.join(dir, file), { throwIfNoEntry: false })?.isFile()
   );
 }
 
@@ -40,9 +46,12 @@ function run(cmd, args) {
   if (r.status !== 0) throw new Error(cmd + ' failed while installing ShakeITS');
 }
 
-function install(target, dir, version, sums, execute = run) {
-  const asset = filename(target);
+function install(target, dir, version, sums, execute = run, name = 'shakeits') {
+  const asset = filename(target, name);
   const expected = digestFor(sums, asset);
+  if (execute === run) {
+    process.stderr.write(`shakeits: downloading ${name} v${version} for ${target} (first run only)...\n`);
+  }
   const url = 'https://github.com/mateustozoni/shakeits/releases/download/v' + version + '/' + asset;
   const parent = path.dirname(dir);
   fs.mkdirSync(parent, { recursive: true });
@@ -55,8 +64,8 @@ function install(target, dir, version, sums, execute = run) {
     const actual = createHash('sha256').update(fs.readFileSync(archive)).digest('hex');
     if (actual !== expected) throw new Error('SHA-256 mismatch for ' + asset);
     execute('tar', ['-xf', archive, '-C', tmp]);
-    const unpacked = path.join(tmp, 'shakeits-' + target);
-    if (!fs.lstatSync(unpacked, { throwIfNoEntry: false })?.isDirectory() || !complete(unpacked, target)) {
+    const unpacked = path.join(tmp, name + '-' + target);
+    if (!complete(unpacked, target, name)) {
       throw new Error('unexpected archive layout for ' + asset);
     }
     try {
@@ -64,11 +73,11 @@ function install(target, dir, version, sums, execute = run) {
     } catch (e) {
       // Another CLI or MCP process can finish installing this same version
       // while we download. Never remove a directory in use by another process.
-      if (!complete(dir, target)) throw e;
+      if (!complete(dir, target, name)) throw e;
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
 
-module.exports = { platforms, filename, digestFor, complete, install };
+module.exports = { platforms, helper, filename, digestFor, complete, install };

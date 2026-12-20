@@ -158,17 +158,19 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: npm/shakeits
       - uses: actions/download-artifact@v4
         with:
           path: dist
           pattern: shakeits-[ax]*
           merge-multiple: true
-      - name: Combine checksums
+      - name: Validate all five core archives and their checksum files
         run: |
-          cd dist
-          cat *.sha256 > SHA256SUMS
-          sha256sum --check SHA256SUMS
+          node npm/shakeits/scripts/checksums.js dist shakeits > SHA256SUMS
           test "$(wc -l < SHA256SUMS)" -eq 5
+          mv SHA256SUMS dist/
       - uses: actions/upload-artifact@v4
         with:
           name: npm-checksums
@@ -184,8 +186,8 @@ jobs:
             --generate-notes
 
   tsc:
-    # Optional helper. Nothing else depends on it: a failure here cannot
-    # block the release or the npm publish.
+    # The core release runs independently. npm waits for available helpers
+    # so their verified digests can travel with the launcher.
     name: shakeits-tsc ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     continue-on-error: true
@@ -303,22 +305,35 @@ jobs:
     if: ${{ always() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     continue-on-error: true
+    outputs:
+      manifest: ${{ steps.manifest.outcome }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: npm/shakeits
       - uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
           path: tsc-dist
           pattern: shakeits-tsc-*
           merge-multiple: true
-      - name: Upload the helper assets
+      - name: Validate and upload the available helper archives
+        id: upload
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
           files=(tsc-dist/*)
           if [ ${#files[@]} -eq 0 ]; then echo "no shakeits-tsc builds to upload"; exit 0; fi
-          ls -l tsc-dist
+          node npm/shakeits/scripts/checksums.js tsc-dist shakeits-tsc > TSC-SHA256SUMS
           gh release upload "${GITHUB_REF_NAME}" "${files[@]}" --clobber --repo "${GITHUB_REPOSITORY}"
+          echo "uploaded=yes" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        id: manifest
+        if: steps.upload.outputs.uploaded == 'yes'
+        with:
+          name: npm-tsc-checksums
+          path: TSC-SHA256SUMS
+          if-no-files-found: error
 
   npm:
     # Publishes the launcher package after the GitHub release exists, because
@@ -326,7 +341,8 @@ jobs:
     # npm Trusted Publishing (OIDC): no token. On npmjs.com, the package
     # @gadoscript/shakeits must list this repository and `release.yml` as a
     # trusted publisher with `npm publish` allowed.
-    needs: release
+    needs: [release, tsc-upload]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -343,7 +359,15 @@ jobs:
         with:
           name: npm-checksums
           path: npm/shakeits
-      - name: Validate the packaged launcher against the published Linux archive
+      - uses: actions/download-artifact@v4
+        if: needs.tsc-upload.outputs.manifest == 'success'
+        with:
+          name: npm-tsc-checksums
+          path: ${{ runner.temp }}
+      - name: Include only checksums for uploaded helpers
+        if: needs.tsc-upload.outputs.manifest == 'success'
+        run: cat "$RUNNER_TEMP/TSC-SHA256SUMS" >> npm/shakeits/SHA256SUMS
+      - name: Validate the packaged launcher against published Linux archives
         working-directory: npm/shakeits
         run: |
           version="${GITHUB_REF_NAME#v}"
@@ -353,6 +377,7 @@ jobs:
           echo "PACKAGE_FILE=$package" >> "$GITHUB_ENV"
           mkdir "$RUNNER_TEMP/launcher"
           tar -xzf "$package" -C "$RUNNER_TEMP/launcher"
+          cmp SHA256SUMS "$RUNNER_TEMP/launcher/package/SHA256SUMS"
           cd "$RUNNER_TEMP/launcher/package"
           node - <<'JS'
           const { platforms, filename, digestFor } = require('./lib/install');
@@ -361,6 +386,20 @@ jobs:
           JS
           test "$(node bin/shakeits.js --version)" = "shakeits $version"
           node bin/shakeits.js doctor
+          helper="shakeits-tsc-x86_64-unknown-linux-musl"
+          test ! -d "vendor/$version/$helper"
+          if grep -Fq "  $helper.tar.gz" SHA256SUMS; then
+            echo 'export type Count = number;' > counts.ts
+            cat > typed.ts <<'TS'
+          import type { Count } from './counts';
+          /** @ensures result === n + 1 */
+          export function inc(n: Count) { return n + 1; }
+          TS
+            node bin/shakeits.js check --typed --json typed.ts > proof.json
+            node -e "const r=require('./proof.json'); require('node:assert/strict').ok(r.ok && r.summary.proved === 1)"
+            test -x "vendor/$version/$helper/shakeits-tsc"
+            node bin/shakeits.js doctor | grep -F "$helper/shakeits-tsc"
+          fi
       - name: Publish to npm
         working-directory: npm/shakeits
         run: |
