@@ -18,6 +18,7 @@ name = "shakeits-tsc"
 path = "src/main.rs"
 
 [dependencies]
+shakeits_body = { path = "../shakeits_body" }
 serde_json = "1"
 ts_goport = { path = "../../third_party/tsc-rs/crates/ts_goport", default-features = false }
 

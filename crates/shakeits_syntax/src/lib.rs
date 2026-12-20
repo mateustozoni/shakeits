@@ -17,6 +17,7 @@
 //! In plain `.ts` and `.js` files the same tags go inside a `/** ... */`
 //! doc comment, so the file stays valid and runs unchanged.
 
+mod body;
 pub mod compiler;
 pub mod contracts;
 mod ctxwrite;

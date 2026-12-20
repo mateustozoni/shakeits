@@ -30,6 +30,7 @@ fn inferred_js_return_type_does_not_hide_an_inline_postcondition() {
                 ty: Some(Ty::Number),
             }],
             result: Some(Ty::Number),
+            body: None,
         },
     );
     let m = parse_typed(src, Lang::JavaScript, &signatures);

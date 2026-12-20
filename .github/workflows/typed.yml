@@ -6,6 +6,7 @@ on:
       - .github/workflows/typed.yml
       - .github/workflows/release.yml
       - crates/shakeits_tscheck/**
+      - crates/shakeits_body/**
       - crates/shakeits_syntax/src/**
       - crates/shakeits_cli/src/**
       - crates/shakeits_mcp/src/**

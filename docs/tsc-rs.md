@@ -171,9 +171,19 @@ or `--project` request. To use the standalone `--typecheck-contracts` mode
 with npm, run `shakeits doctor` with `SHAKEITS_WITH_TSC=1` once or point
 `SHAKEITS_TSC` at a compatible checker.
 
+## Comparing runtime syntax
+
+Both parsers now produce a [common representation](../crates/shakeits_body/src/lib.rs)
+of the runtime syntax in function bodies. In typed mode, a proof needs
+agreement on statement structure, expression order, literal values and
+token positions. The compiler reads the pristine input. Contract checks
+in a separate overlay cannot provide any of these nodes. This comparison
+precedes use of the proof IR. The verifier still relies on oxc for
+contract extraction and lowering.
+
 ## Next steps
 
-1. Compare compiler and oxc lowering before replacing the proof parser.
+1. Lower checked runtime syntax directly where both projections agree.
    Verification across modules will also need to bind calls to the exact
    declarations whose contracts were proved and invalidate stale dependencies.
 2. Measure repeated checks in large editor projects. Each typed request

@@ -283,11 +283,13 @@ jobs:
           import json, sys
           with open(sys.argv[1], encoding="utf-8") as src:
               report = json.load(src)
-          assert report["version"] == 1 and not report["diagnostics"]
+          assert report["version"] == 2 and not report["diagnostics"]
           [file] = report["files"]
           [fn] = file["functions"]
           assert fn["name"] == "inc" and fn["returnType"] == "number"
           assert fn["parameters"][0]["ty"] == "number"
+          assert file["references"][0]["declaration"]["name"] == "n"
+          assert {"Binary": "+"} in [step["op"] for step in fn["body"]["Parsed"]]
           PY
           grep -q 'TypeScript-NOTICE.txt' "$dir/NOTICE-tsc-rs.txt"
       - uses: actions/upload-artifact@v4

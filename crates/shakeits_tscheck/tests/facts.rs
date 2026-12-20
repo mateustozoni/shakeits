@@ -7,6 +7,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+#[path = "facts/body.rs"]
+mod body;
+
 struct Project(PathBuf);
 
 impl Project {
@@ -44,7 +47,7 @@ impl Project {
         let args = [&["--shakeits-facts"][..], args].concat();
         let out = self.invoke(&args, input, code);
         let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(answer["version"], 1);
+        assert_eq!(answer["version"], 2);
         if code == 0 {
             assert_eq!(answer["diagnostics"], json!([]));
         } else {

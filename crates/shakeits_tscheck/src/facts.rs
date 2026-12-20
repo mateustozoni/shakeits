@@ -1,6 +1,7 @@
 //! Read-only, one-program query mode. All handles belong to this compilation.
 //! Only owned JSON values leave a checker thread.
 
+mod body;
 mod files;
 mod references;
 mod shapes;
@@ -266,7 +267,7 @@ fn utf8(value: &str) -> String {
 }
 
 // Both literal types and initializers may contain unpaired JS surrogates.
-fn string_literal(value: &str) -> Option<Value> {
+fn string_units(value: &str) -> Option<Vec<u16>> {
     let mut units = Vec::new();
     let mut pos = 0;
     while pos < value.len() {
@@ -278,7 +279,11 @@ fn string_literal(value: &str) -> Option<Value> {
             GoUnit::InvalidByte(_) => return None,
         }
     }
-    Some(json!({"string": units}))
+    Some(units)
+}
+
+fn string_literal(value: &str) -> Option<Value> {
+    Some(json!({"string": string_units(value)?}))
 }
 
 pub fn run(sys: Rc<dyn System>, request: Request) -> Result<(i32, Vec<u8>), String> {
@@ -350,7 +355,7 @@ pub fn run(sys: Rc<dyn System>, request: Request) -> Result<(i32, Vec<u8>), Stri
     if !ok {
         files.clear();
     }
-    let output = json!({"version": 1, "files": files, "diagnostics": diagnostics});
+    let output = json!({"version": 2, "files": files, "diagnostics": diagnostics});
     let text = serde_json::to_vec(&output).map_err(|e| e.to_string())?;
     Ok((i32::from(!ok), text))
 }
@@ -519,6 +524,7 @@ fn signature(
         .map(|p| binding(checker, file, p, offsets))
         .collect::<Option<Vec<_>>>()?;
     function["parameters"] = Value::Array(params);
+    function["body"] = json!(body::read(file, decl.body(), offsets));
     collect_locals(checker, file, decl.body(), offsets, locals);
     if decl.kind() == SyntaxKind::Constructor {
         // The verifier reconstructs the instance from the checked fields.
