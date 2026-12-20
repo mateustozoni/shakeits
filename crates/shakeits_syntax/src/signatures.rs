@@ -14,6 +14,12 @@ pub struct Parameter {
 }
 
 #[derive(Debug)]
+pub struct Local {
+    pub binding: Parameter,
+    pub annotated: bool,
+}
+
+#[derive(Debug)]
 pub struct Signature {
     pub name: String,
     pub span: Range<u32>,
@@ -41,4 +47,5 @@ pub struct Class {
 pub struct Signatures {
     pub functions: HashMap<u32, Signature>,
     pub classes: HashMap<u32, Class>,
+    pub locals: HashMap<u32, Local>,
 }

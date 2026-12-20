@@ -19,7 +19,7 @@ use crate::LineIndex;
 use crate::contracts::ContractText;
 use crate::ir::*;
 use crate::names::{Bindings, builtin_value};
-use crate::signatures::{Class, Signature, Signatures};
+use crate::signatures::{Class, Local, Signature, Signatures};
 use crate::sites::{Body, Callable};
 
 type R<T> = Result<T, LowerError>;
@@ -40,6 +40,7 @@ pub(crate) enum TypeDef<'a> {
 pub(crate) struct TypeEnv<'a> {
     pub defs: HashMap<String, TypeDef<'a>>,
     pub names: Bindings,
+    pub locals: Option<&'a HashMap<u32, Local>>,
 }
 
 /// Where a function body sits: at the top level, or in a class (DESIGN A29).
@@ -1012,15 +1013,51 @@ impl<'t> Lower<'_, '_, 't> {
 
     fn var_decl(&self, v: &ast::VariableDeclaration<'t>, line: Line, out: &mut Vec<Stmt>) -> R<()> {
         for d in &v.declarations {
-            let name = match &d.id {
-                BindingPattern::BindingIdentifier(b) => b.name.to_string(),
-                _ => return err(line, "destructuring is not supported yet"),
+            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                return err(line, "destructuring is not supported yet");
             };
-            let declared = match &d.type_annotation {
-                Some(ann) => Some(lower_type(&ann.type_annotation, line, self.types, 0)?)
-                    .filter(needs_ascription),
-                _ => None,
+            let name = id.name.to_string();
+            let annotation = if let Some(locals) = self.types.locals {
+                if !matches!(
+                    v.kind,
+                    ast::VariableDeclarationKind::Let | ast::VariableDeclarationKind::Const
+                ) {
+                    return err(line, "typed local declarations must use `let` or `const`");
+                }
+                let Some(local) = locals.get(&id.span.start) else {
+                    return err(line, format!("missing checked local variable `{name}`"));
+                };
+                let binding = &local.binding;
+                if binding.name != name
+                    || binding.span != (id.span.start..id.span.end)
+                    || (d.type_annotation.is_some() && !local.annotated)
+                {
+                    return err(
+                        line,
+                        format!("checked local variable does not match `{name}`"),
+                    );
+                }
+                if local.annotated {
+                    let Some(ty) = &binding.ty else {
+                        return err(
+                            line,
+                            format!("unsupported compiler type for local variable `{name}`"),
+                        );
+                    };
+                    Some(ty.clone())
+                } else {
+                    // Infer unannotated values by evaluating the initializer.
+                    // Neither a narrowed literal nor an evolving array is a
+                    // new proof assumption about a local.
+                    None
+                }
+            } else {
+                d.type_annotation
+                    .as_ref()
+                    .map(|ann| lower_type(&ann.type_annotation, line, self.types, 0))
+                    .transpose()?
             };
+            let declared = annotation.as_ref().filter(|ty| needs_ascription(ty));
             let Some(init) = &d.init else {
                 // `let x: number | undefined;` starts out `undefined`.
                 if let Some(ty) = declared
@@ -1034,7 +1071,7 @@ impl<'t> Lower<'_, '_, 't> {
                                     kind: ExprKind::Undef,
                                     line,
                                 }),
-                                ty,
+                                ty.clone(),
                             ),
                             line,
                         },
@@ -1060,14 +1097,14 @@ impl<'t> Lower<'_, '_, 't> {
             let mut init_expr = self.expr(init)?;
             // `const xs: T[] = []`: the annotation gives the empty array its type.
             if let (Some(ann), ExprKind::ArrayLit(es, ty @ None)) =
-                (&d.type_annotation, &mut init_expr.kind)
+                (&annotation, &mut init_expr.kind)
                 && es.is_empty()
             {
-                *ty = Some(lower_type(&ann.type_annotation, line, self.types, 0)?);
+                *ty = Some(ann.clone());
             }
             if let Some(ty) = declared {
                 init_expr = Expr {
-                    kind: ExprKind::Ascribe(Box::new(init_expr), ty),
+                    kind: ExprKind::Ascribe(Box::new(init_expr), ty.clone()),
                     line,
                 };
             }

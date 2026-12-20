@@ -16,9 +16,9 @@ use ts_goport::frontend::prelude::{
     get_ecma_line_and_utf16_character_of_position, get_normalized_absolute_path,
     get_token_pos_of_node, go_byte_offset, go_string_bytes, go_string_from_utf8,
     has_ambient_modifier, has_static_modifier, is_auto_accessor_property_declaration,
-    is_check_js_enabled_for_file, is_json_source_file, is_var_const, normalize_path,
-    skip_parentheses, source_file_file_name, source_file_info, source_file_is_js, source_file_text,
-    to_path,
+    is_check_js_enabled_for_file, is_json_source_file, is_statement_but_not_declaration,
+    is_var_const, is_var_let, normalize_path, skip_parentheses, source_file_file_name,
+    source_file_info, source_file_is_js, source_file_text, to_path,
 };
 use ts_goport::frontend::scanner::scanner_ls::get_scanner_for_source_file;
 use ts_goport::gostd::context;
@@ -291,19 +291,22 @@ fn file_facts(checker: &mut Checker, file: Node) -> Value {
     let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &byte| {
         (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });
-    let functions: Vec<_> = file
-        .statements()
-        .into_iter()
-        .filter_map(|statement| function(checker, file, statement, &offsets))
-        .collect();
-    let classes: Vec<_> = file
-        .statements()
-        .into_iter()
-        .filter_map(|statement| class(checker, file, statement, &offsets))
-        .collect();
+    let mut functions = Vec::new();
+    let mut classes = Vec::new();
+    let mut locals = Vec::new();
+    for statement in file.statements() {
+        if let Some((name, decl)) = callable(statement) {
+            let id = identifier(file, name, &offsets);
+            if let Some(f) = signature(checker, file, decl, id, &offsets, &mut locals) {
+                functions.push(f);
+            }
+        } else if let Some(c) = class(checker, file, statement, &offsets, &mut locals) {
+            classes.push(c);
+        }
+    }
     json!({
         "path": utf8(&path), "byteLength": bytes.len(), "fnv1a64": format!("{hash:016x}"),
-        "functions": functions, "classes": classes
+        "functions": functions, "classes": classes, "locals": locals
     })
 }
 
@@ -344,23 +347,54 @@ fn callable(statement: Node) -> Option<(Node, Node)> {
     }
 }
 
-fn function(
+/// Visit only statement containers in supported bodies. Never descend into
+/// expressions, nested functions/classes, destructuring patterns or globals.
+fn collect_locals(
     checker: &mut Checker,
     file: Node,
-    statement: Node,
+    body: Node,
     offsets: &GoOffsets,
-) -> Option<Value> {
-    let (name, decl) = callable(statement)?;
-    signature(
-        checker,
-        file,
-        decl,
-        identifier(file, name, offsets),
-        offsets,
-    )
+    locals: &mut Vec<Value>,
+) {
+    if body.kind() != SyntaxKind::Block {
+        return;
+    }
+    let mut stack = vec![body];
+    while let Some(node) = stack.pop() {
+        if node.kind() == SyntaxKind::VariableDeclarationList {
+            if is_var_let(node) || is_var_const(node) {
+                for decl in node.declarations().nodes() {
+                    if let Some(local) = binding(checker, file, decl, offsets) {
+                        locals.push(local);
+                    }
+                }
+            }
+            continue;
+        }
+        // Reverse just the new children for source-order traversal, without
+        // adding a Rust stack frame for every nested block.
+        let start = stack.len();
+        node.for_each_child(|child| {
+            if is_statement_but_not_declaration(child)
+                || matches!(
+                    child.kind(),
+                    SyntaxKind::Block
+                        | SyntaxKind::VariableDeclarationList
+                        | SyntaxKind::CaseBlock
+                        | SyntaxKind::CaseClause
+                        | SyntaxKind::DefaultClause
+                        | SyntaxKind::CatchClause
+                )
+            {
+                stack.push(child);
+            }
+            false
+        });
+        stack[start..].reverse();
+    }
 }
 
-/// Parameters and instance fields share the same checked identifier format.
+/// Parameters, locals and fields share the same checked identifier format.
 fn binding(checker: &mut Checker, file: Node, decl: Node, offsets: &GoOffsets) -> Option<Value> {
     if decl.name().kind() != SyntaxKind::Identifier {
         return None;
@@ -368,7 +402,20 @@ fn binding(checker: &mut Checker, file: Node, decl: Node, offsets: &GoOffsets) -
     let mut out = identifier(file, decl.name(), offsets);
     out["ty"] = Value::Null;
     if decl.kind() != SyntaxKind::Parameter || decl.dot_dot_dot_token().is_nil() {
-        let ty = checker.get_type_at_location(decl.name());
+        let ty = if decl.kind() == SyntaxKind::VariableDeclaration {
+            // The JS parser attaches an effective JSDoc @type to the same
+            // slot as a TS annotation. A cast on the initializer doesn't.
+            out["annotated"] = json!(decl.type_().is_some());
+            // Read the declaration symbol, never a narrowed use or the
+            // initializer, which may have only one variant or be empty.
+            let symbol = checker.get_symbol_of_declaration_exported(decl);
+            if symbol.is_nil() || checker.sym(symbol).value_declaration != decl {
+                return Some(out);
+            }
+            checker.get_type_of_symbol_exported(symbol)
+        } else {
+            checker.get_type_at_location(decl.name())
+        };
         let optional = decl.question_token().is_some();
         if !optional {
             out["ty"] = json!(wire_type(checker, ty));
@@ -388,6 +435,7 @@ fn signature(
     decl: Node,
     mut function: Value,
     offsets: &GoOffsets,
+    locals: &mut Vec<Value>,
 ) -> Option<Value> {
     let params = decl
         .parameters()
@@ -395,6 +443,7 @@ fn signature(
         .map(|p| binding(checker, file, p, offsets))
         .collect::<Option<Vec<_>>>()?;
     function["parameters"] = Value::Array(params);
+    collect_locals(checker, file, decl.body(), offsets, locals);
     if decl.kind() == SyntaxKind::Constructor {
         // The verifier reconstructs the instance from the checked fields.
         function["returnType"] = Value::Null;
@@ -432,7 +481,13 @@ fn constructor(file: Node, decl: Node, offsets: &GoOffsets) -> Option<Value> {
     }))
 }
 
-fn class(checker: &mut Checker, file: Node, decl: Node, offsets: &GoOffsets) -> Option<Value> {
+fn class(
+    checker: &mut Checker,
+    file: Node,
+    decl: Node,
+    offsets: &GoOffsets,
+    locals: &mut Vec<Value>,
+) -> Option<Value> {
     if decl.kind() != SyntaxKind::ClassDeclaration
         || decl.name().is_nil()
         || decl.name().kind() != SyntaxKind::Identifier
@@ -470,7 +525,7 @@ fn class(checker: &mut Checker, file: Node, decl: Node, offsets: &GoOffsets) -> 
             _ => continue,
         };
         if let Some(name) = name
-            && let Some(mut method) = signature(checker, file, member, name, offsets)
+            && let Some(mut method) = signature(checker, file, member, name, offsets, locals)
         {
             method["static"] = json!(is_static);
             methods.push(method);

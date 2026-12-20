@@ -162,8 +162,9 @@ not block publication of the core verifier. Install it with `shakeits update
 
 ## Next steps
 
-1. Extend coverage of checked signatures and compare compiler and oxc
-   lowering before replacing the proof parser.
+1. Compare compiler and oxc lowering before replacing the proof parser.
+   Verification across modules will also need to bind calls to the exact
+   declarations whose contracts were proved and invalidate stale dependencies.
 2. Measure repeated checks in large editor projects. Each typed request
    currently creates a fresh program for each pass. Reusing a compiler
    service would require invalidation for every changed dependency.

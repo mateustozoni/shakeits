@@ -4,7 +4,7 @@
 //! error. Its positions must never be used for the function signatures.
 
 use crate::ir::{Module, Ty};
-use crate::signatures::{Class, Method, Parameter, Signature, Signatures};
+use crate::signatures::{Class, Local, Method, Parameter, Signature, Signatures};
 use crate::typecheck::synthesize_with_returns;
 use crate::{Lang, contracts, parse_typed};
 use serde::Deserialize;
@@ -32,6 +32,15 @@ struct SourceFile {
     functions: Vec<Function>,
     #[serde(default)]
     classes: Vec<ClassFacts>,
+    #[serde(default)]
+    locals: Vec<LocalFacts>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LocalFacts {
+    annotated: bool,
+    #[serde(flatten)]
+    binding: Param,
 }
 
 #[derive(Debug, Deserialize)]
@@ -241,6 +250,16 @@ impl SourceFile {
     fn signatures(self) -> Result<(Signatures, HashMap<String, String>), String> {
         let mut signatures = Signatures::default();
         let mut returns = HashMap::new();
+        for l in self.locals {
+            let start = l.binding.start;
+            let local = Local {
+                binding: l.binding.checked()?,
+                annotated: l.annotated,
+            };
+            if signatures.locals.insert(start, local).is_some() {
+                return Err("duplicate local variable position in compiler response".into());
+            }
+        }
         for f in self.functions {
             let start = f.start;
             let sig = f.checked(None, &mut returns)?;
@@ -518,6 +537,43 @@ mod tests {
             *stale.pointer_mut(where_).unwrap() = value;
             assert!(!parse(stale).errors.is_empty(), "{where_}");
         }
+    }
+
+    #[test]
+    fn typed_local_types_are_matched_by_identifier_and_span() {
+        let text = "/** @verify */ function keep(){ const xs: Readings = []; return xs; }";
+        let f = text.find("keep").unwrap() as u32;
+        let x = text.find("xs").unwrap() as u32;
+        let local = json!({"name":"xs","start":x,"end":x+2,"annotated":true,"ty":"number[]"});
+        let check = |locals| {
+            let file: SourceFile = serde_json::from_value(json!({
+                "path":"keep.ts","byteLength":text.len(),"fnv1a64":source_id(text),
+                "functions":[{"name":"keep","start":f,"end":f+4,"parameters":[],"returnType":"number[]"}],
+                "locals":locals
+            })).unwrap();
+            let (sigs, _) = file.signatures()?;
+            let m = parse_typed(text, Lang::TypeScript, &sigs);
+            assert!(m.errors.is_empty(), "{:?}", m.errors);
+            Ok::<_, String>(
+                m.functions[0]
+                    .body
+                    .as_ref()
+                    .err()
+                    .map(|e| e.message.clone()),
+            )
+        };
+        assert_eq!(check(json!([local])).unwrap(), None);
+        assert!(check(json!([local, local])).is_err());
+        for (key, value) in [
+            ("name", json!("other")),
+            ("end", json!(x + 3)),
+            ("annotated", json!(false)),
+        ] {
+            let mut stale = local.clone();
+            stale[key] = value;
+            assert!(check(json!([stale])).unwrap().is_some());
+        }
+        assert!(check(json!([])).unwrap().is_some());
     }
 
     #[test]

@@ -576,6 +576,184 @@ fn class_facts_only_include_named_ordinary_implementations() {
 }
 
 #[test]
+fn locals_use_checked_declaration_types_not_the_initial_branch_or_empty_array() {
+    let p = Project::new("locals-imports");
+    p.write(
+        "types.ts",
+        r#"
+        export type Reading = { value: number };
+        export type Result = {kind:"ok", reading:Reading} | {kind:"error", reason:string};
+        export type Mode = 1 | 2;
+        export type Maybe = Reading | undefined;
+    "#,
+    );
+    let src = "\u{feff}/* 🧪 \u{fdd0} */\r\n".to_owned()
+        + r#"
+        import type {Reading, Result, Mode, Maybe} from "./types";
+        export function make(r: Reading) {
+            const medições: Reading[] = [];
+            const result: Result = {kind: "ok", reading:r};
+            let mode: Mode = 1;
+            let current: Maybe = r;
+            let pending: Maybe;
+            const copy = r;
+            const zero = 0;
+            let count = 0;
+            const unsafe: unknown = 1;
+            const evolving = [];
+            return medições;
+        }
+    "#;
+    let answer = p.query(&["--stdin", "observations.ts"], &src, 0);
+    let file = answer["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"].as_str().unwrap().ends_with("/observations.ts"))
+        .unwrap();
+    let locals = file["locals"].as_array().unwrap();
+    assert_eq!(locals.len(), 10);
+    for local in locals {
+        assert_identifier_span(&src, local);
+    }
+    let reading = json!({"object":[{"name":"value", "ty":"number", "optional":false}]});
+    assert_eq!(locals[0]["name"], "medições");
+    assert_eq!(
+        locals[0]["shape"],
+        json!({"array":reading, "readonly":false})
+    );
+    assert_eq!(locals[0]["shape"], file["functions"][0]["returnShape"]);
+    assert_eq!(locals[1]["shape"]["union"].as_array().unwrap().len(), 2);
+    let modes = locals[2]["shape"]["union"].as_array().unwrap();
+    assert!(modes.contains(&json!({"integer":1})) && modes.contains(&json!({"integer":2})));
+    assert_eq!(locals[3]["shape"], json!({"union":[reading,"undefined"]}));
+    assert_eq!(locals[4]["shape"], locals[3]["shape"]);
+    assert!(
+        locals[..5]
+            .iter()
+            .all(|l| l["annotated"] == true && l["ty"].is_null())
+    );
+    assert_eq!(locals[5]["shape"], reading);
+    assert_eq!(locals[6]["shape"], json!({"integer":0}));
+    assert_eq!(locals[7]["ty"], "number");
+    assert!(locals[5..8].iter().all(|l| l["annotated"] == false));
+    assert_eq!(locals[8]["annotated"], true);
+    assert_eq!(locals[9]["annotated"], false);
+    for local in &locals[8..] {
+        assert!(local["ty"].is_null() && local.get("shape").is_none());
+    }
+}
+
+#[test]
+fn locals_follow_source_order_inside_supported_bodies_only() {
+    let p = Project::new("locals-scopes");
+    let src = r#"
+        const global = 0;
+        { let alsoGlobal = 1; }
+        function f(xs: number[]) {
+            var ignored = 0;
+            const [destructured] = xs;
+            function nested() { const hidden = 0; }
+            class Nested { static run() { let hidden = 1; } }
+            const closure = () => { const inside = 2; };
+            for (let i = 0, j = 1; i < xs.length; i++) {
+                if (xs[i] > 0) { let same = xs[i]; } else { let same = "no"; }
+            }
+            for (const x of xs) { const twice = 2 * x; }
+            switch (xs.length) { case 0: const empty = true; break; default: let other = 2; }
+            try { const attempt = 1; } catch (e) { let failed = 0; }
+        }
+        class C {
+            static { const ignored = 3; }
+            field = (() => {const hidden = 0; return hidden;})();
+            constructor() { const ctor = 1; }
+            read() { const method = this.field; return method; }
+            static two() { const stat = 2; return stat; }
+            get size() { const hidden = 2; return hidden; }
+        }
+        export const arrow = (x: number) => { let y = x; while (y) { const old = y; y--; } return y; };
+    "#;
+    let answer = p.query(&["--stdin", "bodies.ts"], src, 0);
+    let locals = answer["files"][0]["locals"].as_array().unwrap();
+    let names: Vec<_> = locals.iter().map(|l| l["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "closure", "i", "j", "same", "same", "x", "twice", "empty", "other", "attempt",
+            "failed", "ctor", "method", "stat", "y", "old"
+        ]
+    );
+    let mut previous = 0;
+    for local in locals {
+        assert_identifier_span(src, local);
+        assert!(local["start"].as_u64().unwrap() > previous);
+        previous = local["end"].as_u64().unwrap();
+    }
+    assert_eq!(locals[3]["ty"], "number");
+    assert_eq!(locals[4]["ty"], "string");
+    assert_eq!(locals[5]["ty"], "number");
+}
+
+#[test]
+fn locals_jsdoc_marks_the_declaration_instead_of_casts_and_satisfies() {
+    let p = Project::new("locals-jsdoc");
+    p.write("types.ts", "export type Reading = { label: string };");
+    let src = r#"export function entries() {
+        /** @type {import("./types").Reading[]} */
+        const xs = [];
+        /** @type {"a" | "b"} */
+        let tag = "a";
+        const cast = /** @type {number} */ (1);
+        /** @satisfies {number} */
+        const checked = 2;
+        /** @type {number} */ let first = 3, second = 4;
+        return xs;
+    }"#;
+    let answer = p.query(&["--stdin", "entries.mjs"], src, 0);
+    let locals = answer["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"].as_str().unwrap().ends_with("/entries.mjs"))
+        .unwrap()["locals"]
+        .as_array()
+        .unwrap();
+    for local in locals {
+        assert_identifier_span(src, local);
+    }
+    let annotated: Vec<_> = locals
+        .iter()
+        .map(|l| l["annotated"].as_bool().unwrap())
+        .collect();
+    assert_eq!(annotated, [true, true, false, false, true, false]);
+    assert_eq!(
+        locals[0]["shape"],
+        json!({"array":{"object":[
+        {"name":"label", "ty":"string", "optional":false}
+    ]}, "readonly":false})
+    );
+    assert_eq!(locals[1]["shape"]["union"].as_array().unwrap().len(), 2);
+    assert_eq!(locals[2]["ty"], "number");
+}
+
+#[test]
+fn locals_respect_shape_limits_without_losing_later_bindings() {
+    let p = Project::new("locals-bounds");
+    let mut src = String::from("type Wide = {");
+    for n in 0..65 {
+        src += &format!("f{n}:number;");
+    }
+    src += "}; function first(input:Wide) { const wide:Wide=input; let next=0; }";
+    let answer = p.query(&["--stdin", "bounded.ts"], &src, 0);
+    let locals = answer["files"][0]["locals"].as_array().unwrap();
+    assert_eq!(locals.len(), 2);
+    assert_eq!(locals[0]["annotated"], true);
+    assert!(locals[0]["ty"].is_null() && locals[0].get("shape").is_none());
+    assert_eq!(locals[1]["name"], "next");
+    assert_eq!(locals[1]["ty"], "number");
+}
+
+#[test]
 fn diagnostics_are_bytes_and_overlay_does_not_mutate_an_existing_file() {
     let p = Project::new("diagnostics");
     let source = "\u{feff}/* 🧪 */\r\nexport function wrong(x: string): number { return x; }";
