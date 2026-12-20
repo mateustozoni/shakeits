@@ -12,7 +12,7 @@ import { pathToFileURL } from 'node:url';
 const ext = process.platform === 'win32' ? '.exe' : '';
 const cli = resolve('target', 'debug', 'shakeits' + ext);
 const mcp = resolve('target', 'debug', 'shakeits-mcp' + ext);
-const helper = resolve('crates/shakeits_tscheck/target/debug', 'shakeits-tsc' + ext);
+const helper = process.env.SHAKEITS_TSC || resolve('crates/shakeits_tscheck/target/debug', 'shakeits-tsc' + ext);
 const options = { env: { ...process.env, SHAKEITS_TSC: helper }, timeout: 120000 };
 
 const file = 'café 🦀.ts';
@@ -115,9 +115,7 @@ async function* readFrames(stream) {
   }
 }
 
-test('LSP replaces stale diagnostics after an unsaved change in a typed project', async t => {
-  const cwd = project(t);
-  const uri = pathToFileURL(join(cwd, file)).href;
+async function withServer(run) {
   const server = spawn(cli, ['lsp'], { ...options, stdio: ['pipe', 'pipe', 'inherit'] });
   const closed = once(server, 'close');
   const frames = readFrames(server.stdout);
@@ -126,23 +124,56 @@ test('LSP replaces stale diagnostics after an unsaved change in a typed project'
     assert.equal(done, false, 'LSP server stopped before replying');
     return value;
   };
-  const diagnostics = async version => {
-    const { method, params } = await next();
-    assert.equal(method, 'textDocument/publishDiagnostics');
-    assert.equal(params.uri, uri);
-    assert.equal(params.version, version);
-    return params.diagnostics.filter(d => d.severity === 1);
+  const send = (...messages) => server.stdin.write(messages.join(''));
+  const diagnostics = async (...expected) => {
+    const versions = new Map(expected);
+    const found = new Map();
+    while (versions.size) {
+      const { method, params } = await next();
+      assert.equal(method, 'textDocument/publishDiagnostics');
+      assert.ok(versions.has(params.uri), 'Unexpected or stale publication: ' + JSON.stringify(params));
+      assert.equal(params.version, versions.get(params.uri));
+      versions.delete(params.uri);
+      found.set(params.uri, params.diagnostics);
+    }
+    return found;
   };
-  const change = (version, text) => frame('textDocument/didChange', {
-    textDocument: { uri, version }, contentChanges: [{ text }],
-  });
+  let request = 1;
+  const lenses = async uri => {
+    send(frame('textDocument/codeLens', { textDocument: { uri } }, ++request));
+    const response = await next();
+    assert.equal(response.id, request, JSON.stringify(response));
+    return response.result;
+  };
   try {
-    server.stdin.write(frame('initialize', { initializationOptions: { debounceMs: 100 } }, 1));
+    send(frame('initialize', { initializationOptions: { debounceMs: 100 } }, 1));
     assert.equal((await next()).id, 1);
-    server.stdin.write(frame('initialized', {}) + frame('textDocument/didOpen', {
-      textDocument: { uri, version: 1, languageId: 'typescript', text: bad },
-    }));
-    const errors = await diagnostics(1);
+    send(frame('initialized', {}));
+    await run({ send, diagnostics, lenses });
+    send(frame('shutdown', null, ++request));
+    assert.equal((await next()).id, request);
+    server.stdin.end(frame('exit', {}));
+    assert.equal((await closed)[0], 0);
+  } finally {
+    if (server.exitCode === null) server.kill();
+    await closed;
+  }
+}
+
+const open = (uri, version, text) => frame('textDocument/didOpen', {
+  textDocument: { uri, version, languageId: 'typescript', text },
+});
+const change = (uri, version, text) => frame('textDocument/didChange', {
+  textDocument: { uri, version }, contentChanges: [{ text }],
+});
+const errorsOf = list => list.filter(d => d.severity === 1);
+
+test('LSP replaces stale diagnostics after an unsaved change in a typed project', async t => {
+  const cwd = project(t);
+  const uri = pathToFileURL(join(cwd, file)).href;
+  await withServer(async ({ send, diagnostics, lenses }) => {
+    send(open(uri, 1, bad));
+    const errors = errorsOf((await diagnostics([uri, 1])).get(uri));
     assert.equal(errors.length, 1);
     assert.equal(errors[0].code, 'typed');
     assert.match(errors[0].message, /TS2551/);
@@ -151,19 +182,82 @@ test('LSP replaces stale diagnostics after an unsaved change in a typed project'
     });
 
     // A queued intermediate version must never replace the corrected buffer.
-    server.stdin.write(change(2, disk) + change(3, fixed));
-    assert.deepEqual(await diagnostics(3), []);
-    server.stdin.write(frame('textDocument/codeLens', { textDocument: { uri } }, 2));
-    const lenses = await next();
-    assert.equal(lenses.id, 2);
-    assert.match(lenses.result[0].command.title, /✓ \d+ proved/);
-    server.stdin.write(frame('shutdown', null, 3));
-    assert.equal((await next()).id, 3);
-    server.stdin.end(frame('exit', {}));
-    assert.equal((await closed)[0], 0);
-    assert.equal(readFileSync(join(cwd, file), 'utf8'), disk);
-  } finally {
-    if (server.exitCode === null) server.kill();
-    await closed;
-  }
+    send(change(uri, 2, disk), change(uri, 3, fixed));
+    assert.deepEqual(errorsOf((await diagnostics([uri, 3])).get(uri)), []);
+    assert.match((await lenses(uri))[0].command.title, /✓ \d+ proved/);
+  });
+  assert.equal(readFileSync(join(cwd, file), 'utf8'), disk);
+});
+
+test('LSP rechecks unsaved imports together and restores disk types on close', async t => {
+  const cwd = project(t);
+  const uri = pathToFileURL(join(cwd, file)).href;
+  const units = pathToFileURL(join(cwd, 'units.ts')).href;
+  const other = pathToFileURL(join(project(t), file)).href;
+  const label = 'export type Label = string;';
+  const number = 'export type Label = number;';
+  const source = fixed.replace('result.length === s.length', 'result.length >= 0');
+  const lengthColumn = source.split('\n')[2].indexOf('length');
+
+  await withServer(async ({ send, diagnostics, lenses }) => {
+    const pair = version => diagnostics([uri, 7], [units, version]);
+    const proved = async target => assert.match((await lenses(target))[0].command.title, /✓ \d+ proved/);
+    const invalidLength = async version => {
+      const result = await pair(version);
+      const errors = errorsOf(result.get(uri));
+      assert.equal(errors.length, 1, JSON.stringify(result.get(uri)));
+      assert.match(errors[0].message, /TS2339.*length/);
+      assert.deepEqual(errors[0].range.start, { line: 2, character: lengthColumn });
+      assert.deepEqual(errorsOf(result.get(units)), []);
+      assert.deepEqual(await lenses(uri), []);
+    };
+    for (const target of [uri, other]) {
+      send(open(target, 7, source));
+      assert.deepEqual(errorsOf((await diagnostics([target, 7])).get(target)), []);
+      await proved(target);
+    }
+    // Only the dependency changes. Its importer keeps version 7 throughout.
+    send(open(units, 1, number));
+    await invalidLength(1);
+    await proved(other);
+    send(change(units, 2, disk), change(units, 3, label));
+    const good = await pair(3);
+    assert.deepEqual(errorsOf(good.get(uri)), []);
+    assert.deepEqual(errorsOf(good.get(units)), []);
+    await proved(uri);
+
+    // Original compiler errors can return only the affected file. A stale
+    // proof for its importer must disappear as soon as the edit is accepted.
+    send(change(units, 4, label + '\n' + disk));
+    assert.deepEqual(await lenses(uri), []);
+    const broken = await pair(4);
+    const [error] = errorsOf(broken.get(units));
+    assert.match(error.message, /TS2322/);
+    assert.equal(error.range.start.line, 1);
+    assert.ok(broken.get(uri).some(d => d.message.includes('units.ts')));
+    assert.deepEqual(await lenses(uri), []);
+    await proved(other);
+
+    // A predicate error in an otherwise well-typed dependency also prevents
+    // claiming that the other open file was proved.
+    send(change(units, 5, label + '\n/** @ensures result.missing */\nexport function id(n: number) {return n;}'));
+    const predicate = await pair(5);
+    assert.match(errorsOf(predicate.get(units))[0].message, /TS2339.*missing/);
+    assert.deepEqual(await lenses(uri), []);
+    send(change(units, 6, number));
+    await invalidLength(6);
+
+    const close = frame('textDocument/didClose', { textDocument: { uri: units } });
+    send(close);
+    assert.deepEqual((await diagnostics([units, undefined])).get(units), []);
+    assert.deepEqual(errorsOf((await diagnostics([uri, 7])).get(uri)), []);
+    await proved(uri);
+
+    // Reopening with a reused client version starts a new snapshot.
+    send(open(units, 1, number));
+    await invalidLength(1);
+    await proved(other);
+  });
+  assert.equal(readFileSync(join(cwd, file), 'utf8'), disk);
+  assert.equal(readFileSync(join(cwd, 'units.ts'), 'utf8'), label);
 });

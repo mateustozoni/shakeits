@@ -3,8 +3,8 @@
 //! Hand-rolled JSON-RPC with `Content-Length` framing on top of `serde_json`
 //! (no extra dependencies). The main thread reads messages and answers the
 //! cheap requests (code actions, lenses, commands); Z3 runs on a worker
-//! thread, and a result is dropped when a newer version of the document has
-//! arrived in the meantime.
+//! thread. Any change to a checked project snapshot invalidates its results,
+//! even when the document that owns a diagnostic did not change.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
@@ -100,6 +100,15 @@ pub struct Analysis {
     pub lenses: Vec<Lens>,
     /// Things worth a `window/logMessage` (missing helper, bad config).
     pub notes: Vec<String>,
+}
+
+impl Analysis {
+    fn typed_error(message: String) -> Self {
+        Self {
+            diags: vec![diag(1, Severity::Error, "typed", message)],
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -227,37 +236,40 @@ fn context_diag(doc: &FunctionDoc, verified: bool, require: bool) -> Option<Diag
 /// The same checks as `shakeits check`, on in-memory text. `cancelled` is
 /// polled between obligations so a stale run stops early.
 pub fn analyze(src: &str, lang: Lang, s: &Settings, cancelled: &dyn Fn() -> bool) -> Analysis {
-    let mut a = Analysis::default();
-    let module = if s.typed {
+    let checked = if s.typed {
         if cancelled() {
-            return a;
+            return Analysis::default();
         }
         let Some(path) = s.path.as_deref() else {
-            a.diags.push(diag(
-                1,
-                Severity::Error,
-                "typed",
-                "Save this document to resolve its imports".into(),
-            ));
-            return a;
+            return Analysis::typed_error("Save this document to resolve its imports".into());
         };
         match crate::typed::analyze(path, src, lang, s.project.as_deref()) {
-            Ok(typed) => {
-                for issue in typed.issues {
-                    let mut d = diag(issue.line, Severity::Error, "typed", issue.message);
-                    d.column = Some(issue.column);
-                    a.diags.push(d);
-                }
-                typed.module
-            }
-            Err(e) => {
-                a.diags.push(diag(1, Severity::Error, "typed", e));
-                return a;
-            }
+            Ok(checked) => checked,
+            Err(e) => return Analysis::typed_error(e),
         }
     } else {
-        parse_module_as(src, lang)
+        crate::typed::Analysis {
+            module: parse_module_as(src, lang),
+            issues: Vec::new(),
+        }
     };
+    analyze_checked(src, lang, s, checked, cancelled)
+}
+
+fn analyze_checked(
+    src: &str,
+    lang: Lang,
+    s: &Settings,
+    checked: crate::typed::Analysis,
+    cancelled: &dyn Fn() -> bool,
+) -> Analysis {
+    let mut a = Analysis::default();
+    let crate::typed::Analysis { module, issues } = checked;
+    for issue in issues {
+        let mut d = diag(issue.line, Severity::Error, "typed", issue.message);
+        d.column = Some(issue.column);
+        a.diags.push(d);
+    }
     for e in &module.errors {
         a.diags.push(diag(
             e.line,
@@ -570,31 +582,213 @@ pub fn context_prompts(path: &str, text: &str, lang: Lang, only: Option<&str>) -
 
 // ------------------------------------------------------------------ server
 
-struct Doc {
-    version: i64,
-    text: String,
-    lang: Lang,
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Scope {
+    Document(String),
+    Project(PathBuf),
 }
 
-struct Job {
+struct Doc {
     uri: String,
     version: i64,
     text: String,
     lang: Lang,
-    /// Skip the debounce (open, save).
+    settings: Settings,
+    notes: Vec<String>,
+    scope: Scope,
+}
+
+impl Doc {
+    fn new(uri: &str, version: i64, text: &str, lang: Lang) -> Self {
+        let path = uri_to_path(uri);
+        let (settings, notes) = Settings::for_path(path.as_deref());
+        let scope = match (&settings.path, &settings.project) {
+            (Some(_), Some(p)) => Scope::Project(p.canonicalize().unwrap_or_else(|_| p.clone())),
+            _ => Scope::Document(uri.to_owned()),
+        };
+        Self {
+            uri: uri.to_owned(),
+            version,
+            text: text.to_owned(),
+            lang,
+            settings,
+            notes,
+            scope,
+        }
+    }
+
+    fn project_path(&self) -> &str {
+        self.settings
+            .path
+            .as_deref()
+            .and_then(Path::to_str)
+            .expect("project documents have UTF-8 file URIs")
+    }
+}
+
+fn analyze_snapshot(docs: &[Arc<Doc>], cancelled: &dyn Fn() -> bool) -> Vec<Analysis> {
+    match docs {
+        [] => return vec![],
+        [d] => return vec![analyze(&d.text, d.lang, &d.settings, cancelled)],
+        _ => {}
+    }
+    let config = docs[0]
+        .settings
+        .project
+        .as_deref()
+        .expect("only projects group documents");
+    let buffers = docs
+        .iter()
+        .map(|d| (d.project_path().to_owned(), d.text.clone(), d.lang))
+        .collect();
+    let fail = |e: String| {
+        docs.iter()
+            .map(|_| Analysis::typed_error(e.clone()))
+            .collect()
+    };
+    let files = match crate::typed::analyze_buffers(config, buffers) {
+        Ok(files) => files,
+        Err(e) => return fail(e),
+    };
+    // Original errors may yield only the affected files. A predicate error
+    // also blocks the whole snapshot. Never fill a gap by checking one file
+    // independently against the saved versions of its dependencies.
+    let mut checked = HashMap::new();
+    let mut external = Vec::new();
+    let mut blocked_by = None;
+    for file in files {
+        if docs.iter().any(|d| d.project_path() == file.path) {
+            if let Some(issue) = file.analysis.issues.first() {
+                blocked_by.get_or_insert_with(|| {
+                    format!(
+                        "Project verification blocked by {}:{}:{}",
+                        file.path, issue.line, issue.column
+                    )
+                });
+            }
+            checked.insert(file.path, file.analysis);
+        } else {
+            for issue in file.analysis.issues {
+                external.push(diag(
+                    1,
+                    Severity::Error,
+                    "typed",
+                    format!(
+                        "{}:{}:{}: {}",
+                        file.path, issue.line, issue.column, issue.message
+                    ),
+                ));
+            }
+        }
+    }
+    let blocked = blocked_by.is_some() || !external.is_empty();
+    if !blocked && docs.iter().any(|d| !checked.contains_key(d.project_path())) {
+        return fail("Missing checked project document".into());
+    }
+    let mut results = Vec::new();
+    for d in docs {
+        if cancelled() {
+            break;
+        }
+        let mut input =
+            checked
+                .remove(d.project_path())
+                .unwrap_or_else(|| crate::typed::Analysis {
+                    module: Module::default(),
+                    issues: Vec::new(),
+                });
+        if blocked {
+            input.module = Module::default();
+        }
+        let peer_error = input.issues.is_empty() && external.is_empty();
+        let mut analysis = analyze_checked(&d.text, d.lang, &d.settings, input, cancelled);
+        analysis.diags.extend_from_slice(&external);
+        if peer_error && let Some(note) = &blocked_by {
+            analysis
+                .diags
+                .push(diag(1, Severity::Information, "typed", note.clone()));
+        }
+        results.push(analysis);
+    }
+    results
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Schedule {
+    Immediate,
+    Debounce,
+    Invalidate,
+}
+
+struct Job {
+    scope: Scope,
+    revision: u64,
     immediate: bool,
 }
 
 #[derive(Default)]
 struct Shared {
-    /// Latest known version of each open document.
-    current: Mutex<HashMap<String, i64>>,
-    lenses: Mutex<HashMap<String, Vec<Lens>>>,
+    docs: HashMap<String, Arc<Doc>>,
+    lenses: HashMap<String, Vec<Lens>>,
+    current: HashMap<Scope, u64>,
+    revision: u64,
 }
 
 impl Shared {
-    fn is_current(&self, uri: &str, version: i64) -> bool {
-        self.current.lock().unwrap().get(uri) == Some(&version)
+    // A document version can repeat on reopen and does not reflect edits
+    // in an imported file. Give every snapshot its own server-side revision.
+    fn update(&mut self, uri: &str, doc: Option<Doc>, when: Schedule, tx: &Sender<Job>) {
+        let old = self.docs.remove(uri);
+        self.lenses.remove(uri);
+        let new = doc.map(|d| {
+            let scope = d.scope.clone();
+            self.docs.insert(uri.to_owned(), Arc::new(d));
+            scope
+        });
+        if let Some(old) = old
+            && Some(&old.scope) != new.as_ref()
+        {
+            self.schedule(&old.scope, when, tx);
+        }
+        if let Some(scope) = new {
+            self.schedule(&scope, when, tx);
+        }
+    }
+
+    fn schedule(&mut self, scope: &Scope, when: Schedule, tx: &Sender<Job>) {
+        self.current.remove(scope);
+        let mut active = false;
+        for doc in self.docs.values().filter(|d| &d.scope == scope) {
+            self.lenses.remove(&doc.uri);
+            active = true;
+        }
+        if active && when != Schedule::Invalidate {
+            self.revision += 1;
+            self.current.insert(scope.clone(), self.revision);
+            let _ = tx.send(Job {
+                scope: scope.clone(),
+                revision: self.revision,
+                immediate: when == Schedule::Immediate,
+            });
+        }
+    }
+
+    fn is_current(&self, job: &Job) -> bool {
+        self.current.get(&job.scope) == Some(&job.revision)
+    }
+
+    fn snapshot(&self, job: &Job) -> Vec<Arc<Doc>> {
+        if !self.is_current(job) {
+            return vec![];
+        }
+        let mut docs: Vec<_> = self
+            .docs
+            .values()
+            .filter(|d| d.scope == job.scope)
+            .cloned()
+            .collect();
+        docs.sort_by(|a, b| a.uri.cmp(&b.uri));
+        docs
     }
 }
 
@@ -639,7 +833,7 @@ fn log<W: Write>(out: &Out<W>, message: &str) {
 fn worker<W: Write + Send + 'static>(
     rx: Receiver<Job>,
     out: Out<W>,
-    shared: Arc<Shared>,
+    shared: Arc<Mutex<Shared>>,
     debounce: Duration,
 ) {
     while let Ok(first) = rx.recv() {
@@ -650,41 +844,34 @@ fn worker<W: Write + Send + 'static>(
                 Err(_) => break,
             }
         }
-        // Only the newest request per document matters.
-        let mut latest: Vec<Job> = Vec::new();
-        for j in batch {
-            latest.retain(|x| x.uri != j.uri);
-            latest.push(j);
-        }
-        for job in latest {
-            let still_current = || shared.is_current(&job.uri, job.version);
-            if !still_current() {
+        for job in batch {
+            let docs = shared.lock().unwrap().snapshot(&job);
+            if docs.is_empty() {
                 continue;
             }
-            let path = uri_to_path(&job.uri);
-            let (settings, mut notes) = Settings::for_path(path.as_deref());
-            let mut analysis = analyze(&job.text, job.lang, &settings, &|| !still_current());
-            if !still_current() {
+            let cancelled = || !shared.lock().unwrap().is_current(&job);
+            let results = analyze_snapshot(&docs, &cancelled);
+            // Check and publish under the same lock as document changes.
+            // A close or edit cannot slip between this test and publication.
+            let mut state = shared.lock().unwrap();
+            if !state.is_current(&job) {
                 continue;
             }
-            notes.append(&mut analysis.notes);
-            for n in notes {
-                log(&out, &n);
+            for (doc, analysis) in docs.iter().zip(results) {
+                for note in doc.notes.iter().chain(&analysis.notes) {
+                    log(&out, note);
+                }
+                state.lenses.insert(doc.uri.clone(), analysis.lenses);
+                notify(
+                    &out,
+                    "textDocument/publishDiagnostics",
+                    json!({
+                        "uri": doc.uri,
+                        "version": doc.version,
+                        "diagnostics": to_lsp_diagnostics(&analysis.diags, &doc.text),
+                    }),
+                );
             }
-            shared
-                .lenses
-                .lock()
-                .unwrap()
-                .insert(job.uri.clone(), analysis.lenses);
-            notify(
-                &out,
-                "textDocument/publishDiagnostics",
-                json!({
-                    "uri": job.uri,
-                    "version": job.version,
-                    "diagnostics": to_lsp_diagnostics(&analysis.diags, &job.text),
-                }),
-            );
         }
     }
 }
@@ -717,10 +904,10 @@ fn capabilities(opts: &Options) -> Value {
 /// Run the server until `exit`. Returns the process exit code.
 pub fn serve<R: BufRead, W: Write + Send + 'static>(mut input: R, output: W) -> i32 {
     let out: Out<W> = Arc::new(Mutex::new(output));
-    let shared = Arc::new(Shared::default());
+    let shared = Arc::new(Mutex::new(Shared::default()));
     let (tx, rx): (Sender<Job>, Receiver<Job>) = mpsc::channel();
     let mut rx = Some(rx);
-    let mut docs: HashMap<String, Doc> = HashMap::new();
+    let document = |uri: &str| shared.lock().unwrap().docs.get(uri).cloned();
     let mut opts = Options {
         debounce: Duration::from_millis(400),
         check_on_change: true,
@@ -728,14 +915,9 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(mut input: R, output: W) -> 
     };
     let mut initialized = false;
     let mut shutdown = false;
-    let enqueue = |uri: &str, doc: &Doc, immediate: bool| {
-        let _ = tx.send(Job {
-            uri: uri.to_string(),
-            version: doc.version,
-            text: doc.text.clone(),
-            lang: doc.lang,
-            immediate,
-        });
+    let update = |doc: Doc, when| {
+        let uri = doc.uri.clone();
+        shared.lock().unwrap().update(&uri, Some(doc), when, &tx);
     };
 
     loop {
@@ -779,15 +961,15 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(mut input: R, output: W) -> 
                 let range = &params["range"];
                 let first = range["start"]["line"].as_u64().unwrap_or(0) as u32 + 1;
                 let last = range["end"]["line"].as_u64().unwrap_or(0) as u32 + 1;
-                let result = match docs.get(&uri) {
+                let result = match document(&uri) {
                     Some(d) => code_actions(&uri, &d.text, d.lang, first, last),
                     None => Vec::new(),
                 };
                 respond(&out, &id, Value::Array(result));
             }
             ("textDocument/codeLens", Some(id)) => {
-                let lenses = shared.lenses.lock().unwrap();
-                let result: Vec<Value> = match (docs.get(&uri), lenses.get(&uri)) {
+                let state = shared.lock().unwrap();
+                let result: Vec<Value> = match (state.docs.get(&uri), state.lenses.get(&uri)) {
                     (Some(d), Some(ls)) if opts.code_lens => ls
                         .iter()
                         .map(|l| {
@@ -808,8 +990,7 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(mut input: R, output: W) -> 
                     let args = params["arguments"].as_array().cloned().unwrap_or_default();
                     let target = args.first().and_then(Value::as_str).unwrap_or("");
                     let only = args.get(1).and_then(Value::as_str);
-                    let source = docs
-                        .get(target)
+                    let source = document(target)
                         .map(|d| (d.text.clone(), d.lang))
                         .or_else(|| {
                             let p = uri_to_path(target)?;
@@ -836,55 +1017,46 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(mut input: R, output: W) -> 
             (_, Some(id)) => respond_err(&out, &id, -32601, &format!("method not found: {method}")),
             ("textDocument/didOpen", None) => {
                 let t = &params["textDocument"];
-                let doc = Doc {
-                    version: t["version"].as_i64().unwrap_or(0),
-                    text: t["text"].as_str().unwrap_or("").to_string(),
-                    lang: lang_for(&uri, t["languageId"].as_str().unwrap_or("")),
-                };
-                shared
-                    .current
-                    .lock()
-                    .unwrap()
-                    .insert(uri.clone(), doc.version);
-                enqueue(&uri, &doc, true);
-                docs.insert(uri, doc);
+                let doc = Doc::new(
+                    &uri,
+                    t["version"].as_i64().unwrap_or(0),
+                    t["text"].as_str().unwrap_or(""),
+                    lang_for(&uri, t["languageId"].as_str().unwrap_or("")),
+                );
+                update(doc, Schedule::Immediate);
             }
             ("textDocument/didChange", None) => {
-                let Some(doc) = docs.get_mut(&uri) else {
+                let Some(doc) = document(&uri) else {
                     continue;
                 };
-                doc.version = params["textDocument"]["version"]
+                let version = params["textDocument"]["version"]
                     .as_i64()
                     .unwrap_or(doc.version + 1);
                 // Full sync: the last change carries the whole text.
-                if let Some(text) = params["contentChanges"]
+                let text = params["contentChanges"]
                     .as_array()
                     .and_then(|c| c.last())
                     .and_then(|c| c["text"].as_str())
-                {
-                    doc.text = text.to_string();
-                }
-                shared
-                    .current
-                    .lock()
-                    .unwrap()
-                    .insert(uri.clone(), doc.version);
-                if opts.check_on_change {
-                    enqueue(&uri, doc, false);
-                }
+                    .unwrap_or(&doc.text);
+                let when = if opts.check_on_change {
+                    Schedule::Debounce
+                } else {
+                    Schedule::Invalidate
+                };
+                update(Doc::new(&uri, version, text, doc.lang), when);
             }
             ("textDocument/didSave", None) => {
-                if let Some(doc) = docs.get_mut(&uri) {
-                    if let Some(text) = params["text"].as_str() {
-                        doc.text = text.to_string();
-                    }
-                    enqueue(&uri, doc, true);
+                if let Some(doc) = document(&uri) {
+                    let text = params["text"].as_str().unwrap_or(&doc.text);
+                    update(
+                        Doc::new(&uri, doc.version, text, doc.lang),
+                        Schedule::Immediate,
+                    );
                 }
             }
             ("textDocument/didClose", None) => {
-                docs.remove(&uri);
-                shared.current.lock().unwrap().remove(&uri);
-                shared.lenses.lock().unwrap().remove(&uri);
+                let mut state = shared.lock().unwrap();
+                state.update(&uri, None, Schedule::Immediate, &tx);
                 notify(
                     &out,
                     "textDocument/publishDiagnostics",
@@ -1002,6 +1174,49 @@ mod tests {
             project: None,
             path: None,
         }
+    }
+
+    #[test]
+    fn pending_project_snapshots_expire_on_dependency_edits_and_reopen() {
+        let mut state = Shared::default();
+        let (tx, rx) = mpsc::channel();
+        let open = |uri: &str, version, project: &str| {
+            Some(Doc {
+                uri: uri.to_owned(),
+                version,
+                lang: Lang::TypeScript,
+                text: String::new(),
+                settings: settings(),
+                scope: Scope::Project(project.into()),
+                notes: Vec::new(),
+            })
+        };
+        state.update("entry", open("entry", 7, "a"), Schedule::Immediate, &tx);
+        let single = rx.try_recv().unwrap();
+        state.update("other", open("other", 1, "b"), Schedule::Immediate, &tx);
+        let other = rx.try_recv().unwrap();
+        assert_eq!(state.snapshot(&single).len(), 1);
+        state.update("units", open("units", 1, "a"), Schedule::Immediate, &tx);
+        let both = rx.try_recv().unwrap();
+        assert!(state.snapshot(&single).is_empty());
+        assert_eq!(state.snapshot(&both).len(), 2);
+
+        // Simulate a job already running while a dependency is edited with
+        // checkOnChange disabled. Saving must pick up the unsaved group.
+        state.update("units", open("units", 2, "a"), Schedule::Invalidate, &tx);
+        assert!(!state.is_current(&both));
+        assert!(rx.try_recv().is_err());
+        state.update("entry", open("entry", 7, "a"), Schedule::Immediate, &tx);
+        let saved = rx.try_recv().unwrap();
+        assert_eq!(state.snapshot(&saved)[1].version, 2);
+        state.update("units", None, Schedule::Immediate, &tx);
+        let closed = rx.try_recv().unwrap();
+        assert_eq!(state.snapshot(&closed).len(), 1);
+        state.update("units", open("units", 2, "a"), Schedule::Immediate, &tx);
+        assert!(!state.is_current(&saved));
+        assert!(!state.is_current(&closed));
+        assert!(state.is_current(&other));
+        assert_eq!(state.snapshot(&rx.try_recv().unwrap()).len(), 2);
     }
 
     #[test]
