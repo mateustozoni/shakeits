@@ -409,6 +409,8 @@ auxiliar com `shakeits update --with-tsc`.
 ```sh
 npx --yes @gadoscript/shakeits check --typed examples/typed/measure.sts
 npx --yes @gadoscript/shakeits check --project examples/typed/tsconfig.json examples/typed/track.sts
+npx --yes @gadoscript/shakeits check --project examples/typed/tsconfig.json
+npx --yes @gadoscript/shakeits check --project examples/typed/tsconfig.json examples/typed/range.sts examples/typed/cap.sts
 ```
 
 O compilador resolve o tipo `Readings` importado e infere os tipos de retorno.
@@ -416,6 +418,12 @@ O ShakeITS confere os contratos em memória. Em seguida, pede ao Z3 que prove
 que o acesso ao array é seguro e que os dois resultados satisfazem seus
 contratos. Erros de tipo interrompem a verificação. A opção `--project` ativa
 `--typed` com as configurações estritas e os caminhos de importação do projeto.
+
+Sem caminhos de arquivos, o ShakeITS verifica os arquivos TypeScript e
+JavaScript com checagem de tipos selecionados pela configuração. Para
+limitar a verificação, indique os arquivos na mesma chamada. No último
+comando, [cap.sts](examples/typed/cap.sts) importa um tipo de
+[range.sts](examples/typed/range.sts). Ambos são processados em memória.
 
 Na seção `[check]` de `shakeits.toml`, use `typed = true` ou
 `project = "tsconfig.json"`. A CLI, os comandos do Lean e o editor usam

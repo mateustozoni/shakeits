@@ -87,11 +87,38 @@ project = "tsconfig.json"
 ```
 
 The config path is relative to `shakeits.toml`. On the command line, paths
-are relative to the working directory. The editor uses the file's nearest
-ShakeITS config. The MCP tools `shakeits_check`, `shakeits_lean_check` and
-`shakeits_lean_prove` accept `typed` and `project`. When sending unsaved
-`source`, include its `path` to anchor imports. A project requires a path.
-Only one buffer per request is replaced. Dependencies come from disk.
+are relative to the working directory.
+
+### Unsaved editor and MCP inputs
+
+The editor uses each file's nearest ShakeITS config. Open documents in
+the same TypeScript project share their current text. Editing an imported
+type triggers a new check of the group. Diagnostics from an older revision
+are discarded. Closing a document restores the version on disk.
+
+The MCP tools `shakeits_check`, `shakeits_lean_check` and `shakeits_lean_prove`
+accept `typed` and `project`. For a project, supply the main file's `path`.
+Add `source` to replace its contents and `buffers` for other unsaved files.
+For example, these arguments check the saved `cap.sts` against an in-memory
+definition of `Range`.
+
+```json
+{
+  "project": "examples/typed/tsconfig.json",
+  "path": "examples/typed/cap.sts",
+  "buffers": [
+    {
+      "path": "examples/typed/range.sts",
+      "source": "export type Range = { lo: number; hi: number };"
+    }
+  ]
+}
+```
+
+Each additional buffer needs a distinct path selected by the project.
+The compiler checks the supplied sources together. A type error in any
+of them blocks verification. Only the main file produces proofs or Lean
+exports. Other dependencies are read from disk.
 
 ## Boundaries
 

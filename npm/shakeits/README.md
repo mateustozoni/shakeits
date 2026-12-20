@@ -37,8 +37,13 @@ Use `--typed` to resolve imported types and inferred signatures, or
 
 ```console
 $ shakeits check --typed src/example.ts
+$ shakeits check --project tsconfig.json
 $ shakeits check --project tsconfig.json src/example.ts
 ```
+
+Without file names, the project command verifies the TypeScript and checked
+JavaScript roots selected by the config. Pass one or more paths to select
+targets explicitly. Include any local `.sts` files that supply imported types.
 
 These flags on `check`, `lean check` or `lean prove` download `shakeits-tsc`
 on first use when available for your platform. The launcher verifies the
