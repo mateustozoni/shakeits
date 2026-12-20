@@ -452,7 +452,7 @@ fn val_has_array(v: &Val) -> bool {
 /// A literal as an SMT term.
 fn lit_term(l: &Lit) -> String {
     match l {
-        Lit::Str(s) => smt_string(&s.encode_utf16().collect::<Vec<_>>()),
+        Lit::Str(units) => smt_string(units),
         Lit::Int(n) if *n < 0 => format!("(- {})", n.unsigned_abs()),
         Lit::Int(n) => n.to_string(),
     }
@@ -503,7 +503,17 @@ fn and2(a: &str, b: &str) -> String {
 fn show_lits(lits: &[Lit]) -> String {
     lits.iter()
         .map(|l| match l {
-            Lit::Str(s) => format!("{s:?}"),
+            Lit::Str(units) => {
+                let mut s = String::from("\"");
+                for c in char::decode_utf16(units.iter().copied()) {
+                    match c {
+                        Ok(c) => s.extend(c.escape_debug()),
+                        Err(e) => s.push_str(&format!("\\u{:04X}", e.unpaired_surrogate())),
+                    }
+                }
+                s.push('"');
+                s
+            }
             Lit::Int(n) => n.to_string(),
         })
         .collect::<Vec<_>>()
@@ -3880,6 +3890,37 @@ mod union_tests {
     }
 
     const SHAPE: &str = "type S = { kind: \"c\"; r: number } | { kind: \"q\"; s: number };\n";
+
+    #[test]
+    fn literal_types_preserve_lone_surrogates() {
+        check_cases(&[
+            (
+                r#"@ensures result === "\uFFFD"
+const typed = (x: "\uD800"): string => x;"#,
+                false,
+            ),
+            (
+                r#"@ensures result === "\uD800"
+function item(x: "\uD800"): string { return x.split("")[0]; }"#,
+                true,
+            ),
+            (
+                r#"@ensures result !== "\uDFFF"
+function tail(x: "\uDFFF"): string { return x.slice(0, 1); }"#,
+                false,
+            ),
+            (
+                r#"type Choice = {tag: "\uD800"; x: number} | {tag: "\uFFFD"; y: number};
+@ensures result === (c.tag === "\uD800" ? c.x : c.y)
+function choose(c: Choice): number { return c.tag === "\uD800" ? c.x : c.y; }"#,
+                true,
+            ),
+        ]);
+        assert_eq!(
+            show_lits(&[Lit::Str(vec![0xd800]), Lit::Str(vec![0xfffd])]),
+            "\"\\uD800\" | \"\u{FFFD}\""
+        );
+    }
 
     #[test]
     fn using_an_optional_needs_narrowing() {

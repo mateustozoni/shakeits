@@ -41,7 +41,8 @@ pub enum Ty {
 /// A literal type: a string or an integer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Lit {
-    Str(String),
+    /// The same UTF-16 code units as `ExprKind::Str`, including lone surrogates.
+    Str(Vec<u16>),
     Int(i64),
 }
 
