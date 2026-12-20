@@ -837,7 +837,7 @@ impl<'t> Lower<'_, '_, 't> {
         line: Line,
     ) -> R<Vec<Stmt>> {
         let mut out = Vec::new();
-        let mut assigned: Vec<(String, Expr)> = Vec::new();
+        let mut assigned = Vec::new();
         for s in stmts {
             let sline = self.line(s);
             match s {
@@ -858,30 +858,27 @@ impl<'t> Lower<'_, '_, 't> {
                     if !fields.iter().any(|(n, _)| *n == fname) {
                         return err(sline, format!("`this.{fname}` is not a declared field"));
                     }
-                    if assigned.iter().any(|(n, _)| *n == fname) {
+                    if assigned.contains(&fname) {
                         return err(sline, format!("`this.{fname}` is assigned twice"));
                     }
-                    assigned.push((fname, self.expr(&a.right)?));
+                    // A later declaration may pop a local array. Evaluate
+                    // this expression now, before that mutation takes place.
+                    assigned.push(fname.clone());
+                    out.push(Stmt::InitField {
+                        name: fname,
+                        value: self.expr(&a.right)?,
+                        line: sline,
+                    });
                 }
                 _ => return err(sline, CTOR_RULE),
             }
         }
-        let mut obj = Vec::new();
         for (n, _) in fields {
-            match assigned.iter().position(|(a, _)| a == n) {
-                Some(i) => obj.push(assigned.remove(i)),
-                None => {
-                    return err(line, format!("the constructor never assigns `this.{n}`"));
-                }
+            if !assigned.contains(n) {
+                return err(line, format!("the constructor never assigns `this.{n}`"));
             }
         }
-        out.push(Stmt::Return {
-            value: Some(Expr {
-                kind: ExprKind::Object(obj),
-                line,
-            }),
-            line,
-        });
+        out.push(Stmt::ReturnThis { line });
         Ok(out)
     }
 

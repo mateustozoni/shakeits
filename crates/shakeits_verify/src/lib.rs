@@ -169,6 +169,7 @@ fn collect_calls(stmts: &[Stmt], out: &mut Vec<String>) {
     for s in stmts {
         match s {
             Stmt::Let { init: e, .. }
+            | Stmt::InitField { value: e, .. }
             | Stmt::Assign { value: e, .. }
             | Stmt::Assert { cond: e, .. }
             | Stmt::Return { value: Some(e), .. } => expr(e, out),
@@ -192,6 +193,7 @@ fn collect_calls(stmts: &[Stmt], out: &mut Vec<String>) {
                 collect_calls(step, out);
             }
             Stmt::Pop { .. }
+            | Stmt::ReturnThis { .. }
             | Stmt::Return { value: None, .. }
             | Stmt::Continue { .. }
             | Stmt::Break { .. }
@@ -688,7 +690,8 @@ struct State {
     replay_quantifier: bool,
     /// Facts assumed on this path (SMT Bool terms).
     path: Vec<String>,
-    /// Value of `result` while checking `@ensures`.
+    /// Value of `result` while checking `@ensures`. A constructor first
+    /// builds its object here, out of reach of user variables.
     result: Option<Val>,
     /// Parameter values on entry: what `@ensures` sees, since a reassigned
     /// parameter is invisible to the caller.
@@ -1239,6 +1242,36 @@ impl<'m> Gen<'m> {
             return Ok(());
         };
         match first {
+            Stmt::InitField { name, value, line } => {
+                let v = self.eval_raw(value, &mut st)?;
+                // A field cannot alias an array the caller or a later
+                // constructor statement could still mutate.
+                if val_has_array(&v) && !self.is_fresh(value, &st, false) {
+                    return err(
+                        *line,
+                        format!(
+                            "`this.{name}` would alias an array. Assign a fresh value such as `xs.slice()`"
+                        ),
+                    );
+                }
+                let Val::Obj(fields) = st.result.get_or_insert_with(|| Val::Obj(Vec::new())) else {
+                    unreachable!("constructor builds an object")
+                };
+                fields.push((name.clone(), v));
+                self.exec(rest, st, f)
+            }
+            Stmt::ReturnThis { line } => {
+                let obj = st.result.take().unwrap_or_else(|| Val::Obj(Vec::new()));
+                let obj = self.coerce(
+                    obj,
+                    &f.ret,
+                    "true",
+                    &mut st,
+                    "the constructed object",
+                    *line,
+                )?;
+                self.check_ensures(f, &st, Some(obj), *line)
+            }
             Stmt::Let { name, init, line } => {
                 if st.env.contains_key(name) {
                     return err(
@@ -4096,6 +4129,77 @@ mod class_tests {
                 ("Acc.clamp".to_string(), true)
             ]
         );
+    }
+
+    #[test]
+    fn constructor_fields_are_captured_before_later_mutations() {
+        let src = "@invariant this.n === 1
+class Wrong {
+    n: number;
+    @ensures this.n === 1
+    constructor() {
+        const a = [1, 2];
+        this.n = a.length;
+        const last = a.pop();
+    }
+}
+@invariant this.before === 2
+class Snapshot {
+    after: number;
+    before: number;
+    copy: number[];
+    @ensures this.before === 2 && this.after === 1
+    @ensures this.copy.length === 2 && this.copy[1] === 2
+    constructor() {
+        const a = [1, 2];
+        this.before = a.length;
+        this.copy = a.slice();
+        const last = a.pop();
+        this.after = a.length;
+    }
+}";
+        let Some(v) = verdicts(src) else { return };
+        assert_eq!(
+            v,
+            [
+                ("Wrong.constructor".into(), false),
+                ("Snapshot.constructor".into(), true)
+            ]
+        );
+    }
+
+    #[test]
+    fn constructor_cannot_retain_an_alias_of_a_mutable_array() {
+        let m = shakeits_syntax::parse_module(
+            "class Box {
+                xs: number[];
+                @ensures this.xs.length === 2
+                constructor() {
+                    const a = [1, 2];
+                    this.xs = a;
+                    const last = a.pop();
+                }
+            }",
+        );
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        let e = plan(&m).remove(0).obligations.unwrap_err();
+        assert!(e.message.contains("would alias"), "{e}");
+    }
+
+    #[test]
+    fn constructor_field_calls_still_affect_termination() {
+        let m = shakeits_syntax::parse_module(
+            "@verify
+             function loop(): number { return loop(); }
+             class Box {
+                n: number;
+                @verify
+                constructor() { this.n = loop(); }
+             }",
+        );
+        assert!(m.errors.is_empty(), "{:?}", m.errors);
+        let p = plan(&m).remove(1);
+        assert!(p.obligations.is_ok() && !p.terminates);
     }
 
     #[test]

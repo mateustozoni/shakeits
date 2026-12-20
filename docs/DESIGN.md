@@ -471,7 +471,10 @@ lets recursion through, at the price of proving partial correctness only.
   - *Constructor.* Lowered to a function returning the object: its body may
     only hold `const`/`let` declarations and `this.f = e;`, once per declared
     field, and `this` is not readable in it. `this` in its `@ensures` and in the
-    invariant means the constructed object (`result`). Parameter properties
+    invariant means the constructed object (`result`). Each assignment saves
+    its value immediately, so a later `const last = xs.pop()` cannot change a
+    length already stored in a field. Array fields require fresh values such
+    as `xs.slice()` to prevent aliasing. Parameter properties
     (`constructor(public x: number)`) are rejected.
   - *Rejected:* calls between methods (`this.m()`, `C.m()`), since a call would
     need the callee's contract with `this` threaded through; `extends` and

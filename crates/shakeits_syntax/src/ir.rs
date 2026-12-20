@@ -177,6 +177,16 @@ pub enum ExprKind {
 
 #[derive(Clone, Debug)]
 pub enum Stmt {
+    /// Constructor-only `this.name = value`, evaluated in source order.
+    InitField {
+        name: String,
+        value: Expr,
+        line: Line,
+    },
+    /// End of a constructor. Return the fields captured by `InitField`.
+    ReturnThis {
+        line: Line,
+    },
     /// `const x = e` / `let x = e`
     Let {
         name: String,
