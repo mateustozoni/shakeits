@@ -11,7 +11,7 @@
 // SHAKEITS_BINARY_DIR to a folder with the binaries to skip it (offline use).
 
 const fs = require('fs');
-const { platforms, complete, install } = require('./install');
+const { platforms, helper, complete, install } = require('./install');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
@@ -39,31 +39,65 @@ function exeName(name) {
   return process.platform === 'win32' ? `${name}.exe` : name;
 }
 
-function binaryDir() {
-  if (process.env.SHAKEITS_BINARY_DIR) return process.env.SHAKEITS_BINARY_DIR;
-  const t = target();
-  const dir = path.join(__dirname, '..', 'vendor', pkg.version, t);
-  if (!complete(dir, t)) {
-    const sums = fs.readFileSync(path.join(__dirname, '..', 'SHA256SUMS'), 'utf8');
-    process.stderr.write(`shakeits: downloading v${pkg.version} for ${t} (first run only)...\n`);
-    install(t, dir, pkg.version, sums);
+// Never consult the working directory, project configuration or MCP messages
+// for permission to download an optional tool.
+function wantsHelper(name, args, env) {
+  if (env.SHAKEITS_WITH_TSC === '1') return true;
+  if (name !== 'shakeits') return false;
+  const check = args[0] === 'check';
+  if (!check && !(args[0] === 'lean' && ['check', 'prove'].includes(args[1]))) return false;
+  for (let i = check ? 1 : 2; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === '--typed') return true;
+    if (flag === '--project') return !!args[i + 1] && !args[i + 1].startsWith('--');
+    if (flag === '--') return false;
+    // A flag-looking argument can be the value of a different option.
+    if (check && ['--z3', '--timeout', '--emit-smt', '--emit-lean', '--lean-proofs'].includes(flag)) i++;
   }
-  return dir;
+  return false;
+}
+
+function binaries(name, args, {
+  env = process.env, root = path.join(__dirname, '..'), execute,
+} = {}) {
+  // An explicit installation is entirely offline. The native binary can
+  // still find a helper next to itself or via SHAKEITS_TSC.
+  if (env.SHAKEITS_BINARY_DIR) return { dir: env.SHAKEITS_BINARY_DIR, env };
+  const t = target();
+  const cache = path.join(root, 'vendor', pkg.version);
+  const dir = path.join(cache, t);
+  function fetch(folder, tool) {
+    const sums = fs.readFileSync(path.join(root, 'SHA256SUMS'), 'utf8');
+    install(t, folder, pkg.version, sums, execute, tool);
+  }
+  if (!complete(dir, t)) fetch(dir, 'shakeits');
+  if (env.SHAKEITS_TSC !== undefined) return { dir, env };
+  const compiler = path.join(cache, helper + '-' + t);
+  if (!complete(compiler, t, helper)) {
+    if (!wantsHelper(name, args, env)) return { dir, env };
+    try {
+      fetch(compiler, helper);
+    } catch (e) {
+      throw new Error(`${e.message}. Set SHAKEITS_TSC to a matching shakeits-tsc executable to use a manual installation.`);
+    }
+  }
+  return { dir, env: { ...env, SHAKEITS_TSC: path.join(compiler, exeName(helper)) } };
 }
 
 function main(name) {
-  let dir;
+  const args = process.argv.slice(2);
+  let dir, env;
   try {
-    dir = binaryDir();
+    ({ dir, env } = binaries(name, args));
   } catch (e) {
     fail(e.message);
   }
   const bin = path.join(dir, exeName(name));
   if (!fs.existsSync(bin)) fail(`${bin} not found`);
   // A z3 shipped next to the binaries is found by shakeits itself.
-  const r = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit' });
+  const r = spawnSync(bin, args, { stdio: 'inherit', env });
   if (r.error) fail(`could not run ${bin}: ${r.error.message}`);
   process.exit(r.status === null ? 1 : r.status);
 }
 
-module.exports = { main, target };
+module.exports = { main, target, binaries, wantsHelper };
