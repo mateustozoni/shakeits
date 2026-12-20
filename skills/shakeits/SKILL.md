@@ -136,7 +136,7 @@ bound. The fix is in the code (restore `d > hi ? hi : d`), not in the
 | `T[]`, `readonly T[]`, `Array<T>` (`T` = number, boolean, string or an object) | an array; `xs.length`, `xs[i]`, `forall`/`exists` over indices. Local arrays only: `xs[i] = v` (in bounds), `xs.push(v)`, `xs.pop()` (non-empty), `xs.slice()` copy, `xs.slice(a, b)` (JS indices), `s.split(sep)` (string array), `new Array(n).fill(v)`, `[a, b]`, `const xs: T[] = []` |
 | `string` | an SMT string of UTF-16 code units; `s.length`, `s[i]`, `s.charAt(i)`, `s.at(i)`, `startsWith`, `endsWith`, `includes`, `indexOf`, `lastIndexOf`, `slice(a, b)` (negative ok), `substring`, `repeat(literal)`, `padStart`/`padEnd(n, literal)`, `trim*`, `toUpperCase`/`toLowerCase` (need `isAscii(s)`), `replace`/`replaceAll`, `String(n)`/`${n}` for integers, `+`, `===`, `<`. `s.split(sep)` (no limit); no regex |
 | object type (literal, or `type`/`interface` in the file) | one value per field; `p.x`, `{ x: 1, y: 2 }`, `result.x` |
-| `T \| undefined`, `T \| null`, `x?: T` | a presence flag and a value; using it as a plain `T` is an obligation `` `x` is not undefined ``, discharged by `x !== undefined`, `x != null`, `typeof x === "number"`, `x ?? d`, `p?.x` or `@requires x !== undefined` |
+| `T \| undefined`, `T \| null`, `x?: T` | prove `x !== undefined` for optional values or `x !== null` for nullable ones. `x != null` excludes both and `x ?? d` defaults either. A skipped `p?.x` yields `undefined`. `typeof null === "object"` |
 | `"a" \| "b"`, `0 \| 1 \| 2` | the value, assumed to be one of them for parameters and fields, proved for returns, arguments and `const x: T = e` |
 | `{ kind: "a", ... } \| { kind: "b", ... }` | a tag plus the fields of every variant; `s.kind` always, `s.r` needs the tag proved (`if`/`else`, `switch` ending each case in `return`/`break`, or `@requires`); build with `{ kind: "a", ... }` |
 | the return value | `result` (only in `@ensures`) |
@@ -239,13 +239,14 @@ function is meant for whole numbers.
 ## TypeScript habits that fail
 
 - Types other than `number`, `boolean`, `string`, arrays of those or of
-  immutable objects, `void`, immutable objects, `T | undefined`, literal
+  immutable objects, `void`, immutable objects, `T | undefined`, `T | null`, literal
   unions and discriminated unions. Class instances as parameters, generics, other unions
   (`number | string`, object unions without a literal tag field) and arrays of
   arrays or of optionals are unsupported. Simple classes can have contracts
   on constructors and methods. Use `this.field` for their instance state.
+  A declaration cannot mix `null` and `undefined`, including `x?: T | null`.
 - Destructuring, spread, optional calls `f?.()`, `xs?.[i]`, loose `==` (only
-  `== null` / `!= null` work), `switch` cases that fall through.
+  `==` / `!=` against `null` or `undefined` work), `switch` cases that fall through.
 - Shadowing a variable (a `let` with the name of a parameter or earlier local).
 - `xs[i]` without a proven integer in-bounds index; `/` without a non-zero
   divisor.

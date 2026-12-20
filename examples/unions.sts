@@ -44,6 +44,12 @@ export function numberOrZero(x: number | undefined): number {
   return 0;
 }
 
+// A skipped access produces `undefined`. A field can itself contain `null`.
+@ensures result === (p !== null && p.label === null)
+export function explicitlyEmpty(p: { label: string | null } | null): boolean {
+  return p?.label === null;
+}
+
 // A discriminated union: reading `r` needs the tag to be "circle".
 @ensures result >= 0 && (s.kind === "rect" ? result === s.w * s.h : true)
 @requires (s.kind === "rect" ? s.w >= 0 && s.h >= 0 : s.r >= 0)

@@ -11,6 +11,7 @@
 //! caller must prove the callee's `@requires`, and may then assume its
 //! `@ensures` about a fresh result value. The callee's body is never inlined.
 
+mod absence;
 mod float;
 mod lean;
 mod leancheck;
@@ -19,6 +20,7 @@ mod strings;
 
 use std::collections::{HashMap, HashSet};
 
+use absence::Absence;
 use shakeits_syntax::ir::*;
 
 pub use lean::{
@@ -163,7 +165,8 @@ fn collect_calls(stmts: &[Stmt], out: &mut Vec<String>) {
             | ExprKind::Str(_)
             | ExprKind::Var(_)
             | ExprKind::Result
-            | ExprKind::Undef => {}
+            | ExprKind::Undef
+            | ExprKind::Null => {}
         }
     }
     for s in stmts {
@@ -375,11 +378,15 @@ enum Val {
     /// An immutable object, flattened: one value per field. There is no SMT
     /// term for the object as a whole.
     Obj(Vec<(String, Val)>),
-    /// `T | undefined`: a presence flag (an SMT Bool) and the payload, which
-    /// is unconstrained while the value is absent (DESIGN A26).
-    Opt { some: String, val: Box<Val> },
-    /// The literal `undefined` / `null`, before it meets a declared type.
-    Undef,
+    /// A presence flag, the kind of absence and the payload. A chain like
+    /// `x?.nullableField` may wrap a nullable value in an optional (DESIGN A26).
+    Opt {
+        some: String,
+        absent: Absence,
+        val: Box<Val>,
+    },
+    /// A bare `undefined` or `null`, before it meets a declared type.
+    Absent(Absence),
     /// A discriminated union, flattened: the tag, and the fields of every
     /// variant (only the ones the tag selects mean anything).
     Union {
@@ -523,12 +530,18 @@ fn show_lits(lits: &[Lit]) -> String {
 }
 
 /// `x`, `p.x`, `p.x.y`: how an expression is named in messages.
-fn path_of(e: &Expr) -> Option<String> {
-    match &e.kind {
-        ExprKind::Var(n) => Some(n.clone()),
-        ExprKind::Field(o, f) | ExprKind::OptField(o, f) => Some(format!("{}.{f}", path_of(o)?)),
-        _ => None,
+fn path_of(e: &Expr, links: &[(String, bool)]) -> Option<String> {
+    let mut path = match &e.kind {
+        ExprKind::Var(n) => n.clone(),
+        ExprKind::Field(o, f) => format!("{}.{f}", path_of(o, &[])?),
+        ExprKind::OptField(o, links) => path_of(o, links)?,
+        _ => return None,
+    };
+    for (name, optional) in links {
+        path.push_str(if *optional { "?." } else { "." });
+        path.push_str(name);
     }
+    Some(path)
 }
 
 /// Every character of a `String` term is a UTF-16 code unit (<= 0xFFFF).
@@ -560,9 +573,9 @@ fn ty_of(v: &Val) -> Ty {
         Val::Arr { elem, .. } => Ty::Array(Box::new(elem.ty())),
         Val::Str(_) => Ty::String,
         Val::Obj(fs) => Ty::Object(fs.iter().map(|(n, v)| (n.clone(), ty_of(v))).collect()),
-        Val::Opt { val, .. } => Ty::Optional(Box::new(ty_of(val))),
-        // Only reachable when `undefined` is stored somewhere untyped.
-        Val::Undef => Ty::Void,
+        Val::Opt { val, absent, .. } => absent.wrap(ty_of(val)),
+        // Only reachable when a bare nullish literal is stored somewhere untyped.
+        Val::Absent(_) => Ty::Void,
         Val::Union {
             tag_name, variants, ..
         } => Ty::Union {
@@ -600,12 +613,33 @@ fn conforms(v: &Val, ty: &Ty) -> bool {
 /// `c ? a : b` as a term; objects are merged field by field.
 fn ite(float: bool, c: &str, a: Val, b: Val, line: Line) -> R<Val> {
     Ok(match (a, b) {
-        (Val::Undef, Val::Undef) => Val::Undef,
-        // An optional on either side: lift both to "present flag + payload".
-        (a @ (Val::Opt { .. } | Val::Undef), b) | (a, b @ (Val::Opt { .. } | Val::Undef)) => {
+        (Val::Absent(x), Val::Absent(y)) if x == y => Val::Absent(x),
+        // Merge one absence kind at a time. If a branch is already nullable
+        // and the other is undefined (e.g. x != null ? x : undefined), keep
+        // the two flags separate until the destination type is checked.
+        (a @ (Val::Opt { .. } | Val::Absent(_)), b)
+        | (a, b @ (Val::Opt { .. } | Val::Absent(_))) => {
+            let optional = |v: &Val| {
+                matches!(
+                    v,
+                    Val::Opt {
+                        absent: Absence::Undefined,
+                        ..
+                    } | Val::Absent(Absence::Undefined)
+                )
+            };
+            let absent = if optional(&a) || optional(&b) {
+                Absence::Undefined
+            } else {
+                Absence::Null
+            };
             let split = |v: Val| match v {
-                Val::Opt { some, val } => (some, Some(*val)),
-                Val::Undef => ("false".to_string(), None),
+                Val::Opt {
+                    some,
+                    val,
+                    absent: k,
+                } if k == absent => (some, Some(*val)),
+                Val::Absent(k) if k == absent => ("false".to_string(), None),
                 v => ("true".to_string(), Some(v)),
             };
             let ((sa, va), (sb, vb)) = (split(a), split(b));
@@ -615,15 +649,12 @@ fn ite(float: bool, c: &str, a: Val, b: Val, line: Line) -> R<Val> {
                 (None, Some(y)) => y,
                 (None, None) => unreachable!("handled above"),
             };
-            let some = match (sa.as_str(), sb.as_str()) {
-                ("true", "true") => "true".to_string(),
-                ("false", "false") => "false".to_string(),
-                _ => format!("(ite {c} {sa} {sb})"),
+            let some = if sa == sb {
+                sa
+            } else {
+                format!("(ite {c} {sa} {sb})")
             };
-            Val::Opt {
-                some,
-                val: Box::new(val),
-            }
+            Val::optional(some, absent, val)
         }
         (
             Val::Union {
@@ -855,18 +886,16 @@ impl<'m> Gen<'m> {
                 Val::Obj(out)
             }
             Ty::Void => return err(line, "a value of type void"),
-            Ty::Optional(inner) => {
+            Ty::Optional(inner) | Ty::Nullable(inner) => {
+                let absent = Absence::of(ty).expect("optional or nullable");
                 let some = format!("{smt}~set");
                 self.decls.push(format!("(declare-const {some} Bool)"));
                 if watch {
                     self.watch
-                        .push((format!("{display} is defined"), some.clone()));
+                        .push((format!("{display} is not {}", absent.name()), some.clone()));
                 }
                 let val = self.declare_val(inner, smt, display, path, false, watch, line)?;
-                Val::Opt {
-                    some,
-                    val: Box::new(val),
-                }
+                Val::optional(some, absent, val)
             }
             Ty::Lits(lits) => {
                 // TypeScript's numeric literal type 0 admits both signs of zero.
@@ -973,7 +1002,12 @@ impl<'m> Gen<'m> {
                 }
                 Col::Obj(out)
             }
-            Ty::Array(_) | Ty::Void | Ty::Optional(_) | Ty::Lits(_) | Ty::Union { .. } => {
+            Ty::Array(_)
+            | Ty::Void
+            | Ty::Optional(_)
+            | Ty::Nullable(_)
+            | Ty::Lits(_)
+            | Ty::Union { .. } => {
                 return err(
                     line,
                     "array elements must be number, boolean, string or plain objects of those",
@@ -998,8 +1032,11 @@ impl<'m> Gen<'m> {
             Val::Arr { .. } => {
                 return err(line, "arrays of arrays are not supported");
             }
-            Val::Opt { .. } | Val::Undef | Val::Union { .. } => {
-                return err(line, "array elements cannot be optional or union values");
+            Val::Opt { .. } | Val::Absent(_) | Val::Union { .. } => {
+                return err(
+                    line,
+                    "array elements cannot be optional, nullable or union values",
+                );
             }
         })
     }
@@ -1280,10 +1317,11 @@ impl<'m> Gen<'m> {
                     );
                 }
                 let v = self.eval_raw(init, &mut st)?;
-                if matches!(v, Val::Undef) {
+                if let Val::Absent(kind) = v {
+                    let name = kind.name();
                     return err(
                         *line,
-                        "give `undefined` a type: `let x: number | undefined = undefined`",
+                        format!("give `{name}` a type: `let x: number | {name} = {name}`"),
                     );
                 }
                 self.claim(name, init, &v, &mut st, *line)?;
@@ -1639,25 +1677,24 @@ impl<'m> Gen<'m> {
         Ok(v)
     }
 
-    /// Evaluate `e` where a definite value is needed: a possibly-`undefined`
-    /// value is an obligation ("`x` is not undefined"), like TypeScript's
-    /// strictNullChecks but proved from the path (docs/DESIGN.md A26).
+    /// A definite value requires proving that every presence flag holds.
     fn eval(&mut self, e: &Expr, st: &mut State) -> R<Val> {
         let v = self.eval_raw(e, st)?;
-        self.unwrap_at(v, e, st)
+        self.unwrap_at(v, e, &[], st)
     }
 
-    fn unwrap_at(&mut self, v: Val, e: &Expr, st: &State) -> R<Val> {
+    fn unwrap_at(&mut self, v: Val, e: &Expr, links: &[(String, bool)], st: &State) -> R<Val> {
         match v {
-            Val::Opt { some, val } => {
-                let what = match path_of(e) {
-                    Some(p) => format!("`{p}` is not undefined"),
-                    None => "the value is not undefined".to_string(),
-                };
-                self.oblige(st, some, what, e.line);
-                Ok(*val)
+            Val::Opt { some, val, absent } => {
+                let path =
+                    path_of(e, links).map_or_else(|| "the value".into(), |p| format!("`{p}`"));
+                self.oblige(st, some, format!("{path} is not {}", absent.name()), e.line);
+                self.unwrap_at(*val, e, links, st)
             }
-            Val::Undef => err(e.line, "`undefined` cannot be used as a value here"),
+            Val::Absent(k) => err(
+                e.line,
+                format!("`{}` cannot be used as a value here", k.name()),
+            ),
             v => Ok(v),
         }
     }
@@ -1717,24 +1754,19 @@ impl<'m> Gen<'m> {
         }
     }
 
-    /// `a === b` where at least one side may be absent: equal when both are
-    /// absent, or both present and equal.
-    fn opt_eq(&mut self, a: Val, b: Val, line: Line) -> R<String> {
-        let split = |v: Val| match v {
-            Val::Opt { some, val } => (some, Some(*val)),
-            Val::Undef => ("false".to_string(), None),
-            v => ("true".to_string(), Some(v)),
-        };
-        let ((sa, va), (sb, vb)) = (split(a), split(b));
-        let both_absent = format!("(and (not {sa}) (not {sb}))");
-        let both_equal = match (va, vb) {
-            (Some(x), Some(y)) => {
-                let eq = self.scalar_eq(&x, &y, line)?;
-                format!("(and {sa} {sb} {eq})")
+    /// Strict equality tests the kind of absence as well as the payload.
+    fn opt_eq(&self, a: &Val, b: &Val, line: Line) -> R<String> {
+        Ok(match (a, b) {
+            (Val::Absent(k), v) | (v, Val::Absent(k)) => v.is_absent(Some(*k)),
+            (Val::Opt { some, absent, val }, v) | (v, Val::Opt { some, absent, val }) => {
+                format!(
+                    "(ite {some} {} {})",
+                    self.opt_eq(val, v, line)?,
+                    v.is_absent(Some(*absent))
+                )
             }
-            _ => "false".to_string(),
-        };
-        Ok(format!("(or {both_absent} {both_equal})"))
+            _ => self.scalar_eq(a, b, line)?,
+        })
     }
 
     fn scalar_eq(&self, a: &Val, b: &Val, line: Line) -> R<String> {
@@ -1755,33 +1787,9 @@ impl<'m> Gen<'m> {
             _ => {
                 return err(
                     line,
-                    "`===` against a possibly-undefined value is only supported on numbers, booleans and strings",
+                    "`===` against a possibly-absent value is only supported on numbers, booleans and strings",
                 );
             }
-        })
-    }
-
-    /// `typeof v === name`
-    fn type_is(&self, v: &Val, name: &str, line: Line) -> R<String> {
-        let b = |t: bool| t.to_string();
-        Ok(match v {
-            Val::Opt { some, val } => {
-                if name == "undefined" {
-                    format!("(not {some})")
-                } else if name == "object" {
-                    return err(
-                        line,
-                        "`typeof x === \"object\"` on a possibly-absent value is not supported (`null` is an object, and `null` / `undefined` are one value here); compare with `undefined` instead",
-                    );
-                } else {
-                    and2(some, &self.type_is(val, name, line)?)
-                }
-            }
-            Val::Undef => b(name == "undefined"),
-            Val::Num(_) | Val::Int(_) => b(name == "number"),
-            Val::Bool(_) => b(name == "boolean"),
-            Val::Str(_) => b(name == "string"),
-            Val::Obj(_) | Val::Arr { .. } | Val::Union { .. } => b(name == "object"),
         })
     }
 
@@ -1806,48 +1814,48 @@ impl<'m> Gen<'m> {
                 ),
             )
         };
-        if let Ty::Optional(inner) = ty {
-            return Ok(match v {
-                Val::Undef => Val::Opt {
-                    some: "false".into(),
-                    val: Box::new(self.fresh_val(inner, &mut st.path, line)?),
-                },
-                Val::Opt { some, val } => {
-                    let g = and2(guard, &some);
-                    let val = self.coerce(*val, inner, &g, st, what, line)?;
-                    Val::Opt {
-                        some,
-                        val: Box::new(val),
-                    }
-                }
-                v => {
-                    let val = self.coerce(v, inner, guard, st, what, line)?;
-                    Val::Opt {
-                        some: "true".into(),
-                        val: Box::new(val),
-                    }
-                }
-            });
-        }
-        let v = match v {
-            Val::Opt { some, val } => {
+        let allowed = Absence::of(ty);
+        match v {
+            Val::Opt { some, val, absent } if Some(absent) != allowed => {
                 self.oblige_if(
                     st,
                     guard,
                     some,
-                    format!("{what} is not undefined (the declared type does not allow it)"),
+                    format!(
+                        "{what} is not {} (the declared type does not allow it)",
+                        absent.name()
+                    ),
                     line,
                 );
-                *val
+                return self.coerce(*val, ty, guard, st, what, line);
             }
-            Val::Undef => {
+            Val::Absent(k) if Some(k) != allowed => {
                 return err(
                     line,
-                    format!("{what} is `undefined`, but the declared type does not allow it"),
+                    format!(
+                        "{what} is `{}`, but the declared type does not allow it",
+                        k.name()
+                    ),
                 );
             }
-            v => v,
-        };
+            _ => {}
+        }
+        if let Ty::Optional(inner) | Ty::Nullable(inner) = ty {
+            let (some, payload) = match v {
+                Val::Absent(_) => ("false".into(), self.fresh_val(inner, &mut st.path, line)?),
+                Val::Opt { some, val, .. } => {
+                    let g = and2(guard, &some);
+                    let val = self.coerce(*val, inner, &g, st, what, line)?;
+                    (some, val)
+                }
+                v => ("true".into(), self.coerce(v, inner, guard, st, what, line)?),
+            };
+            return Ok(Val::optional(
+                some,
+                allowed.expect("optional or nullable"),
+                payload,
+            ));
+        }
         match (ty, v) {
             (Ty::Number, v @ (Val::Num(_) | Val::Int(_)))
             | (Ty::Boolean, v @ Val::Bool(_))
@@ -1960,7 +1968,7 @@ impl<'m> Gen<'m> {
         for (n, fty) in fts {
             let fv = match vs.iter().position(|(m, _)| m == n) {
                 Some(i) => vs.remove(i).1,
-                None if matches!(fty, Ty::Optional(_)) => Val::Undef,
+                None if matches!(fty, Ty::Optional(_)) => Val::Absent(Absence::Undefined),
                 None => {
                     return err(line, format!("{what} is missing the field `{n}`"));
                 }
@@ -1992,41 +2000,46 @@ impl<'m> Gen<'m> {
     fn eval_raw(&mut self, e: &Expr, st: &mut State) -> R<Val> {
         let line = e.line;
         Ok(match &e.kind {
-            ExprKind::Undef => Val::Undef,
+            ExprKind::Undef => Val::Absent(Absence::Undefined),
+            ExprKind::Null => Val::Absent(Absence::Null),
             ExprKind::Ascribe(a, ty) => {
                 let v = self.eval_raw(a, st)?;
                 self.coerce(v, ty, "true", st, "the value", line)?
             }
-            ExprKind::OptField(o, name) => match self.eval_raw(o, st)? {
-                Val::Opt { some, val } => {
-                    let mut inner = st.clone();
-                    inner.path.push(some.clone());
-                    match self.member(*val, name, &inner, line)? {
-                        Val::Opt { some: q, val } => Val::Opt {
-                            some: and2(&some, &q),
-                            val,
-                        },
-                        Val::Undef => Val::Undef,
-                        v => Val::Opt {
-                            some,
-                            val: Box::new(v),
-                        },
-                    }
+            ExprKind::OptField(o, links) => {
+                let mut value = self.eval_raw(o, st)?;
+                let mut inner = st.clone();
+                let mut active = "true".to_string();
+                for (i, (name, optional)) in links.iter().enumerate() {
+                    let receiver = if *optional {
+                        let Some((some, payload)) = value.into_present() else {
+                            return Ok(Val::Absent(Absence::Undefined));
+                        };
+                        active = and2(&active, &some);
+                        inner.path.push(some);
+                        payload
+                    } else {
+                        self.unwrap_at(value, o, &links[..i], &inner)?
+                    };
+                    value = self.member(receiver, name, &inner, line)?;
                 }
-                Val::Undef => Val::Undef,
-                other => self.member(other, name, st, line)?,
-            },
-            ExprKind::Coalesce(a, b) => match self.eval_raw(a, st)? {
-                Val::Opt { some, val } => {
+                if active == "true" {
+                    value
+                } else {
+                    Val::optional(active, Absence::Undefined, value)
+                }
+            }
+            ExprKind::Coalesce(a, b) => match self.eval_raw(a, st)?.into_present() {
+                None => self.eval_raw(b, st)?,
+                Some((some, payload)) if some == "true" => payload,
+                Some((some, payload)) => {
                     let r = self.eval_under(b, st, format!("(not {some})"), true)?;
-                    ite(self.float, &some, *val, r, line)?
+                    ite(self.float, &some, payload, r, line)?
                 }
-                Val::Undef => self.eval_raw(b, st)?,
-                other => other,
             },
             ExprKind::TypeIs(a, name) => {
                 let v = self.eval_raw(a, st)?;
-                Val::Bool(self.type_is(&v, name, line)?)
+                Val::Bool(v.type_is(name))
             }
             ExprKind::Num(v)
                 if v.fract() == 0.0
@@ -2156,6 +2169,7 @@ impl<'m> Gen<'m> {
                 v if self.float => Val::Num(format!("(fp.neg {})", numt(true, &v))),
                 v => Val::Num(format!("(- {})", numt(false, &v))),
             },
+            ExprKind::Unary(UnOp::IsNullish, a) => Val::Bool(self.eval_raw(a, st)?.is_absent(None)),
             ExprKind::Unary(UnOp::Not, a) => Val::Bool(format!("(not {})", self.eval_bool(a, st)?)),
             ExprKind::Binary(op @ (BinOp::And | BinOp::Or | BinOp::Implies), l, r) => {
                 let l = self.eval_bool(l, st)?;
@@ -2189,10 +2203,10 @@ impl<'m> Gen<'m> {
             ExprKind::Binary(op, l, r) => {
                 let (lv, rv) = if matches!(op, BinOp::Eq | BinOp::Ne) {
                     let (lv, rv) = (self.eval_raw(l, st)?, self.eval_raw(r, st)?);
-                    if matches!(lv, Val::Opt { .. } | Val::Undef)
-                        || matches!(rv, Val::Opt { .. } | Val::Undef)
+                    if matches!(lv, Val::Opt { .. } | Val::Absent(_))
+                        || matches!(rv, Val::Opt { .. } | Val::Absent(_))
                     {
-                        let eq = self.opt_eq(lv, rv, line)?;
+                        let eq = self.opt_eq(&lv, &rv, line)?;
                         return Ok(Val::Bool(if *op == BinOp::Eq {
                             eq
                         } else {
@@ -2588,7 +2602,7 @@ impl<'m> Gen<'m> {
         // or return it unchanged, including through optional values.
         fn reference(ty: &Ty) -> bool {
             match ty {
-                Ty::Optional(t) => reference(t),
+                Ty::Optional(t) | Ty::Nullable(t) => reference(t),
                 Ty::Object(_) | Ty::Array(_) | Ty::Union { .. } => true,
                 Ty::Number | Ty::Boolean | Ty::String | Ty::Void | Ty::Lits(_) => false,
             }
@@ -2627,7 +2641,7 @@ impl<'m> Gen<'m> {
         for (k, (pname, pty)) in callee.params.iter().enumerate() {
             let v = match args.get(k) {
                 Some(a) => self.eval_raw(a, st)?,
-                None => Val::Undef,
+                None => Val::Absent(Absence::Undefined),
             };
             let v = self.coerce(
                 v,
@@ -2751,7 +2765,7 @@ fn numt(float: bool, v: &Val) -> String {
         },
         Val::Int(t) => format!("(to_real {t})"),
         Val::Num(t) | Val::Bool(t) | Val::Str(t) => t.clone(),
-        Val::Arr { .. } | Val::Obj(_) | Val::Opt { .. } | Val::Undef | Val::Union { .. } => {
+        Val::Arr { .. } | Val::Obj(_) | Val::Opt { .. } | Val::Absent(_) | Val::Union { .. } => {
             String::new()
         }
     }

@@ -184,8 +184,8 @@ pub(crate) fn lower_function<'a>(
                 );
             }
         };
-        let ty = if p.optional && !matches!(ty, Ty::Optional(_)) {
-            Ty::Optional(Box::new(ty))
+        let ty = if p.optional {
+            make_union(vec![ty], 1, line)?
         } else {
             ty
         };
@@ -287,26 +287,28 @@ pub(crate) fn lower_function<'a>(
 
 const UNSUPPORTED_TYPE: &str = "supported types are `number`, `boolean`, `string`, arrays `T[]` / `Array<T>` (readonly or not) of those or of immutable objects, `void`, immutable objects (type literals, or `type`/`interface` declared in this file) of those, `T | undefined` / `T | null`, string and integer literal unions, and discriminated unions of objects";
 
-/// Build the type of a union from its lowered members. `absent` records a
-/// `null` or `undefined` member (`Some(true)` for `null`).
-pub(crate) fn make_union(members: Vec<Ty>, nulls: u8, line: Line) -> R<Ty> {
-    // `null | undefined` together are two different absent values.
-    if nulls == 3 {
-        return err(
-            line,
-            "a type with both `null` and `undefined` is not supported: `null` and `undefined` are one absent value here (use `T | undefined`)",
-        );
-    }
-    let mut absent = nulls != 0;
+/// Bit 0 denotes `undefined`, bit 1 denotes `null`. Aliases and optional
+/// members must undergo the same check as a union written in full.
+pub(crate) fn make_union(members: Vec<Ty>, mut nulls: u8, line: Line) -> R<Ty> {
     let mut rest: Vec<Ty> = Vec::new();
     for m in members {
         match m {
             Ty::Optional(t) => {
-                absent = true;
+                nulls |= 1;
+                rest.push(*t);
+            }
+            Ty::Nullable(t) => {
+                nulls |= 2;
                 rest.push(*t);
             }
             m => rest.push(m),
         }
+    }
+    if nulls == 3 {
+        return err(
+            line,
+            "a type with both `null` and `undefined` is not supported (choose `T | null` or `T | undefined`)",
+        );
     }
     let inner = if rest.is_empty() {
         return err(
@@ -335,16 +337,16 @@ pub(crate) fn make_union(members: Vec<Ty>, nulls: u8, line: Line) -> R<Ty> {
     } else {
         return err(
             line,
-            "unsupported union: only `T | undefined`, unions of string or integer literals, and discriminated unions of object types are supported",
+            "unsupported union: only `T | undefined`, `T | null`, unions of string or integer literals, and discriminated unions of object types are supported",
         );
     };
     if matches!(inner, Ty::Void) {
         return err(line, "`void` cannot be part of a union");
     }
-    Ok(if absent {
-        Ty::Optional(Box::new(inner))
-    } else {
-        inner
+    Ok(match nulls {
+        1 => Ty::Optional(Box::new(inner)),
+        2 => Ty::Nullable(Box::new(inner)),
+        _ => inner,
     })
 }
 
@@ -425,7 +427,7 @@ fn literal_type(l: &ast::TSLiteral<'_>, line: Line) -> R<Ty> {
 /// (optional fields to fill in, literals to check)?
 fn needs_ascription(t: &Ty) -> bool {
     match t {
-        Ty::Optional(_) | Ty::Lits(_) | Ty::Union { .. } => true,
+        Ty::Optional(_) | Ty::Nullable(_) | Ty::Lits(_) | Ty::Union { .. } => true,
         Ty::Object(fs) => fs.iter().any(|(_, t)| needs_ascription(t)),
         _ => false,
     }
@@ -442,7 +444,7 @@ pub(crate) fn array_of(elem: Ty, line: Line) -> R<Ty> {
     }
     fn has_union(t: &Ty) -> bool {
         match t {
-            Ty::Optional(_) | Ty::Lits(_) | Ty::Union { .. } => true,
+            Ty::Optional(_) | Ty::Nullable(_) | Ty::Lits(_) | Ty::Union { .. } => true,
             Ty::Object(fs) => fs.iter().any(|(_, t)| has_union(t)),
             _ => false,
         }
@@ -450,7 +452,7 @@ pub(crate) fn array_of(elem: Ty, line: Line) -> R<Ty> {
     if has_union(&elem) {
         return err(
             line,
-            "array elements cannot be optional, literal-union or discriminated-union types (use a plain `number`, `string`, ... or an object of those)",
+            "array elements cannot be optional, nullable, literal-union or discriminated-union types (use a plain `number`, `string`, ... or an object of those)",
         );
     }
     if elem == Ty::Void || has_array(&elem) {
@@ -582,8 +584,8 @@ fn object_fields<'a>(
         if ty == Ty::Void {
             return err(line, format!("field `{name}` cannot have type void"));
         }
-        let ty = if p.optional && !matches!(ty, Ty::Optional(_)) {
-            Ty::Optional(Box::new(ty))
+        let ty = if p.optional {
+            make_union(vec![ty], 1, line)?
         } else {
             ty
         };
@@ -654,8 +656,8 @@ fn jsdoc_ty(t: &str, line: Line, names: &Bindings, at: u32) -> R<Ty> {
                 );
             }
             let mut ty = jsdoc_ty(ty, line, names, at)?;
-            if optional && !matches!(ty, Ty::Optional(_)) {
-                ty = Ty::Optional(Box::new(ty));
+            if optional {
+                ty = make_union(vec![ty], 1, line)?;
             }
             if ty == Ty::Void || fields.iter().any(|(n, _)| n == name) {
                 return err(
@@ -777,6 +779,7 @@ fn set_line(e: &mut Expr, line: Line) {
         | ExprKind::Str(_)
         | ExprKind::Var(_)
         | ExprKind::Undef
+        | ExprKind::Null
         | ExprKind::Result => {}
         ExprKind::OptField(a, _) | ExprKind::TypeIs(a, _) | ExprKind::Ascribe(a, _) => {
             set_line(a, line)
@@ -1014,8 +1017,7 @@ impl<'t> Lower<'_, '_, 't> {
                 _ => return err(line, "destructuring is not supported yet"),
             };
             let declared = match &d.type_annotation {
-                Some(ann) => lower_type(&ann.type_annotation, line, self.types, 0)
-                    .ok()
+                Some(ann) => Some(lower_type(&ann.type_annotation, line, self.types, 0)?)
                     .filter(needs_ascription),
                 _ => None,
             };
@@ -1492,8 +1494,8 @@ impl<'t> Lower<'_, '_, 't> {
         }))
     }
 
-    /// The inside of `a?.b.c`: every link is an optional field access, so an
-    /// absent `a` makes the whole chain `undefined` (JavaScript short-circuits).
+    /// In `a?.b.c`, an absent `a` skips both links. A present `a` still
+    /// requires `a.b` to be present. Parentheses start a separate chain.
     fn chain(&self, e: &ast::ChainElement<'t>, line: Line) -> R<Expr> {
         let ast::ChainElement::StaticMemberExpression(m) = e else {
             return err(
@@ -1501,23 +1503,15 @@ impl<'t> Lower<'_, '_, 't> {
                 "optional chaining is only supported on field access (`p?.x`), not on calls or `[i]`",
             );
         };
-        let base = match &m.object {
-            Expression::StaticMemberExpression(inner) => self.chain_member(inner, line)?,
-            other => self.expr(other)?,
-        };
+        let mut links = vec![(m.property.name.to_string(), m.optional)];
+        let mut base = &m.object;
+        while let Expression::StaticMemberExpression(inner) = base {
+            links.push((inner.property.name.to_string(), inner.optional));
+            base = &inner.object;
+        }
+        links.reverse();
         Ok(Expr {
-            kind: ExprKind::OptField(Box::new(base), m.property.name.to_string()),
-            line,
-        })
-    }
-
-    fn chain_member(&self, m: &ast::StaticMemberExpression<'t>, line: Line) -> R<Expr> {
-        let base = match &m.object {
-            Expression::StaticMemberExpression(inner) => self.chain_member(inner, line)?,
-            other => self.expr(other)?,
-        };
-        Ok(Expr {
-            kind: ExprKind::OptField(Box::new(base), m.property.name.to_string()),
+            kind: ExprKind::OptField(Box::new(self.expr(base)?), links),
             line,
         })
     }
@@ -1594,7 +1588,7 @@ impl<'t> Lower<'_, '_, 't> {
                     );
                 }
             },
-            Expression::NullLiteral(_) => ExprKind::Undef,
+            Expression::NullLiteral(_) => ExprKind::Null,
             Expression::ParenthesizedExpression(p) => return self.expr(&p.expression),
             Expression::ChainExpression(c) => return self.chain(&c.expression, line),
             // `xs[i]!` is fine: the bounds obligation on `xs[i]` proves it is defined.
@@ -1647,11 +1641,22 @@ impl<'t> Lower<'_, '_, 't> {
                     BinaryOperator::Equality | BinaryOperator::Inequality
                         if is_nullish(&x.left) || is_nullish(&x.right) =>
                     {
-                        if x.operator == BinaryOperator::Equality {
-                            BinOp::Eq
+                        // Lower both sides so shadowing checks also apply to `undefined`.
+                        let left = self.expr(&x.left)?;
+                        let right = self.expr(&x.right)?;
+                        let arg = if is_nullish(&x.left) { right } else { left };
+                        let test = Expr {
+                            kind: ExprKind::Unary(UnOp::IsNullish, b(arg)),
+                            line,
+                        };
+                        return Ok(if x.operator == BinaryOperator::Equality {
+                            test
                         } else {
-                            BinOp::Ne
-                        }
+                            Expr {
+                                kind: ExprKind::Unary(UnOp::Not, b(test)),
+                                line,
+                            }
+                        });
                     }
                     BinaryOperator::Equality | BinaryOperator::Inequality => {
                         return err(
@@ -1984,8 +1989,8 @@ fn class_fields<'a>(
                 );
             }
         };
-        let ty = if p.optional && !matches!(ty, Ty::Optional(_)) {
-            Ty::Optional(Box::new(ty))
+        let ty = if p.optional {
+            make_union(vec![ty], 1, line)?
         } else {
             ty
         };
@@ -2022,7 +2027,7 @@ fn check_invariant_scope<'a>(e: &'a Expr, bound: &mut Vec<&'a str>) -> R<()> {
             );
         }
         Result => return err(e.line, "`result` is out of scope in a class @invariant"),
-        Num(_) | Bool(_) | Str(_) | Var(_) | Undef => {}
+        Num(_) | Bool(_) | Str(_) | Var(_) | Undef | Null => {}
         Length(a)
         | Field(a, _)
         | OptField(a, _)
