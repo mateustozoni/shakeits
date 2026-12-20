@@ -9,7 +9,8 @@
 //! The translation is part of the trusted base. [`crate::ProofChecker`] checks
 //! finished proofs against the regenerated statement.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::Path;
 
 use crate::Obligation;
@@ -445,6 +446,54 @@ fn doc_text(s: &str) -> String {
 /// Lean theorem (and module) name of obligation number `n` (1-based) of `function`.
 pub fn theorem_name(function: &str, n: usize) -> String {
     format!("{}_{n}", ident(function))
+}
+
+/// Pick distinct filenames even on a case-insensitive volume. Keep existing
+/// spellings so re-exporting in a different order still finds edited proofs.
+#[derive(Default)]
+pub struct ExportNames {
+    used: HashSet<String>,
+    existing: HashMap<String, String>,
+}
+
+impl ExportNames {
+    pub fn in_dir(dir: &Path, extension: &str) -> io::Result<Self> {
+        let mut names = Self::default();
+        for stem in export_stems(dir, extension)? {
+            names.existing.insert(stem.to_lowercase(), stem);
+        }
+        Ok(names)
+    }
+
+    pub fn claim(&mut self, base: String) -> String {
+        let mut name = base.clone();
+        let mut k = 2;
+        loop {
+            let key = name.to_lowercase();
+            if self.existing.get(&key).is_none_or(|old| *old == name) && self.used.insert(key) {
+                return name;
+            }
+            name = format!("{base}_{k}");
+            k += 1;
+        }
+    }
+}
+
+pub(super) fn export_stems(dir: &Path, extension: &str) -> io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        result => result?,
+    };
+    let mut stems = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == extension)
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            stems.push(stem.to_owned());
+        }
+    }
+    Ok(stems)
 }
 
 /// The files that turn a directory of theorems into a Lake project. The

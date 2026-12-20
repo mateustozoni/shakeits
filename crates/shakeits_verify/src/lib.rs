@@ -24,7 +24,8 @@ use absence::Absence;
 use shakeits_syntax::ir::*;
 
 pub use lean::{
-    Sexp, ident, parse_sexps, project_files, theorem_name, to_lean, write_project, write_theorem,
+    ExportNames, Sexp, ident, parse_sexps, project_files, theorem_name, to_lean, write_project,
+    write_theorem,
 };
 pub use leancheck::{
     ProofChecker, ProofStatus, ProofSummary, check_proof_text, forbidden_tokens, lake_available,

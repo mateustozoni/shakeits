@@ -532,6 +532,7 @@ fn tool_check(args: &Value, i: Input, module: Module) -> ToolResult {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut lean_out: Vec<Value> = Vec::new();
+    let mut lean_names = shakeits_verify::ExportNames::default();
     let mut lean_text = String::new();
     let file = &i.label;
     let (mut proved, mut failed, mut unknown, mut skipped) = (0u32, 0u32, 0u32, 0u32);
@@ -573,7 +574,7 @@ fn tool_check(args: &Value, i: Input, module: Module) -> ToolResult {
         for (n, ob) in obligations.iter().enumerate() {
             let result = check(ob, &z3, timeout);
             if want_lean && (lean_all || result != Verdict::Proved) {
-                let name = theorem_name(&f.name, n + 1);
+                let name = lean_names.claim(theorem_name(&f.name, n + 1));
                 let note = match &result {
                     Verdict::Proved => "Z3 proved this obligation; exported for completeness.".to_string(),
                     Verdict::Refuted(_) => "REFUTED: Z3 found a counterexample, so this statement is false and has no proof. Fix the code or its contract.".to_string(),
@@ -926,6 +927,26 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("counterexample")
+        );
+    }
+
+    #[test]
+    fn lean_export_names_are_distinct_on_case_insensitive_disks() {
+        let src = "@ensures result === 1\nfunction Label(): number { return 1; }\n\
+                   @ensures result === 2\nfunction label(): number { return 2; }\n";
+        let r = rpc(
+            "tools/call",
+            json!({"name":"shakeits_check",
+            "arguments":{"source":src,"lang":"sts","lean":true,"lean_all":true}}),
+        );
+        let lean = &r["result"]["structuredContent"]["lean"];
+        assert_eq!(lean[0]["name"], "Label_1", "{r}");
+        assert_eq!(lean[1]["name"], "label_1_2", "{r}");
+        assert!(
+            lean[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("theorem label_1_2")
         );
     }
 

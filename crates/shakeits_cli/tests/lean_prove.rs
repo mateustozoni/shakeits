@@ -7,6 +7,48 @@ use serde_json::Value;
 use shakeits_verify::{plan, theorem_name, to_lean, write_theorem};
 
 #[test]
+fn case_distinct_exports_survive_reordering_and_check_back() {
+    let dir = std::env::temp_dir().join(format!("shakeits-case-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let upper = "@ensures result === 1\nfunction Label(): number { return 1; }\n";
+    let lower = "@ensures result === 2\nfunction label(): number { return 2; }\n";
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_shakeits"))
+            .current_dir(&dir)
+            .env("PATH", &dir)
+            .args(args)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).expect("JSON output")
+    };
+    for src in [format!("{upper}{lower}"), format!("{lower}{upper}")] {
+        fs::write(dir.join("case.sts"), src).unwrap();
+        // Export every obligation, even without Z3 or Lake on PATH.
+        run(&[
+            "check",
+            "--json",
+            "--lean-all",
+            "--emit-lean",
+            "proofs",
+            "--emit-smt",
+            "smt",
+            "case.sts",
+        ]);
+        for (sub, ext) in [("proofs/Obligations", "lean"), ("smt", "smt2")] {
+            let folder = dir.join(sub);
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+            for stem in ["Label_1", "label_1_2"] {
+                assert!(folder.join(format!("{stem}.{ext}")).is_file());
+            }
+        }
+        let r = run(&["lean", "check", "--json", "proofs", "case.sts"]);
+        assert_eq!(r["summary"]["sorry"], 2, "{r}");
+        assert_eq!(r["summary"]["rejected"], 0, "{r}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn lean_prove_without_lake_leaves_all_exports_untouched() {
     let src = include_str!("../../../examples/lean.sts");
     let dir = std::env::temp_dir().join(format!("shakeits-lean-cli-{}", std::process::id()));
