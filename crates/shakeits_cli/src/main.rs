@@ -378,7 +378,6 @@ fn run_check(args: &[String]) -> ExitCode {
     let mut emit_lean: Option<PathBuf> = None;
     let mut lean_all = false;
     let mut lean_proofs: Option<PathBuf> = None;
-    let mut lean_names = std::collections::HashSet::new();
     let mut require_context = cfg.require_context.unwrap_or(false);
     let mut require_termination = cfg.require_termination.unwrap_or(false);
     let mut strict = cfg.strict.unwrap_or(false);
@@ -425,6 +424,26 @@ fn run_check(args: &[String]) -> ExitCode {
         ($($t:tt)*) => { if !json { println!($($t)*); } };
     }
 
+    let mut lean_names = shakeits_verify::ExportNames::default();
+    let mut smt_names = shakeits_verify::ExportNames::default();
+    if let Some(dir) = &emit_lean {
+        lean_names = match shakeits_verify::ExportNames::in_dir(&dir.join("Obligations"), "lean") {
+            Ok(names) => names,
+            Err(e) => {
+                eprintln!("--emit-lean: {}: {e}", dir.display());
+                return ExitCode::from(2);
+            }
+        };
+    }
+    if let Some(dir) = &emit_smt {
+        smt_names = match shakeits_verify::ExportNames::in_dir(dir, "smt2") {
+            Ok(names) => names,
+            Err(e) => {
+                eprintln!("--emit-smt: {}: {e}", dir.display());
+                return ExitCode::from(2);
+            }
+        };
+    }
     let mut proof_checker = lean_proofs
         .as_deref()
         .map(shakeits_verify::ProofChecker::new);
@@ -547,9 +566,14 @@ fn run_check(args: &[String]) -> ExitCode {
             let mut ok = true;
             for (n, ob) in obligations.iter().enumerate() {
                 if let Some(dir) = &emit_smt {
-                    let _ = std::fs::create_dir_all(dir);
-                    let _ =
-                        std::fs::write(dir.join(format!("{}_{}.smt2", f.name, n + 1)), &ob.script);
+                    let stem = smt_names.claim(format!("{}_{}", f.name, n + 1));
+                    let path = dir.join(format!("{stem}.smt2"));
+                    if let Err(e) =
+                        std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, &ob.script))
+                    {
+                        eprintln!("--emit-smt: {}: {e}", path.display());
+                        return ExitCode::from(2);
+                    }
                 }
                 let mut verdict = check(ob, &z3, timeout);
                 let mut by_lean = false;
@@ -696,7 +720,7 @@ fn run_check(args: &[String]) -> ExitCode {
 /// Write one obligation as a Lean theorem, unless Z3 proved it and `all` is off.
 fn export_lean(
     dir: &std::path::Path,
-    used: &mut std::collections::HashSet<String>,
+    used: &mut shakeits_verify::ExportNames,
     function: &str,
     n: usize,
     ob: &shakeits_verify::Obligation,
@@ -717,12 +741,7 @@ fn export_lean(
         }
         Verdict::Unknown(why) => format!("Z3 could not decide this obligation: {why}."),
     };
-    let mut name = shakeits_verify::theorem_name(function, n + 1);
-    let mut k = 2;
-    while !used.insert(name.clone()) {
-        name = format!("{}_{k}", shakeits_verify::theorem_name(function, n + 1));
-        k += 1;
-    }
+    let name = used.claim(shakeits_verify::theorem_name(function, n + 1));
     let result = shakeits_verify::to_lean(ob, &name, &note)
         .map_err(|e| e.to_string())
         .and_then(|text| {

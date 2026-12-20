@@ -17,7 +17,7 @@
 //!
 //! The translation from SMT-LIB to Lean stays trusted.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -514,10 +514,33 @@ pub struct ProofChecker {
     dir: PathBuf,
     lake: bool,
     claimed: HashSet<String>,
+    files: io::Result<HashMap<String, Vec<String>>>,
+}
+
+// Index exact spellings once. Probing a guessed path can read a different
+// theorem on Windows, and probing a fixed range misses sparse suffixes.
+fn proof_files(dir: &Path) -> io::Result<HashMap<String, Vec<String>>> {
+    let mut files: HashMap<String, Vec<String>> = HashMap::new();
+    for name in crate::lean::export_stems(&dir.join("Obligations"), "lean")? {
+        files.entry(name.clone()).or_default().push(name.clone());
+        if let Some((base, suffix)) = name.rsplit_once('_')
+            && let Ok(k) = suffix.parse::<usize>()
+            && k >= 2
+            && suffix == k.to_string()
+        {
+            files.entry(base.to_owned()).or_default().push(name);
+        }
+    }
+    // Within a base name, suffix length then text gives numeric order.
+    for names in files.values_mut() {
+        names.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    }
+    Ok(files)
 }
 
 impl ProofChecker {
-    /// `dir` is the Lake project written by `--emit-lean`.
+    /// Index the filenames in the Lake project written by `--emit-lean`.
+    /// The contents are read again for each check.
     pub fn new(dir: &Path) -> Self {
         Self {
             dir: dir.to_path_buf(),
@@ -527,6 +550,7 @@ impl ProofChecker {
                 lake_available()
             },
             claimed: HashSet::new(),
+            files: proof_files(dir),
         }
     }
 
@@ -577,11 +601,13 @@ impl ProofChecker {
         ob: &Obligation,
     ) -> Result<ProofFile, ProofStatus> {
         let base = theorem_name(function, n + 1);
-        let mut candidates = vec![base.clone()];
-        candidates.extend((2..10).map(|k| format!("{base}_{k}")));
+        let files = self
+            .files
+            .as_ref()
+            .map_err(|e| ProofStatus::LeanError(e.to_string()))?;
         let mut first: Option<ProofStatus> = None;
-        for name in candidates {
-            if self.claimed.contains(&name) {
+        for name in files.get(&base).into_iter().flatten() {
+            if self.claimed.contains(name) {
                 continue;
             }
             let path = self.dir.join("Obligations").join(format!("{name}.lean"));
@@ -590,14 +616,14 @@ impl ProofChecker {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(ProofStatus::LeanError(format!("{}: {e}", path.display()))),
             };
-            let expected = to_lean(ob, &name, "").map_err(ProofStatus::NotExportable)?;
-            if statement_of(&text, &name) != statement_of(&expected, &name) {
+            let expected = to_lean(ob, name, "").map_err(ProofStatus::NotExportable)?;
+            if statement_of(&text, name) != statement_of(&expected, name) {
                 first.get_or_insert(ProofStatus::Mismatch);
                 continue;
             }
             self.claimed.insert(name.clone());
             return Ok(ProofFile {
-                name,
+                name: name.clone(),
                 path,
                 expected,
                 text,
@@ -837,6 +863,13 @@ mod tests {
         std::fs::write(dir.join("Obligations/f_1.lean"), &text).unwrap();
         let mut c = ProofChecker::new(&dir);
         assert_eq!(c.check("f", 0, &ob), ProofStatus::Sorry);
+        let suffix = to_lean(&ob, "f_1_12", "").unwrap();
+        std::fs::write(dir.join("Obligations/f_1_12.lean"), suffix).unwrap();
+        let mut c = ProofChecker::new(&dir);
+        assert_eq!(c.find("f", 0, &ob).unwrap().name, "f_1");
+        assert_eq!(c.find("f", 0, &ob).unwrap().name, "f_1_12");
+        assert_eq!(c.check("f", 0, &ob), ProofStatus::Missing);
+        assert_eq!(c.check("F", 0, &ob), ProofStatus::Missing);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
