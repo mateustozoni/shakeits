@@ -533,7 +533,7 @@ $ cargo install --git https://github.com/mateustozoni/shakeits shakeits_cli shak
 ```
 
 The script installs into `~/.shakeits/bin` and tells you if that needs to be
-on your `PATH`. Set `SHAKEITS_VERSION=v0.6.0` to pick a version.
+on your `PATH`. Set `SHAKEITS_VERSION=v0.7.0` to pick a version.
 
 Then:
 
@@ -542,7 +542,7 @@ $ shakeits doctor            # version, z3 and config; says what is missing
 $ shakeits init my-project   # shakeits.toml, hello.sts, AGENTS.md, CLAUDE.md
 $ cd my-project && shakeits check hello.sts
 $ shakeits update            # later: replace the binary with the latest release
-$ shakeits update --version v0.6.0
+$ shakeits update --version v0.7.0
 $ shakeits update --with-tsc # also install the optional shakeits-tsc helper (about 10 MB)
 ```
 
