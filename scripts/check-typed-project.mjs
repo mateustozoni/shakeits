@@ -2,7 +2,7 @@
 // Imports in these projects only carry types. Each body is proved locally.
 import { strict as assert } from 'node:assert';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -73,6 +73,7 @@ test('implicit targets are the TS and JS glob roots, excluding imported dependen
   }, { include: ['src/**/*.ts', 'src/**/*.js'], exclude: ['src/ignored.ts'] });
   const expected = { 'inc.ts': 'inc', 'copy.js': 'copy' };
   proved(run(dir, ['check', ...config]), expected);
+  proved(run(dir, ['check', ...config, 'src/inc.ts']), { 'inc.ts': 'inc' });
   leanRoundTrip(dir, expected);
 });
 
@@ -152,9 +153,57 @@ test('an error in an imported dependency still blocks a project selected by conf
     'app.ts': 'import type {Count} from "./shared";\n/** @ensures result === n */\nexport function echo(n: Count) {return n;}',
     'shakeits.toml': '[check]\nproject = "tsconfig.json"\n',
   }, { files: ['app.ts'] });
-  const r = run(dir, ['check'], 1);
-  assert.equal(r.summary.proved, 0);
-  assert.equal(basename(r.files[0].path), 'shared.ts');
-  assert.equal(r.files[0].errors[0].line, 2);
-  assert.match(r.files[0].errors[0].message, /TS2322/);
+  for (const cmd of [['check'], ['check', 'app.ts']]) {
+    const r = run(dir, cmd, 1);
+    assert.equal(r.summary.proved, 0);
+    assert.equal(basename(r.files[0].path), 'shared.ts');
+    const [error] = r.files[0].errors;
+    assert.deepEqual([error.line, error.column], [2, 14]);
+    assert.match(error.message, /^TS2322/);
+  }
+  const lean = run(dir, ['lean', 'check', 'proofs', 'app.ts'], 1);
+  assert.match(lean.errors[0], /shared\.ts:2:14: TS2322/);
+  assert.doesNotMatch(lean.errors[0], /app\.ts/);
+  assert.deepEqual(lean.obligations, []);
+
+  const app = join(dir, 'app.ts');
+  writeFileSync(app, readFileSync(app, 'utf8') + '\nexport const bad: number = "bad";');
+  const both = blocked(dir, ['app.ts']);
+  assert.deepEqual(both.map(f => [basename(f.path), f.errors[0].line]).sort(),
+    [['app.ts', 4], ['shared.ts', 2]]);
+  assert.ok(both.some(f => f.path === 'app.ts'));
+});
+
+test('native input errors retain the path and line of every malformed source', t => {
+  const bad = '@ensures true\nconst unsupported = 1;';
+  const dir = project(t, { 'a.sts': '\n' + bad, 'b.sts': '\n\n' + bad });
+  for (const targets of [['a.sts'], ['a.sts', 'b.sts']]) {
+    const files = blocked(dir, targets);
+    assert.deepEqual(files.map(f => f.path), targets);
+    assert.deepEqual(files.map(f => f.errors[0].line), targets.map((_, i) => i + 2));
+  }
+});
+
+test('case-insensitive compiler paths preserve caller spelling and identify duplicates', t => {
+  const src = '/** @ensures result === n */\nexport function echo(n: number) {return n;}';
+  const dir = project(t, { 'Alpha.ts': src, 'other.ts': src });
+  if (!['win32', 'darwin'].includes(process.platform) || !existsSync(join(dir, 'alpha.ts'))) {
+    return t.skip('requires a case-insensitive compiler and filesystem');
+  }
+  for (const targets of [['alpha.ts'], ['alpha.ts', 'other.ts']]) {
+    const r = run(dir, ['check', ...config, ...targets]);
+    assert.deepEqual(r.files.map(f => f.path), targets);
+    assert.equal(r.summary.proved, targets.length);
+  }
+  const duplicate = blocked(dir, ['Alpha.ts', 'alpha.ts']);
+  assert.match(duplicate[0].errors[0].message, /duplicate project input/);
+  for (const [text, line, code] of [
+    [src.replace('result ===', 'result.missing ==='), 1, /TS2339/],
+    [src + '\nexport const broken: number = "bad";', 3, /TS2322/],
+  ]) {
+    writeFileSync(join(dir, 'Alpha.ts'), text);
+    const file = blocked(dir, ['alpha.ts', 'other.ts']).find(f => f.path === 'alpha.ts');
+    assert.equal(file.errors[0].line, line);
+    assert.match(file.errors[0].message, code);
+  }
 });

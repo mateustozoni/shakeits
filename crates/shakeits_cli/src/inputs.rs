@@ -22,9 +22,8 @@ pub fn load<'a>(
 ) -> impl Iterator<Item = Result<File, String>> + 'a {
     let mut batch = Vec::new();
     let mut single = files;
-    if let Some(config) = project
-        && files.len() != 1
-    {
+    // Even a single root can have diagnostics in a different project file.
+    if let Some(config) = project {
         single = &[];
         match compiler::analyze_project(config, files) {
             Ok(sources) => batch.extend(sources.into_iter().map(|s| File {
@@ -33,7 +32,10 @@ pub fn load<'a>(
                 analysis: Ok(s.analysis),
             })),
             Err(e) => batch.push(File {
-                path: config.display().to_string(),
+                path: match files {
+                    [file] => file.clone(),
+                    _ => config.display().to_string(),
+                },
                 source: String::new(),
                 analysis: Err(e),
             }),
@@ -45,8 +47,8 @@ pub fn load<'a>(
         .chain(single.iter().map(move |file| {
             let source = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
             let lang = Lang::from_path(file);
-            let analysis = if typed || project.is_some() {
-                compiler::analyze(Path::new(file), &source, lang, project)
+            let analysis = if typed {
+                compiler::analyze(Path::new(file), &source, lang, None)
             } else {
                 Ok(Analysis {
                     module: parse_module_as(&source, lang),

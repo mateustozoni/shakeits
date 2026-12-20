@@ -144,6 +144,29 @@ fn compiler_path(path: &Path) -> Result<PathBuf, String> {
     Ok(result)
 }
 
+// Match the helper's compiler filesystem and tspath.to_file_name_lower_case.
+// Lowercase each character independently (no contextual mappings), leaving
+// dotted capital I distinct. Never use this key to open or display a file.
+fn path_key(path: &Path) -> PathBuf {
+    if cfg!(any(windows, target_os = "macos"))
+        && let Some(text) = path.to_str()
+    {
+        let key: String = text
+            .chars()
+            .map(|c| match c {
+                '\u{0130}' => c,
+                _ => c.to_lowercase().next().unwrap_or(c),
+            })
+            .collect();
+        return PathBuf::from(key);
+    }
+    path.to_owned()
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || (cfg!(any(windows, target_os = "macos")) && path_key(a) == path_key(b))
+}
+
 fn query(helper: &Path, file: &Path, text: &str, project: Option<&Path>) -> Result<Report, String> {
     let mut cmd = Command::new(helper);
     cmd.arg("--shakeits-facts");
@@ -220,7 +243,7 @@ impl SourceFile {
 
 impl Report {
     fn checked_file(self, path: &Path, text: &str) -> Result<SourceFile, String> {
-        let mut matches = self.files.into_iter().filter(|f| f.path == path);
+        let mut matches = self.files.into_iter().filter(|f| same_path(&f.path, path));
         let file = matches
             .next()
             .ok_or("missing compiler facts for this file")?;
@@ -330,7 +353,7 @@ impl SourceFile {
 
 impl Diagnostic {
     fn offset(&self, path: &Path, text: &str) -> Result<usize, String> {
-        if self.path.as_deref() == Some(path)
+        if self.path.as_deref().is_some_and(|p| same_path(p, path))
             && let (Some(start), Some(end)) = (self.start, self.end)
             && text.get(start..end).is_some()
         {
@@ -452,6 +475,18 @@ pub fn analyze(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn compiler_path_identity_follows_the_helpers_platform_rules() {
+        let insensitive = cfg!(any(windows, target_os = "macos"));
+        assert_eq!(
+            same_path(Path::new("Src/ÉΣ.ts"), Path::new("src/éσ.ts")),
+            insensitive
+        );
+        assert!(!same_path(Path::new("İ.ts"), Path::new("i.ts")));
+        assert!(!same_path(Path::new("İ.ts"), Path::new("i\u{0307}.ts")));
+        assert!(!same_path(Path::new("a/X.ts"), Path::new("b/x.ts")));
+    }
 
     #[test]
     fn only_exact_file_matches_and_fresh_contents_are_accepted() {
