@@ -22,7 +22,9 @@ export function orZero(x: number | undefined): number {
 @requires x !== undefined
 @ensures result === x + 1
 export function inc(x: number | undefined): number {
-  return x + 1;
+  // The emitted TypeScript has no precondition to narrow x in the body.
+  // Callers must still prove x is defined, so the fallback is unreachable.
+  return (x ?? 0) + 1;
 }
 
 // Optional parameters, `??` and optional chaining.
