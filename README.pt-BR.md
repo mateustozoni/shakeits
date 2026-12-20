@@ -644,7 +644,9 @@ Ao revisar uma prova, leve em conta as hipóteses a seguir.
 1. Avançar na [integração com o compilador](docs/typed-frontend.md). Ele
    resolve imports, assinaturas de funções, membros de classes, variáveis
    locais e [referências a constantes do módulo](examples/typed/fees.sts).
-   Os [próximos passos](docs/tsc-rs.md) incluem verificar chamadas
+   Os corpos das funções analisados pelo compilador já geram as instruções
+   da prova. Uma segunda tradução confere se o resultado coincide com o
+   do analisador padrão. Os [próximos passos](docs/tsc-rs.md) incluem verificar chamadas
    entre arquivos e melhorar o desempenho no editor.
 2. ~~Modo estrito que rejeita `any`, casts e outros buracos nos tipos do TypeScript.~~
    Feito: veja [Modo estrito](#modo-estrito).

@@ -71,8 +71,8 @@ impl Bindings {
         collector.names
     }
 
-    pub fn declaration(&self, id: &IdentifierReference<'_>) -> Option<Span> {
-        self.values.nearest(id.name.as_str(), id.span.start)
+    pub fn declaration(&self, name: &str, at: u32) -> Option<Span> {
+        self.values.nearest(name, at)
     }
 
     pub fn check_value(&self, name: &str, at: u32, line: Line) -> Result<(), LowerError> {

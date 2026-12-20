@@ -1,9 +1,10 @@
 # Verify with the TypeScript compiler
 
 The optional `--typed` mode checks your implementation and imports before
-it checks contract expressions in memory. The verifier gets its types from
-the original program. The compiler must accept both stages before the
-verifier generates any proof obligations.
+it checks contract expressions in memory. The verifier gets both types
+and function bodies from the original program. It translates the checked
+body into proof instructions and compares them with an independent
+translation by the ordinary parser. A disagreement blocks the proof.
 
 ## Try it
 
@@ -304,10 +305,12 @@ absolute path.
   The value `"Unsupported"` indicates an unrepresentable body or a tree
   deeper than 128 operations. It can never authorize a proof.
 * The proof parser independently projects the original body into this
-  format. The two sequences must agree exactly before a supported body
-  reaches the verifier. This check covers interpreted syntax, including
-  parentheses around optional chains. It cannot establish that the proof
-  model is a complete account of JavaScript execution.
+  format. Both the runtime sequences and their translations to proof
+  instructions must agree. The compiler-derived instructions then go to
+  the verifier. The comparison covers parentheses around optional chains,
+  assignment order, loop updates, signed zero and diagnostic lines.
+  Agreement cannot establish that the proof model is a complete account
+  of JavaScript execution.
 * A diagnostic carries `path`, `start`, `end`, `code` and `message`. Positions
   follow the same byte convention. When a source location is available,
   `line` and `column` are one-based, counting columns in UTF-16 code units
