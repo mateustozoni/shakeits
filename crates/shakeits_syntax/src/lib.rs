@@ -22,6 +22,7 @@ pub mod contracts;
 mod ctxwrite;
 pub mod ir;
 mod lower;
+mod names;
 pub mod prompts;
 pub mod signatures;
 pub mod sites;
@@ -177,7 +178,10 @@ fn parse_source(
         return Err(module.errors);
     }
 
-    let mut types = lower::TypeEnv::new();
+    let mut types = lower::TypeEnv {
+        defs: Default::default(),
+        names: names::Bindings::collect(&ret.program),
+    };
     for stmt in &ret.program.body {
         let decl = match stmt {
             Statement::ExportDeclaration(e) => Some(&e.declaration),
@@ -185,13 +189,15 @@ fn parse_source(
         };
         match decl {
             Some(Declaration::TSTypeAliasDeclaration(t)) => {
-                types.insert(
+                types.defs.insert(
                     t.id.name.to_string(),
                     lower::TypeDef::Alias(&t.type_annotation),
                 );
             }
             Some(Declaration::TSInterfaceDeclaration(i)) => {
-                types.insert(i.id.name.to_string(), lower::TypeDef::Interface(i));
+                types
+                    .defs
+                    .insert(i.id.name.to_string(), lower::TypeDef::Interface(i));
             }
             _ => {}
         }
