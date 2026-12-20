@@ -37,6 +37,12 @@ export class Account {
   balance: number;
   limit: number;
 
+  @ensures this.balance === balance && this.limit === limit
+  constructor(balance: number, limit: number) {
+    this.balance = balance;
+    this.limit = limit;
+  }
+
   @requires amount > 0 && this.balance - amount >= -this.limit
   @ensures result >= -this.limit
   afterWithdraw(amount: number): number {

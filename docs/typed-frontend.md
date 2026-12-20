@@ -24,10 +24,13 @@ but Z3 finds that the precondition permits an array of length one.
 
 The [points example](../examples/typed/points.sts) uses imported records,
 an array of records, a return type inferred from an object literal and a
-tagged union. Run it with the same project.
+tagged union. The [bounds class](../examples/typed/bounds.sts) uses a pair
+of imported field types, a constructor, an instance invariant and inferred
+method return types. Run both with the same project.
 
 ```sh
 shakeits check --project examples/typed/tsconfig.json examples/typed/points.sts
+shakeits check --project examples/typed/tsconfig.json examples/typed/bounds.sts
 ```
 
 Use the same options with `shakeits lean check` and `shakeits lean prove`
@@ -51,9 +54,10 @@ Only one buffer per request is replaced. Dependencies come from disk.
 * TypeScript checks the whole selected program. ShakeITS verifies functions
   that opt in within the requested file. Imported types work, but imported
   function bodies and their contracts do not become proof assumptions.
-* The proof engine uses compiler signatures for named top-level functions
-  and single `const` arrows. An unsupported parameter or result cannot be
-  replaced by a similar-looking type name or comment. Class methods still need explicit types.
+* The proof engine uses compiler signatures for named top-level functions,
+  single `const` arrows and the fields, constructors and methods of simple
+  named classes. An unsupported type cannot be replaced by a similar-looking
+  type name or comment. Generic classes and heritage clauses are unsupported.
   Destructuring, rest and default parameter values are unsupported.
 * Keep the project's own TypeScript checks. The helper has a pinned compiler
   version, checks a single strict project and uses the virtual name
@@ -154,10 +158,17 @@ absolute path.
 * Records cover named top-level function implementations and single
   top-level `const` arrow bindings with identifier parameters. For
   `export const f = (x: Count) => x`, the name span covers `f` and the
-  compiler resolves the arrow's parameters and return type. Classes,
-  function expressions, mutable or multiple bindings, destructured parameters
-  and nested functions are outside this interface. Declaration files, JSON modules and
-  external library sources are excluded from the output.
+  compiler resolves the arrow's parameters and return type. Function
+  expressions, mutable or multiple bindings, destructured parameters and
+  nested functions are outside this interface. Declaration files, JSON
+  modules and external library sources are excluded from the output.
+* Each file also has a `classes` array. Each class records its name and
+  identifier span, `fields` in the parameter format and `methods` in the
+  function format with an additional `static` flag. A constructor's span
+  covers the `constructor` keyword. Its result is the object assembled by
+  the verifier from the instance fields. The consumer checks each member's
+  owner, spelling and span before using its type. An unsupported or absent
+  signature on a verified method stops the check.
 * A diagnostic carries `path`, `start`, `end`, `code` and `message`. Positions
   follow the same byte convention. When a source location is available,
   `line` and `column` are one-based, counting columns in UTF-16 code units

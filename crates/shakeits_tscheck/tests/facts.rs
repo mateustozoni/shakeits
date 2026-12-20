@@ -425,6 +425,156 @@ fn shape_walk_bounds_depth_width_and_repeated_expansion_per_type() {
     assert_eq!(f["parameters"][3]["shape"], f["returnShape"]);
 }
 
+fn assert_identifier_span(src: &str, fact: &Value) {
+    let start = fact["start"].as_u64().unwrap() as usize;
+    let end = fact["end"].as_u64().unwrap() as usize;
+    assert_eq!(&src[start..end], fact["name"].as_str().unwrap(), "{fact}");
+}
+
+#[test]
+fn class_facts_keep_utf8_spans_and_types_from_the_checked_module() {
+    let p = Project::new("class-facts");
+    p.write(
+        "types.ts",
+        "export type Count = number; export type Point = { x: number };",
+    );
+    let src = "\u{feff}/* 🏷 \u{fdd0} */\r\n".to_owned()
+        + r#"
+        import type { Count, Point } from "./types";
+        export default class Medição {
+            static category = "sample";
+            readonly valores: readonly Count[];
+            origem: Point;
+            nota?: string;
+            public /* constructor 🧪 */ constructor(lista: readonly Count[], início: Point) {
+                this.valores = lista;
+                this.origem = início;
+            }
+            contar(extra: Count) { return this.valores.length + extra; }
+            static posição(p: Point) { return p; }
+        }
+        export function independent(x: Count) { return x; }
+    "#;
+    let answer = p.query(&["--stdin", "class.ts"], &src, 0);
+    let file = answer["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"].as_str().unwrap().ends_with("/class.ts"))
+        .unwrap();
+    assert_eq!(file["functions"].as_array().unwrap().len(), 1);
+    assert_eq!(file["functions"][0]["name"], "independent");
+    assert_eq!(file["functions"][0]["returnType"], "number");
+    let classes = file["classes"].as_array().unwrap();
+    assert_eq!(classes.len(), 1);
+    let class = &classes[0];
+    assert_eq!(class["name"], "Medição");
+    let fields = class["fields"].as_array().unwrap();
+    let methods = class["methods"].as_array().unwrap();
+    for node in std::iter::once(class).chain(fields).chain(methods) {
+        assert_identifier_span(&src, node);
+    }
+    for method in methods {
+        for param in method["parameters"].as_array().unwrap() {
+            assert_identifier_span(&src, param);
+        }
+    }
+    let point = json!({"object":[{"name":"x", "ty":"number", "optional":false}]});
+    assert_eq!(fields.len(), 3);
+    assert_eq!(fields[0]["name"], "valores");
+    assert_eq!(fields[0]["ty"], "readonly number[]");
+    assert_eq!(fields[1]["name"], "origem");
+    assert_eq!(fields[1]["ty"], Value::Null);
+    assert_eq!(fields[1]["shape"], point);
+    assert_eq!(fields[2]["shape"], json!({"union":["string","undefined"]}));
+    assert_eq!(methods.len(), 3);
+    let ctor = &methods[0];
+    assert_eq!(ctor["name"], "constructor");
+    assert_eq!(ctor["start"], src.find("constructor(lista").unwrap());
+    assert_eq!(ctor["static"], false);
+    assert_eq!(ctor.get("returnType"), Some(&Value::Null));
+    assert!(ctor.get("returnShape").is_none());
+    assert_eq!(ctor["parameters"][0]["ty"], "readonly number[]");
+    assert_eq!(ctor["parameters"][1]["shape"], point);
+    assert_eq!(methods[1]["name"], "contar");
+    assert_eq!(methods[1]["static"], false);
+    assert_eq!(methods[1]["parameters"][0]["ty"], "number");
+    assert_eq!(methods[1]["returnType"], "number");
+    assert_eq!(methods[2]["name"], "posição");
+    assert_eq!(methods[2]["static"], true);
+    assert_eq!(methods[2]["parameters"][0]["shape"], point);
+    assert_eq!(methods[2]["returnShape"], point);
+}
+
+#[test]
+fn jsdoc_fields_and_methods_use_their_imported_and_inferred_types() {
+    let p = Project::new("class-js");
+    p.write("types.ts", "export type Entry = { label: string };");
+    let src = r#"export class Box {
+        /** @type {import("./types").Entry} */
+        item;
+        /** @type {number} */
+        count = 0;
+        /** @param {import("./types").Entry} e */
+        constructor(e) {this.item = e;}
+        size() {return this.item.label.length + this.count;}
+        /** @param {string} label */
+        static make(label) {return {label};}
+    }"#;
+    let answer = p.query(&["--stdin", "box.mjs"], src, 0);
+    let class = answer["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|f| f["classes"].as_array().unwrap().first())
+        .unwrap();
+    let entry = json!({"object":[{"name":"label", "ty":"string", "optional":false}]});
+    assert_eq!(class["fields"][0]["shape"], entry);
+    assert_eq!(class["fields"][1]["ty"], "number");
+    let methods = &class["methods"];
+    assert_identifier_span(src, &methods[0]);
+    assert_eq!(methods[0]["start"], src.find("constructor(e)").unwrap());
+    assert_eq!(methods[0]["parameters"][0]["shape"], entry);
+    assert_eq!(methods[1]["returnType"], "number");
+    assert_eq!(methods[2]["static"], true);
+    assert_eq!(methods[2]["parameters"][0]["ty"], "string");
+    assert_eq!(methods[2]["returnShape"], entry);
+}
+
+#[test]
+fn class_facts_only_include_named_ordinary_implementations() {
+    let p = Project::new("class-filter");
+    let src = r#"
+        declare class Ambient { run(): void; }
+        class Generic<T> { value?: T; }
+        class Example {
+            #private = 0;
+            static value = true;
+            ["computed"] = 42;
+            get prop() {return this.#private;}
+            set prop(n: number) {this.#private = n;}
+            ["computedMethod"]() {return 1;}
+            generic<T>(x:T) {return x;}
+            run(x: number): number;
+            run(x: number) {return x;}
+        }
+        class Derived extends Example {}
+        const local = class Anonymous { run() {return 1;} };
+        function outer() { class Nested {} }
+        export default class {}
+    "#;
+    let answer = p.query(&["--stdin", "filter.ts"], src, 0);
+    let classes = answer["files"][0]["classes"].as_array().unwrap();
+    assert_eq!(classes.len(), 1, "{classes:?}");
+    assert_eq!(classes[0]["name"], "Example");
+    assert_eq!(classes[0]["fields"], json!([]));
+    let methods = classes[0]["methods"].as_array().unwrap();
+    assert_eq!(methods.len(), 1, "{methods:?}");
+    assert_eq!(methods[0]["name"], "run");
+    assert_eq!(methods[0]["start"], src.find("run(x: number) {").unwrap());
+    assert_eq!(methods[0]["returnType"], "number");
+}
+
 #[test]
 fn diagnostics_are_bytes_and_overlay_does_not_mutate_an_existing_file() {
     let p = Project::new("diagnostics");

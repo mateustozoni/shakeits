@@ -4,7 +4,7 @@
 //! error. Its positions must never be used for the function signatures.
 
 use crate::ir::{Module, Ty};
-use crate::signatures::{Parameter, Signature, Signatures};
+use crate::signatures::{Class, Method, Parameter, Signature, Signatures};
 use crate::typecheck::synthesize_with_returns;
 use crate::{Lang, contracts, parse_typed};
 use serde::Deserialize;
@@ -30,6 +30,25 @@ struct SourceFile {
     byte_length: usize,
     fnv1a64: String,
     functions: Vec<Function>,
+    #[serde(default)]
+    classes: Vec<ClassFacts>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClassFacts {
+    name: String,
+    start: u32,
+    end: u32,
+    fields: Vec<Param>,
+    methods: Vec<MethodFacts>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MethodFacts {
+    #[serde(rename = "static")]
+    is_static: bool,
+    #[serde(flatten)]
+    signature: Function,
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,33 +195,88 @@ impl Report {
     }
 }
 
+impl Param {
+    fn checked(self) -> Result<Parameter, String> {
+        Ok(Parameter {
+            name: self.name,
+            span: self.start..self.end,
+            ty: checked_type(self.ty.as_deref(), self.shape)?,
+        })
+    }
+}
+
+impl Function {
+    fn checked(
+        self,
+        owner: Option<&str>,
+        returns: &mut HashMap<String, String>,
+    ) -> Result<Signature, String> {
+        let result = checked_type(self.return_type.as_deref(), self.return_shape)?;
+        let name = match owner {
+            Some(owner) => format!("{owner}.{}", self.name),
+            None => self.name.clone(),
+        };
+        // A static method and instance method can share a name. If
+        // ambiguous, let the compiler resolve ReturnType at the site.
+        // Record non-primitive results too, so neither order overwrites
+        // a complex return type with a primitive one.
+        returns
+            .entry(name)
+            .and_modify(|old| old.clear())
+            .or_insert_with(|| self.return_type.unwrap_or_default());
+        Ok(Signature {
+            name: self.name,
+            span: self.start..self.end,
+            parameters: self
+                .parameters
+                .into_iter()
+                .map(Param::checked)
+                .collect::<Result<_, _>>()?,
+            result,
+        })
+    }
+}
+
 impl SourceFile {
     fn signatures(self) -> Result<(Signatures, HashMap<String, String>), String> {
-        let mut signatures = Signatures::new();
+        let mut signatures = Signatures::default();
         let mut returns = HashMap::new();
         for f in self.functions {
-            let result = checked_type(f.return_type.as_deref(), f.return_shape)?;
-            if let Some(ret) = f.return_type {
-                returns.insert(f.name.clone(), ret);
-            }
-            let mut parameters = Vec::new();
-            for p in f.parameters {
-                parameters.push(Parameter {
-                    name: p.name,
-                    span: p.start..p.end,
-                    ty: checked_type(p.ty.as_deref(), p.shape)?,
-                });
-            }
-            let sig = Signature {
-                name: f.name,
-                span: f.start..f.end,
-                parameters,
-                result,
-            };
-            if signatures.insert(f.start, sig).is_some() {
+            let start = f.start;
+            let sig = f.checked(None, &mut returns)?;
+            if signatures.functions.insert(start, sig).is_some() {
                 return Err("duplicate function position in compiler response".into());
             }
         }
+        for c in self.classes {
+            let mut fields = HashMap::new();
+            let mut methods = HashMap::new();
+            for field in c.fields {
+                if fields.insert(field.start, field.checked()?).is_some() {
+                    return Err("duplicate field position in compiler response".into());
+                }
+            }
+            for m in c.methods {
+                let start = m.signature.start;
+                let method = Method {
+                    is_static: m.is_static,
+                    signature: m.signature.checked(Some(&c.name), &mut returns)?,
+                };
+                if methods.insert(start, method).is_some() {
+                    return Err("duplicate method position in compiler response".into());
+                }
+            }
+            let class = Class {
+                name: c.name,
+                span: c.start..c.end,
+                fields,
+                methods,
+            };
+            if signatures.classes.insert(c.start, class).is_some() {
+                return Err("duplicate class position in compiler response".into());
+            }
+        }
+        returns.retain(|_, value| !value.is_empty());
         Ok((signatures, returns))
     }
 }
@@ -399,11 +473,51 @@ mod tests {
         assert!(module.errors.is_empty(), "{:?}", module.errors);
         assert_eq!(module.functions[0].ret, Ty::Number);
         assert_eq!(module.functions[0].params[0].1, Ty::Number);
-        sigs.get_mut(&a).unwrap().parameters[0].span.end += 1;
+        sigs.functions.get_mut(&a).unwrap().parameters[0].span.end += 1;
         assert!(!parse(&sigs).errors.is_empty());
-        sigs.get_mut(&a).unwrap().name = "other".into();
+        sigs.functions.get_mut(&a).unwrap().name = "other".into();
         assert!(!parse(&sigs).errors.is_empty());
-        assert!(!parse(&Signatures::new()).errors.is_empty());
+        assert!(!parse(&Signatures::default()).errors.is_empty());
+    }
+
+    #[test]
+    fn classes_require_matching_owners_fields_method_spans_and_dispatch() {
+        let text = "class C { x: number = 1;\n/** @ensures result === this.x */\nread() {return this.x;} }";
+        let class = text.find('C').unwrap() as u32;
+        let field = text.find("x:").unwrap() as u32;
+        let method = text.find("read(").unwrap() as u32;
+        let record = json!({
+            "path":"test.ts","byteLength":text.len(),"fnv1a64":source_id(text),
+            "functions":[], "classes":[{
+                "name":"C","start":class,"end":class+1,
+                "fields":[{"name":"x","start":field,"end":field+1,"ty":"number"}],
+                "methods":[{"name":"read","start":method,"end":method+4,"parameters":[],
+                    "returnType":"number","static":false}]
+            }]
+        });
+        let parse = |record| {
+            let file: SourceFile = serde_json::from_value(record).unwrap();
+            let (sigs, _) = file.signatures().unwrap();
+            parse_typed(text, Lang::TypeScript, &sigs)
+        };
+        let valid = parse(record.clone());
+        assert!(valid.errors.is_empty(), "{:?}", valid.errors);
+        assert_eq!(valid.functions[0].name, "C.read");
+        for (where_, value) in [
+            ("/classes/0/name", json!("Other")),
+            ("/classes/0/fields", json!([])),
+            ("/classes/0/fields/0/end", json!(field + 2)),
+            ("/classes/0/fields/0/ty", json!(null)),
+            ("/classes/0/methods/0/name", json!("other")),
+            ("/classes/0/methods/0/static", json!(true)),
+            ("/classes/0/methods/0/end", json!(method + 2)),
+            ("/classes/0/methods", json!([])),
+            ("/classes", json!([])),
+        ] {
+            let mut stale = record.clone();
+            *stale.pointer_mut(where_).unwrap() = value;
+            assert!(!parse(stale).errors.is_empty(), "{where_}");
+        }
     }
 
     #[test]

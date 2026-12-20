@@ -15,10 +15,12 @@ use ts_goport::frontend::prelude::{
     Checker, CompilerOptions, Diagnostic, GoOffsets, Node, ParsedCommandLine, SyntaxKind, TypeId,
     get_ecma_line_and_utf16_character_of_position, get_normalized_absolute_path,
     get_token_pos_of_node, go_byte_offset, go_string_bytes, go_string_from_utf8,
+    has_ambient_modifier, has_static_modifier, is_auto_accessor_property_declaration,
     is_check_js_enabled_for_file, is_json_source_file, is_var_const, normalize_path,
     skip_parentheses, source_file_file_name, source_file_info, source_file_is_js, source_file_text,
     to_path,
 };
+use ts_goport::frontend::scanner::scanner_ls::get_scanner_for_source_file;
 use ts_goport::gostd::context;
 use ts_goport::program;
 
@@ -294,7 +296,15 @@ fn file_facts(checker: &mut Checker, file: Node) -> Value {
         .into_iter()
         .filter_map(|statement| function(checker, file, statement, &offsets))
         .collect();
-    json!({"path": utf8(&path), "byteLength": bytes.len(), "fnv1a64": format!("{hash:016x}"), "functions": functions})
+    let classes: Vec<_> = file
+        .statements()
+        .into_iter()
+        .filter_map(|statement| class(checker, file, statement, &offsets))
+        .collect();
+    json!({
+        "path": utf8(&path), "byteLength": bytes.len(), "fnv1a64": format!("{hash:016x}"),
+        "functions": functions, "classes": classes
+    })
 }
 
 fn identifier(file: Node, name: Node, offsets: &GoOffsets) -> Value {
@@ -341,31 +351,57 @@ fn function(
     offsets: &GoOffsets,
 ) -> Option<Value> {
     let (name, decl) = callable(statement)?;
-    let mut params = Vec::new();
-    for p in decl.parameters() {
-        if p.name().kind() != SyntaxKind::Identifier {
-            // No one-to-one identifier mapping for destructuring.
-            return None;
-        }
-        let mut param = identifier(file, p.name(), offsets);
-        param["ty"] = Value::Null;
-        if p.dot_dot_dot_token().is_nil() {
-            let ty = checker.get_type_at_location(p.name());
-            if p.question_token().is_nil() {
-                param["ty"] = json!(wire_type(checker, ty));
-            }
-            if param["ty"].is_null()
-                && let Some(shape) = shapes::describe(checker, ty, p.question_token().is_some())
-            {
-                param["shape"] = shape;
-            }
-        }
-        params.push(param);
+    signature(
+        checker,
+        file,
+        decl,
+        identifier(file, name, offsets),
+        offsets,
+    )
+}
+
+/// Parameters and instance fields share the same checked identifier format.
+fn binding(checker: &mut Checker, file: Node, decl: Node, offsets: &GoOffsets) -> Option<Value> {
+    if decl.name().kind() != SyntaxKind::Identifier {
+        return None;
     }
-    let signature = checker.get_signature_from_declaration(decl);
-    let result = checker.get_return_type_of_signature(signature);
-    let mut function = identifier(file, name, offsets);
+    let mut out = identifier(file, decl.name(), offsets);
+    out["ty"] = Value::Null;
+    if decl.kind() != SyntaxKind::Parameter || decl.dot_dot_dot_token().is_nil() {
+        let ty = checker.get_type_at_location(decl.name());
+        let optional = decl.question_token().is_some();
+        if !optional {
+            out["ty"] = json!(wire_type(checker, ty));
+        }
+        if out["ty"].is_null()
+            && let Some(shape) = shapes::describe(checker, ty, optional)
+        {
+            out["shape"] = shape;
+        }
+    }
+    Some(out)
+}
+
+fn signature(
+    checker: &mut Checker,
+    file: Node,
+    decl: Node,
+    mut function: Value,
+    offsets: &GoOffsets,
+) -> Option<Value> {
+    let params = decl
+        .parameters()
+        .into_iter()
+        .map(|p| binding(checker, file, p, offsets))
+        .collect::<Option<Vec<_>>>()?;
     function["parameters"] = Value::Array(params);
+    if decl.kind() == SyntaxKind::Constructor {
+        // The verifier reconstructs the instance from the checked fields.
+        function["returnType"] = Value::Null;
+        return Some(function);
+    }
+    let sig = checker.get_signature_from_declaration(decl);
+    let result = checker.get_return_type_of_signature(sig);
     function["returnType"] = json!(wire_type(checker, result));
     if function["returnType"].is_null()
         && let Some(shape) = shapes::describe(checker, result, false)
@@ -373,6 +409,77 @@ fn function(
         function["returnShape"] = shape;
     }
     Some(function)
+}
+
+/// The constructor node has no name. Scan the first token after its modifiers
+/// to skip trivia (including comments that mention 'constructor').
+fn constructor(file: Node, decl: Node, offsets: &GoOffsets) -> Option<Value> {
+    let modifiers = decl.modifiers();
+    let pos = if modifiers.is_some() {
+        modifiers.end()
+    } else {
+        decl.pos()
+    };
+    let text = source_file_text(file);
+    let scanner = get_scanner_for_source_file(file, &text, pos);
+    if scanner.token() != SyntaxKind::ConstructorKeyword {
+        return None;
+    }
+    Some(json!({
+        "name": "constructor",
+        "start": offsets.go_offset(scanner.token_start()),
+        "end": offsets.go_offset(scanner.token_end()),
+    }))
+}
+
+fn class(checker: &mut Checker, file: Node, decl: Node, offsets: &GoOffsets) -> Option<Value> {
+    if decl.kind() != SyntaxKind::ClassDeclaration
+        || decl.name().is_nil()
+        || decl.name().kind() != SyntaxKind::Identifier
+        || !decl.type_parameters().is_empty()
+        || decl.heritage_clauses().is_some()
+        || has_ambient_modifier(decl)
+    {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let mut methods = Vec::new();
+    for member in decl.members() {
+        let is_static = has_static_modifier(member);
+        let name = match member.kind() {
+            SyntaxKind::PropertyDeclaration
+                if !is_static
+                    && !is_auto_accessor_property_declaration(member)
+                    && !has_ambient_modifier(member) =>
+            {
+                if let Some(field) = binding(checker, file, member, offsets) {
+                    fields.push(field);
+                }
+                continue;
+            }
+            SyntaxKind::Constructor if !is_static && member.body().is_some() => {
+                constructor(file, member, offsets)
+            }
+            SyntaxKind::MethodDeclaration
+                if member.body().is_some()
+                    && member.type_parameters().is_empty()
+                    && member.name().kind() == SyntaxKind::Identifier =>
+            {
+                Some(identifier(file, member.name(), offsets))
+            }
+            _ => continue,
+        };
+        if let Some(name) = name
+            && let Some(mut method) = signature(checker, file, member, name, offsets)
+        {
+            method["static"] = json!(is_static);
+            methods.push(method);
+        }
+    }
+    let mut out = identifier(file, decl.name(), offsets);
+    out["fields"] = Value::Array(fields);
+    out["methods"] = Value::Array(methods);
+    Some(out)
 }
 
 /// Exact checker identities only. Printed names can hide aliases or conflate
